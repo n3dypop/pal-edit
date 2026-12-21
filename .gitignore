@@ -1,0 +1,8 @@
+/target/
+*.sav
+*.pak
+*.bin
+*.pdb
+*.exe
+*.log
+/dist/
