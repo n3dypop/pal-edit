@@ -66,41 +66,7 @@ jobs:
           Copy-Item fonts/LICENSE.txt,fonts/MPLUS1-OFL.txt dist/fonts/
           Copy-Item docs dist/ -Recurse
 
-          # Resolve only the crates in the locked Windows build, including build tools.
-          $platform = 'x86_64-pc-windows-msvc'
-          $graph = cargo metadata --locked --format-version 1 --filter-platform $platform | ConvertFrom-Json -AsHashtable -Depth 100
-          if ($LASTEXITCODE) { throw 'Could not read Cargo metadata' }
-          # Keep repeated-dependency markers free of ANSI codes when parsing the tree.
-          $crates = cargo tree --color never --locked --target $platform --edges normal,build --prefix none --format '{p}'
-          if ($LASTEXITCODE) { throw 'Could not resolve Windows dependencies' }
-          $crates = $crates -replace ' \(.*$', '' | Sort-Object -Unique
-          $packages = $graph.packages | Where-Object {
-            $_.source -and "$($_.name) v$($_.version)" -cin $crates
-          } | Sort-Object name, version
-          if (!$packages -or $packages.Count -ne ($crates.Count - 1)) {
-            throw 'Unexpected dependency list'
-          }
-          $mit = Join-Path (Split-Path ($packages | Where-Object name -eq 'anyhow').manifest_path) 'LICENSE-MIT'
-          $notices = [Text.StringBuilder]::new()
-          foreach ($package in $packages) {
-            $root = Split-Path $package.manifest_path
-            $null = $notices.AppendLine("===== $($package.name) $($package.version) =====")
-            $null = $notices.AppendLine($package.license).AppendLine($package.repository)
-            $files = @(Get-ChildItem -LiteralPath $root -File | Where-Object {
-              $_.Name -match '^(licen[cs]e|copying|copyright|notice|unlicense)([._-]|$)'
-            } | Sort-Object Name)
-            if (!$files) {
-              # Some packages declare MIT in Cargo.toml without shipping its text.
-              if ($package.license -notmatch '\bMIT\b') { throw "Missing license for $($package.name)" }
-              $null = $notices.AppendLine("Package authors: $($package.authors -join ', ')")
-              $files = @(Get-Item -LiteralPath $mit)
-            }
-            foreach ($file in $files) {
-              $null = $notices.AppendLine($file.Name).AppendLine([IO.File]::ReadAllText($file.FullName))
-            }
-            $null = $notices.AppendLine()
-          }
-          [IO.File]::WriteAllText((Join-Path $PWD 'dist/THIRD-PARTY-NOTICES.txt'), $notices.ToString())
+          ./scripts/collect-notices.ps1
 
       - name: Upload
         uses: actions/upload-artifact@v7

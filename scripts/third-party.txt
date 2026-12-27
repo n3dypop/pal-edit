@@ -1,0 +1,899 @@
+@@ license accesskit 0.24.1 a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969
+https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium
+
+// Copyright 2015 The Chromium Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Additional source notices
+Copyright 2018 The Chromium Authors. All rights reserved.
+Copyright 2018 The kurbo Authors.
+Copyright 2021 The AccessKit Authors. All rights reserved.
+Copyright 2023 The AccessKit Authors. All rights reserved.
+
+@@ license accesskit_consumer 0.38.0 c88605b96d04431f9c3c792464a0f2f253480e94
+https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium
+
+// Copyright 2015 The Chromium Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Additional source notices
+Copyright 2018 The Chromium Authors. All rights reserved.
+Copyright 2021 The AccessKit Authors. All rights reserved.
+Copyright 2021 The Chromium Authors. All rights reserved.
+Copyright 2022 The AccessKit Authors. All rights reserved.
+Copyright 2023 The AccessKit Authors. All rights reserved.
+
+@@ license accesskit_windows 0.34.0 c88605b96d04431f9c3c792464a0f2f253480e94
+https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium
+
+// Copyright 2015 The Chromium Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Additional source notices
+Copyright 2021 The AccessKit Authors. All rights reserved.
+Copyright 2021 The Chromium Authors. All rights reserved.
+Copyright 2022 The AccessKit Authors. All rights reserved.
+Copyright 2023 The AccessKit Authors. All rights reserved.
+Copyright 2024 The AccessKit Authors. All rights reserved.
+
+@@ notice arrayvec 0.7.9 f1a57539648565150cace9873f86240a7186aa0e
+Additional source notices
+Copyright 2012-2016 The Rust Project Developers.
+
+@@ notice bitflags 2.13.2 80ce9b545acb0bd42150695fc351889cac1d8eb4
+Additional source notices
+Copyright 2014 The Rust Project Developers.
+
+@@ notice euclid 0.22.14 60f2bd96deec0c0683eeddd737e0dc070a25e9af
+Additional source notices
+Copyright 2013 The Servo Project Developers.
+Copyright 2014 The Servo Project Developers.
+Copyright 2018 The Servo Project Developers.
+
+@@ notice find-msvc-tools 0.1.18 5935be10609d2bbd2ad19da8d7bea6efffd12e32
+Additional source notices
+Copyright 2015 The Rust Project Developers.
+Copyright © 2015-2017 winapi-rs developers.
+Copyright © 2017 winapi-rs developers.
+
+@@ notice flate2 1.1.11 cd06529164c5447958f309e649ffe6c9d6329865
+Additional source notices
+Copyright 2013 The Rust Project Developers.
+
+@@ notice float-cmp 0.9.0 4844daf1ad47c9363a96ba8954d3c30d6a008591
+Additional source notices
+Copyright 2014-2020 Optimal Computing (NZ) Ltd.
+
+@@ notice form_urlencoded 1.2.3 ad1c66cbff6e318393d872641e30589ff9687b9c
+Additional source notices
+Copyright 2013-2016 The rust-url developers.
+
+@@ notice futures-channel 0.3.34 705e6b5c0f06535b1aac1cb1989a172b3d45be8c
+src/mpsc/queue.rs
+Copyright (c) 2010-2011 Dmitry Vyukov. All rights reserved.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY DMITRY VYUKOV "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT
+SHALL DMITRY VYUKOV OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The views and conclusions contained in the software and documentation are
+those of the authors and should not be interpreted as representing official
+policies, either expressed or implied, of Dmitry Vyukov.
+
+@@ notice gpui 0.3.0 531fd5df2f7fb9c6f8406f885c5254dfa5755ba9
+Additional source notices
+https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.cpp
+Copyright (c) Microsoft Corporation.
+
+MIT License
+https://spdx.org/licenses/MIT.html
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+@@ notice gpui_renderer_d3d11 0.3.0 531fd5df2f7fb9c6f8406f885c5254dfa5755ba9
+Additional source notices
+https://github.com/EricLengyel/Slug/blob/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98/SlugPixelShader.hlsl
+Copyright (c) 2017 Eric Lengyel.
+https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas/dwrite.hlsl
+Copyright (c) Microsoft Corporation.
+
+MIT License
+https://spdx.org/licenses/MIT.html
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+@@ notice icu_provider 2.4.0 031d9e89f6a3fd26a14491e090729d46094328fd
+Additional source notices
+Copyright 2015 The Rust Project Developers.
+
+@@ notice idna 1.1.0 91377f48bf35011d042aa5abef9e7f2a0a625aaa
+Additional source notices
+Copyright 2013 The rust-url developers.
+Copyright 2013-2014 The rust-url developers.
+Copyright 2016 The rust-url developers.
+Copyright The rust-url developers.
+
+@@ notice idna_adapter 1.2.2 1d9782f32c9e29218542b4a9411a82b35ec5c8cb
+Additional source notices
+Copyright The rust-url developers.
+
+@@ notice image 0.25.10 76e57184f22772dad1138e96954e57945406b15e
+Additional source notices
+Copyright (c) 2018 Guillaume Gomez.
+
+@@ notice kurbo 0.13.1 838b69ef35f3381cefc007d86aa8364f5a6dc673
+Additional source notices
+Copyright 2018 the Kurbo Authors.
+Copyright 2019 the Kurbo Authors.
+Copyright 2020 the Kurbo Authors.
+Copyright 2021 the Kurbo Authors.
+Copyright 2022 the Kurbo Authors.
+Copyright 2023 the Kurbo Authors.
+Copyright 2024 the Kurbo Authors.
+Copyright 2025 the Kurbo Authors.
+Copyright 2026 the Kurbo Authors.
+
+@@ notice libm 0.2.16 dfd2203a4d6110820ad7bb65cafe1bf331a03a3d
+src/math/acos.rs
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+src/math/exp.rs
+Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+src/math/exp2.rs
+Copyright (c) 2005 David Schultz <das@FreeBSD.ORG>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+src/math/k_tan.rs
+Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+Additional source notices
+Copyright (c) 2021-2022 Alexei Sibidanov.
+
+@@ notice lock_api 0.4.14 d7828fff7b5d6327ae608e82db45f888b344449a
+Additional source notices
+Copyright 2016 Amanieu d'Antras.
+Copyright 2018 Amanieu d'Antras.
+
+@@ notice log 0.4.35 a46450ba763280c29d35b53aa8ad0ff1fc1d78d0
+Additional source notices
+Copyright 2014-2015 The Rust Project Developers.
+Copyright 2015 The Rust Project Developers.
+
+@@ license lyon_geom 1.0.20 db98d26a1a90076a7a894262dcb51117eef643c8
+https://github.com/nical/lyon/blob/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT
+
+The MIT License (MIT)
+
+Copyright (c) 2013 Nicolas Silva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+@@ license lyon_path 1.0.19 56219c95c658d4f39de7b190d98e57d5773ba241
+https://github.com/nical/lyon/blob/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT
+
+The MIT License (MIT)
+
+Copyright (c) 2013 Nicolas Silva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+@@ notice moxcms 0.8.2 3987ea3cd52430774677ce2eb43880d09fa63f5e
+Additional source notices
+Copyright (c) Radzivon Bartoshyk 12/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 2/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 3/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 4/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 5/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 7/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 8/2025. All rights reserved.
+Copyright 2024 (c) the Radzivon Bartoshyk. All rights reserved.
+
+@@ notice num-traits 0.2.19 7ec3d41d39b28190ec1d42db38021107b3951f3a
+Additional source notices
+Copyright 2013-2014 The Rust Project Developers.
+
+@@ license oozextract 0.5.7 8acaeb2bc375dd56c413a83aae4e87156136fdac
+https://github.com/lvlvllvlvllvlvl/oozextract
+https://docs.rs/crate/oozextract/0.5.7/source/Cargo.toml.orig
+License declared in Cargo.toml: MIT.
+The published package does not include a separate license file.
+The standard MIT permission and warranty terms follow.
+
+MIT License
+https://spdx.org/licenses/MIT.html
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+@@ notice parking_lot 0.12.5 d7828fff7b5d6327ae608e82db45f888b344449a
+Additional source notices
+Copyright 2016 Amanieu d'Antras.
+
+@@ notice parking_lot_core 0.9.12 d7828fff7b5d6327ae608e82db45f888b344449a
+Additional source notices
+Copyright 2016 Amanieu d'Antras.
+
+@@ notice percent-encoding 2.3.2 91377f48bf35011d042aa5abef9e7f2a0a625aaa
+Additional source notices
+Copyright 2013-2016 The rust-url developers.
+
+@@ notice polycool 0.4.0 0ffc830eca99e68ba6bab54224cfac2c66bde2f9
+Additional source notices
+Copyright 2025 the Kurbo Authors.
+
+@@ license profiling 1.0.18 8271551172eb6fa4cba47369aedd93790c623df9
+https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT
+
+MIT License
+
+Copyright (c) 2020 Philip Degarmo and other contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@@ license profiling-procmacros 1.0.18 8271551172eb6fa4cba47369aedd93790c623df9
+https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT
+
+MIT License
+
+Copyright (c) 2020 Philip Degarmo and other contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@@ notice pxfm 0.2.2 2820c7b2a3b37d61980275e134cb3e234683b719
+Additional source notices
+Copyright (c) Radzivon Bartoshyk 12/2026. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 4/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 6/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 7/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 8/2025. All rights reserved.
+Copyright (c) Radzivon Bartoshyk 9/2025. All rights reserved.
+
+@@ notice rand 0.9.5 3474ec047279e5de32676c50154ff7d76d12a94e
+Additional source notices
+Copyright 2013 The Rust Project Developers.
+Copyright 2013-2017 The Rust Project Developers.
+Copyright 2017 The Rust Project Developers.
+Copyright 2018 Developers of the Rand project.
+Copyright 2018-2020 Developers of the Rand project.
+Copyright 2018-2023 Developers of the Rand project.
+Copyright 2018-2024 Developers of the Rand project.
+Copyright 2021 Developers of the Rand project.
+
+@@ notice rand_chacha 0.9.0 96f8df65ee6b4368d91a006f9c5b4a8050abae49
+Additional source notices
+Copyright 2018 Developers of the Rand project.
+Copyright 2019 The CryptoCorrosion Contributors.
+Copyright 2020 Developers of the Rand project.
+
+@@ notice rand_core 0.9.5 a34dab266970cd0986ecbefe6b5b7afa619234f4
+Additional source notices
+Copyright 2017-2018 The Rust Project Developers.
+Copyright 2018 Developers of the Rand project.
+Copyright 2019 Developers of the Rand project.
+
+@@ notice resvg 0.49.0 66ee0dc7d787d7e0b0ab3085b7849f78838cf2ba
+Additional source notices
+Copyright 2018 the Resvg Authors.
+Copyright 2019 the Resvg Authors.
+Copyright 2020 the Resvg Authors.
+Copyright 2023 the Resvg Authors.
+
+@@ notice rustc_version 0.4.1 eeca449cca83e24150e46739e797aa82e9142809
+Additional source notices
+Copyright 2016 rustc-version-rs developers.
+
+@@ notice ryu 1.0.23 f0b52bb194befe6fd242154f2182fafd43a819b8
+Additional source notices
+Copyright 2018 Ulf Adams.
+
+@@ notice schemars 1.2.3 4791bb7352555d339e45658ca09c092ed9fa1f5d
+src/_private/regex_syntax.rs
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+@@ license seahash 4.1.0 94b632aeac099031c373599313d5b5f0acbbaec0
+https://gitlab.redox-os.org/redox-os/seahash
+https://docs.rs/crate/seahash/4.1.0/source/Cargo.toml.orig
+License declared in Cargo.toml: MIT.
+Package authors: ticki <ticki@users.noreply.github.com>, Tom Almeida <tom@tommoa.me>
+The published package does not include a separate license file.
+The standard MIT permission and warranty terms follow.
+
+MIT License
+https://spdx.org/licenses/MIT.html
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+@@ notice serde_json 1.0.157 fb0e0849a5f39efdf2847519d762fd130ec9f290
+Additional source notices
+copyright Alexander Huszagh.
+
+@@ notice simplecss 0.2.2 6eacb39ca5c4c2390bfde374ed0651f0e35c9d8d
+Additional source notices
+Copyright 2016 the SimpleCSS Authors.
+Copyright 2019 the SimpleCSS Authors.
+
+@@ notice siphasher 1.0.5 83bbc84706053027065cc464de8fd4e17d20637a
+Additional source notices
+Copyright 2012-2015 The Rust Project Developers.
+Copyright 2014 The Rust Project Developers.
+
+@@ notice spin 0.10.1 026d8e95bf03f90ad2067038df4c138ebc1ac4e7
+Additional source notices
+Copyright 2014 The Rust Project Developers.
+
+@@ notice spin 0.9.9 d882207a7befa5dd74981306e9c2cc2c3ef21cd7
+Additional source notices
+Copyright 2014 The Rust Project Developers.
+
+@@ notice stable_deref_trait 1.2.1 30002b4228f7cdee309217b6bf6eee099dda0b00
+Additional source notices
+Copyright 2017 Robert Grosse.
+
+@@ license svg_fmt 0.4.5 93f414cd572b5c2781df93dbdc068ed13443d05a
+https://github.com/nical/rust_debug/blob/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE
+
+MIT License
+
+Copyright (c) 2019 Nicolas Silva
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@@ notice svgtypes 0.16.2 90a7f12f898dc69cabe98f6c2fd105ae52747919
+Additional source notices
+Copyright 2018 the SVG Types Authors.
+Copyright 2021 the SVG Types Authors.
+Copyright 2022 the SVG Types Authors.
+Copyright 2023 the SVG Types Authors.
+Copyright 2024 the SVG Types Authors.
+
+@@ license taffy 0.16.1 d0ab9cf7344d702d2d24774d31e5237bde989c14
+https://github.com/DioxusLabs/taffy/blob/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE
+
+MIT License
+
+Copyright (c) 2018 Visly Inc.
+Copyright (c) 2026 Taffy Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@@ notice tempfile 3.27.0 5c8fa12eb584931b4f1bccfde87eb72fbfa7dc61
+Additional source notices
+Copyright 2015 The Rust Project Developers.
+
+@@ notice test-log 0.2.21 b7b9da034578877997e0cbfb59ea11507e0a3da8
+Additional source notices
+Copyright (C) 2019-2025 Daniel Mueller <deso@posteo.net>.
+
+@@ notice test-log-core 0.2.21 b7b9da034578877997e0cbfb59ea11507e0a3da8
+Additional source notices
+Copyright (C) 2019-2026 Daniel Mueller <deso@posteo.net>.
+
+@@ notice test-log-macros 0.2.21 b7b9da034578877997e0cbfb59ea11507e0a3da8
+Additional source notices
+Copyright (C) 2019-2026 Daniel Mueller <deso@posteo.net>.
+
+@@ notice tiny-skia 0.12.0 e48b9027762d33731e60e40eb17eaa4f583b0185
+Additional source notices
+Copyright 2006 The Android Open Source Project.
+Copyright 2009 The Android Open Source Project.
+Copyright 2011 Google Inc.
+Copyright 2011 The Android Open Source Project.
+Copyright 2012 Google Inc.
+Copyright 2016 Google Inc.
+Copyright 2018 Google Inc.
+Copyright 2020 Yevhenii Reizner.
+
+@@ notice tiny-skia-path 0.12.0 e48b9027762d33731e60e40eb17eaa4f583b0185
+Additional source notices
+Copyright 2006 The Android Open Source Project.
+Copyright 2008 The Android Open Source Project.
+Copyright 2014 Google Inc.
+Copyright 2020 Yevhenii Reizner.
+
+@@ notice toml 1.2.3+spec-1.1.0 23bd8f1290ba88362568a322c21725986a67d37e
+Additional source notices
+Copyright 2017 Serde Developers.
+
+@@ notice unicode-bidi 0.3.18 580b9c6c68fdb689916017e61d5052be3ed349b5
+Additional source notices
+Copyright 2015 The Servo Project Developers.
+Copyright 2017 The Servo Project Developers.
+Copyright 2023 The Mozilla Foundation.
+
+@@ notice unicode-script 0.5.9 e4a3c2e7af8ab8c29f33f7154893608f22eeb2c7
+Additional source notices
+Copyright 2012-2018 The Rust Project Developers.
+
+@@ notice unicode-segmentation 1.14.0 35ee5c10a5ff119d9e9197a475bd27fbe260978f
+Additional source notices
+Copyright 2012-2014 The Rust Project Developers.
+Copyright 2012-2015 The Rust Project Developers.
+Copyright 2012-2018 The Rust Project Developers.
+
+@@ notice url 2.5.9 ad1c66cbff6e318393d872641e30589ff9687b9c
+Additional source notices
+Copyright 2013-2015 The rust-url developers.
+Copyright 2013-2016 The rust-url developers.
+Copyright 2016 The rust-url developers.
+
+@@ notice usvg 0.49.0 66ee0dc7d787d7e0b0ab3085b7849f78838cf2ba
+Additional source notices
+Copyright 2018 the Resvg Authors.
+Copyright 2019 the Resvg Authors.
+Copyright 2021 the Resvg Authors.
+Copyright 2022 the Resvg Authors.
+Copyright 2023 the Resvg Authors.
+Copyright 2024 the Resvg Authors.
+Copyright 2025 the Resvg Authors.
+
+@@ notice uuid 1.29.3 266c044a9cd9845de011251525f45a6bee341774
+Additional source notices
+Copyright 2013-2014 The Rust Project Developers.
+Copyright 2018 The Uuid Project Developers.
+
+@@ notice winreg 0.56.0 d14c8bd6758810ec679533ac4dc7b0420f598d23
+Additional source notices
+Copyright 2017, Igor Shaula.
+Copyright 2023, Igor Shaula.
+Copyright 2026, Igor Shaula.
+
+@@ notice zerocopy 0.8.66 6ad9091bae1e9e2d7007c3c77ee85a3386e688e2
+Additional source notices
+Copyright 2018 The Fuchsia Authors.
+Copyright 2022 The Fuchsia Authors.
+Copyright 2024 The Fuchsia Authors.
+Copyright 2025 The Fuchsia Authors.
+
+@@ notice zerocopy-derive 0.8.66 6ad9091bae1e9e2d7007c3c77ee85a3386e688e2
+Additional source notices
+Copyright 2024 The Fuchsia Authors.
+Copyright 2026 The Fuchsia Authors.
+
+@@ notice zune-core 0.5.4 e9eb00020a0d91a8cb1a2c009d79303abfa5de7d
+Additional source notices
+Copyright (c) 2023.
+
+@@ license zune-inflate 0.2.54 69502ce83fdfecdd0beefd677e2abb3781b29d98
+https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md
+
+// Copyright (c) 2022 zune-image developers
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or
+// http://www.apache.org/licenses/LICENSE-2.0> or the MIT
+// license <LICENSE-MIT or http://opensource.org/licenses/MIT>,
+// at your option. All files in the project carrying such
+// notice may not be copied, modified, or distributed except
+// according to those terms
+
+https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+MIT License
+https://spdx.org/licenses/MIT.html
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+Additional source notices
+Copyright (c) 2023.
+
+@@ notice zune-jpeg 0.5.15 31d81fed7551c8ccea456d9d8e2b1fd8bebb6995
+Additional source notices
+Copyright (c) 2023.
+Copyright (c) 2025.
