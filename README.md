@@ -70,7 +70,7 @@ You can also use the game guide without opening a save (`Ctrl`+`G`).
 
 ## User guide
 
-See the [user guide](docs/MANUAL.md) for controls, editing limits and recovery steps. Some screenshots show an earlier layout.
+See the [user guide](docs/MANUAL.md) for controls, editing limits and recovery steps.
 
 ## Building from source
 
