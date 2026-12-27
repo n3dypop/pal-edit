@@ -70,7 +70,8 @@ jobs:
           $platform = 'x86_64-pc-windows-msvc'
           $graph = cargo metadata --locked --format-version 1 --filter-platform $platform | ConvertFrom-Json -AsHashtable -Depth 100
           if ($LASTEXITCODE) { throw 'Could not read Cargo metadata' }
-          $crates = cargo tree --locked --target $platform --edges normal,build --prefix none --format '{p}'
+          # Keep repeated-dependency markers free of ANSI codes when parsing the tree.
+          $crates = cargo tree --color never --locked --target $platform --edges normal,build --prefix none --format '{p}'
           if ($LASTEXITCODE) { throw 'Could not resolve Windows dependencies' }
           $crates = $crates -replace ' \(.*$', '' | Sort-Object -Unique
           $packages = $graph.packages | Where-Object {
