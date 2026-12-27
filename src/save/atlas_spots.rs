@@ -30,22 +30,6 @@ const ITEMS: [(&str, &str); 6] = [
     ("effigy", "Relic"),
 ];
 
-/// An effigy's relic type and the statue item it gives.
-const RELICS: [(&str, &str); 12] = [
-    ("CapturePower", "Relic"),
-    ("HungerReduction", "Relic_01"),
-    ("SwimSpeed", "Relic_02"),
-    ("FoodDecayReduction", "Relic_03"),
-    ("JumpPower", "Relic_04"),
-    ("GliderSpeed", "Relic_05"),
-    ("ClimbSpeed", "Relic_06"),
-    ("StatusAilmentResist", "Relic_07"),
-    ("StaminaReduction", "Relic_08"),
-    ("SphereHoming", "Relic_09"),
-    ("ExpBonus", "Relic_10"),
-    ("RainbowPassiveRate", "Relic_11"),
-];
-
 /// A merchant's HumanName start and the name row it is called by.
 const MERCHANTS: [(&str, &str); 6] = [
     ("PalDealer", "NAME_PAL_DEALER"),
@@ -107,6 +91,11 @@ pub(super) fn load(g: &Game, out: &mut Atlas) {
         })
         .unwrap_or_default();
     for s in spots {
+        // Boss arena summon points use a separate instance of the level.
+        // They do not represent altars in the overworld.
+        if s.layer == "raid" {
+            continue;
+        }
         let Some(layer) = layer_of(&s.layer) else {
             continue;
         };
@@ -123,14 +112,20 @@ pub(super) fn load(g: &Game, out: &mut Atlas) {
             "travel" | "watchtower" => (text(&points, &s.key), None),
             "effigy" => {
                 let kind = s.key.rsplit("::").next().unwrap_or_default();
-                let item = RELICS.iter().find(|r| r.0 == kind).map_or("Relic", |r| r.1);
+                let Some(index) = crate::save::player::tables::RELICS
+                    .iter()
+                    .position(|&name| name == kind)
+                else {
+                    continue;
+                };
+                let item = crate::save::player::tables::relic_item(index);
                 let key = format!("relic:{item}");
                 if !out.icons.contains_key(&key)
-                    && let Some(art) = item_art(item)
+                    && let Some(art) = item_art(&item)
                 {
                     out.icons.insert(key.clone(), art);
                 }
-                (a.item(item), Some(key))
+                (a.item(&item), Some(key))
             }
             "merchant" => (
                 match s.key.strip_prefix("unique:") {
@@ -256,6 +251,13 @@ pub(super) fn load(g: &Game, out: &mut Atlas) {
         });
     }
     sky_clouds(g, out);
+    for kind in 0..super::pins::KINDS {
+        if let Ok(pix) = a.ui_art(&format!(
+            "Pal/Content/Pal/Texture/UI/InGame/T_icon_compass_{kind:02}"
+        )) {
+            out.icons.insert(format!("pin:{kind}"), thumbnail(pix));
+        }
+    }
     for (key, path) in MARKS {
         if let Ok(pix) = a.ui_art(&format!("Pal/Content/Pal/Texture/UI/{path}")) {
             out.icons.insert(format!("layer:{key}"), thumbnail(pix));

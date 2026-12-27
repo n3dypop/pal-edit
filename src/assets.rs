@@ -10,6 +10,8 @@ pub mod exe;
 pub mod icon_art;
 #[path = "assets/kept.rs"]
 pub mod kept;
+#[path = "assets/map_tiles.rs"]
+mod map_tiles;
 #[path = "assets/package.rs"]
 mod package;
 #[path = "assets/pak.rs"]
@@ -33,6 +35,7 @@ pub mod shops;
 mod skill_art;
 #[path = "assets/tables.rs"]
 mod tables;
+pub(crate) use tables::{placeholder, resolve_name};
 #[path = "assets/traits.rs"]
 mod traits;
 #[path = "assets/ui_glyphs.rs"]
@@ -45,7 +48,7 @@ pub use package::{
     baseline_int,
 };
 pub use pal_icons::PalIcon;
-pub use skill_art::{Keys, NoneFlameArt, PrismArt, SkillArt, UpdateArt, WorldTreeArt};
+pub use skill_art::{Keys, NoneFlameArt, PrismArt, SkillArt, WorldTreeArt};
 
 use anyhow::{Context, Result};
 use image::RgbaImage;
@@ -68,6 +71,7 @@ pub struct Character {
 
 pub struct Assets {
     path: PathBuf,
+    staging: Option<PathBuf>,
     pak: Pak,
     version: String,
     names: Names,
@@ -79,6 +83,7 @@ pub struct Assets {
     shops: std::sync::OnceLock<Result<shops::Catalog, String>>,
     reflection: std::sync::OnceLock<Result<reflect::Reflection, String>>,
     balance: std::sync::OnceLock<Result<GameSettings, String>>,
+    enumerations: std::sync::Mutex<BTreeMap<String, String>>,
     /// Each species' partner skill icon: texture and diamond frame.
     partner_icons: std::sync::OnceLock<partner_icons::IconMap>,
     /// The decoded data tables while a start needs them, shared by the
@@ -99,7 +104,7 @@ impl Assets {
         Ok((table.names, table.data))
     }
     pub fn open(path: &Path) -> Result<Self> {
-        Self::load(path, true)
+        Self::load(path, true, true, None)
     }
 
     /// The game's item rarity colours, common (0) to legendary (4), as
@@ -117,8 +122,9 @@ impl Assets {
     /// Tables and names only, without the UI art: for reading another
     /// installation, such as a kept older version, without preparing and
     /// storing its pictures.
+    #[cfg(feature = "diagnostics")]
     pub fn open_tables(path: &Path) -> Result<Self> {
-        Self::load(path, false)
+        Self::load(path, false, false, None)
     }
 
     /// The game version a PAK belongs to: from the kept copy of that game
@@ -127,7 +133,7 @@ impl Assets {
         if let Some((_, head)) = kept::find(path, &pak::language()) {
             return Ok(head.version);
         }
-        Self::version_in(&Pak::open(path)?)
+        Self::version_in(&Pak::open(path, pak::language())?)
     }
 
     /// Whether files come from the copy kept when the game was prepared,
@@ -136,21 +142,65 @@ impl Assets {
         self.pak.is_kept()
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub fn misses(&self) -> Vec<String> {
+        self.pak.kept_copy().map(|k| k.misses()).unwrap_or_default()
+    }
+
     /// Keeps a copy of every game file read so far, with the results
     /// worked out from the game, so later starts need nothing from it.
     pub fn keep(&self) -> Result<PathBuf> {
         anyhow::ensure!(!self.is_kept(), "保存したゲームデータから読み込み中です");
-        let mut results = BTreeMap::new();
+        let mut results = self
+            .enumerations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Ok(b) = self.balance() {
             results.insert("balance".to_owned(), serde_json::to_string(&b)?);
         }
+        results.insert("issues".into(), serde_json::to_string(&self.pak.issues())?);
         kept::write(
             &self.pak,
             &self.path,
             &self.version,
-            &pak::language(),
+            &self.pak.language,
             results,
+            self.cache_dir()
+                .context("保存先のフォルダを決められません")?,
         )
+    }
+
+    pub(crate) fn preparation_issues(&self) -> Vec<String> {
+        let mut issues = self.pak.issues();
+        if let Some(saved) = self.pak.kept_copy().and_then(|k| k.result("issues"))
+            && let Ok(previous) = serde_json::from_str::<Vec<String>>(saved)
+        {
+            issues.extend(previous);
+        }
+        issues.sort();
+        issues.dedup();
+        issues
+    }
+
+    pub(crate) fn retire_old_art(&self) {
+        self.art.retire(self.version());
+    }
+
+    /// Retain every enum used by both Pal and human skill rules.
+    pub(crate) fn enumeration(&self, prefix: &str) -> Result<BTreeMap<u16, String>> {
+        if let Some(kept) = self.pak.kept_copy() {
+            let stored = kept
+                .result(prefix)
+                .context("保存したゲームデータに対応表がありません")?;
+            return Ok(serde_json::from_str(stored)?);
+        }
+        let values = crate::learn::enumeration(self.path(), prefix)?;
+        self.enumerations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(prefix.to_owned(), serde_json::to_string(&values)?);
+        Ok(values)
     }
 
     fn version_in(pak: &Pak) -> Result<String> {
@@ -159,9 +209,7 @@ impl Assets {
             .lines()
             .find_map(|line| line.strip_prefix("ProjectVersion="))
             .map(str::trim)
-            .filter(|v| {
-                !v.is_empty() && v.len() <= 64 && v.split('.').all(|n| n.parse::<u32>().is_ok())
-            })
+            .filter(|v| kept::valid_version(v))
             .context("ゲームのバージョンを取得できません")?
             .to_owned())
     }
@@ -172,22 +220,70 @@ impl Assets {
         art_cache::ArtCache::forget(version, path)
     }
 
-    fn load(path: &Path, art: bool) -> Result<Self> {
+    pub(crate) fn from_installation(path: &Path) -> Result<Self> {
+        Self::load(path, true, false, None)
+    }
+
+    pub(crate) fn staged(path: &Path, dir: &Path) -> Result<Self> {
+        Self::load(path, true, false, Some(dir.to_owned()))
+    }
+    pub(crate) fn staged_dir(&self) -> Option<&Path> {
+        self.staging.as_deref()
+    }
+
+    pub(crate) fn cache_dir(&self) -> Option<PathBuf> {
+        self.staging
+            .as_ref()
+            .map(|d| d.join("GameData"))
+            .or_else(crate::dex::snapshot_dir)
+    }
+
+    pub(crate) fn finish_reload(&mut self, root: &Path) -> Result<()> {
+        let data = self
+            .cache_dir()
+            .context("ゲームデータの準備が完了していません")?;
+        let art = self
+            .art
+            .dir
+            .as_ref()
+            .filter(|_| self.art.complete())
+            .context("画像の保存を確認できません")?;
+        let source = data.join(format!("source-{}.bin", self.version));
+        kept::verify(&source)?;
+        crate::dex::dump::verify(self)?;
+        let measured = data.join(format!("measured-{}.json", self.version));
+        anyhow::ensure!(
+            crate::prepare::measured(self).is_some(),
+            "確認結果を保存できません"
+        );
+        let tables = data.join(format!("tables-{}-{}.bin", self.version, self.language()));
+        let target = root
+            .join("Art")
+            .join(art.file_name().context("画像の保存先が不正です")?);
+        crate::prepare::install(root, &[&measured, &tables, art, &source])?;
+        self.art.dir = Some(target);
+        self.staging = None;
+        Ok(())
+    }
+
+    fn load(path: &Path, art: bool, reuse: bool, staging: Option<PathBuf>) -> Result<Self> {
         // The copy kept for this very game build, when there is one: the
         // game itself is then only looked at for its size and time.
         // Its art and decoded tables must be kept too.
-        let kept = art
-            .then(|| kept::find(path, &pak::language()))
+        let language = pak::language();
+        let kept = reuse
+            .then(|| kept::find(path, &language))
             .flatten()
             .filter(|(_, head)| {
-                art_cache::ArtCache::open(&head.version, path).complete()
-                    && crate::dex::dump::ready_at(path, &head.version)
+                crate::prepare::measured_at(path, &head.version).is_some()
+                    && art_cache::ArtCache::open(&head.version, path).complete()
+                    && crate::dex::dump::ready_at(path, &head.version, &language)
             })
-            .and_then(|(p, head)| Some((Pak::kept(&p).ok()?, head.version)));
+            .and_then(|(p, head)| Some((Pak::kept(&p, language.clone()).ok()?, head.version)));
         let (pak, version) = match kept {
             Some(found) => found,
             None => {
-                let pak = Pak::open(path)?;
+                let pak = Pak::open(path, language)?;
                 let version = Self::version_in(&pak)?;
                 (pak, version)
             }
@@ -197,7 +293,11 @@ impl Assets {
         // Reading tables only leaves the art out, and faces unprepared on
         // disk: they are made again in memory when asked for.
         let (art, skill_palette, pal_icons, glyphs) = if art {
-            let art = art_cache::ArtCache::open(&version, path);
+            let art = if let Some(root) = &staging {
+                art_cache::ArtCache::in_folder(&version, path, Some(root.join("Art")))
+            } else {
+                art_cache::ArtCache::open(&version, path)
+            };
             let palette = skill_art::SkillPalette::load(&pak, &art);
             let icons = pal_icons::load(&pak, &art);
             let glyphs = ui_glyphs::load(&pak, &art);
@@ -214,12 +314,14 @@ impl Assets {
             shops: Default::default(),
             reflection: Default::default(),
             balance: Default::default(),
+            enumerations: Default::default(),
             partner_icons: Default::default(),
             tables: Default::default(),
             skill_palette,
             pal_icons,
             glyphs,
             path: path.to_owned(),
+            staging,
             pak,
             version,
             names,
@@ -230,6 +332,10 @@ impl Assets {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        &self.pak.language
     }
 
     pub fn version(&self) -> &str {
@@ -245,37 +351,22 @@ impl Assets {
 
     /// Read quest class defaults referenced by the game's own data tables.
     /// This only decodes package bytes, never instantiates Blueprint objects.
-    pub(crate) fn quest_package(&self, path: &str) -> Result<(Vec<String>, Vec<u8>)> {
+    fn quest_path(path: &str) -> Result<String> {
         let sub = path
             .strip_prefix("/Game/Pal/Blueprint/")
             .filter(|s| allowed_package(s))
             .context("クエストの参照先を確認できません")?;
-        let table = Table::package(&self.pak, &format!("Pal/Content/Pal/Blueprint/{sub}"))?;
-        Ok((table.names, table.data))
+        Ok(format!("Pal/Content/Pal/Blueprint/{sub}"))
     }
 
-    /// Any package's FName pool and .uexp, for private checks only.
-    #[doc(hidden)]
-    pub fn package_for_qa(&self, path: &str) -> Result<(Vec<String>, Vec<u8>)> {
-        let table = Table::package(&self.pak, path)?;
+    pub(crate) fn quest_imports(&self, path: &str) -> Result<Vec<(String, i32)>> {
+        let p = package::Package::open(&self.pak, &Self::quest_path(path)?, ".uasset", false)?;
+        Ok(p.imports.into_iter().map(|m| (m.name, m.outer)).collect())
+    }
+
+    pub(crate) fn quest_package(&self, path: &str) -> Result<(Vec<String>, Vec<u8>)> {
+        let table = Table::package(&self.pak, &Self::quest_path(path)?)?;
         Ok((table.names, table.data))
-    }
-    /// Any file's size and `len` bytes of it from `start`, read from the
-    /// game's PAK, for private checks only.
-    #[doc(hidden)]
-    pub fn file_for_qa(&self, path: &str, start: u64, len: u64) -> Result<(u64, Vec<u8>)> {
-        let size = self.pak.game_size(path)?;
-        let len = len.min(size.saturating_sub(start));
-        Ok((size, self.pak.load_range(path, start, len)?))
-    }
-    /// Paths in the PAK under `dir` ending in `suffix`, for private checks only.
-    #[doc(hidden)]
-    pub fn files_for_qa(&self, dir: &str, suffix: &str) -> Vec<String> {
-        self.pak
-            .files_in(dir, suffix)
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
     }
 
     pub fn character(&self, id: &str, npc: Option<&str>) -> Option<String> {
@@ -309,7 +400,26 @@ impl Assets {
 
     /// A text table's rows by key, in the language game text is read in.
     pub fn texts(&self, stem: &str) -> Result<std::collections::HashMap<String, String>> {
-        tables::labels(&self.pak, stem)
+        tables::labels(&self.pak, stem).or_else(|error| {
+            if !matches!(stem, "DT_DungeonNameText" | "DT_MapRespawnPointInfoText") {
+                return Err(error);
+            }
+            let table = self.data_table(stem)?;
+            let rows = table
+                .rows
+                .iter()
+                .filter_map(|(key, value)| {
+                    let text = value.get("TextData")?.text()?;
+                    (!matches!(text.trim(), "" | "-") && !placeholder(text))
+                        .then(|| (key.to_ascii_lowercase(), text.to_owned()))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            if rows.is_empty() {
+                Err(error)
+            } else {
+                Ok(rows)
+            }
+        })
     }
 
     /// A Pal's face, prepared as the UI marks are: colour carried under
@@ -411,6 +521,11 @@ impl Assets {
                     .chain(crate::save::atlas::lab::art_paths())
                     .map(|p| format!("Pal/Content/Pal/Texture/UI/{p}")),
             )
+            .chain(
+                [RECRUITER_ART, ARENA_RANK_ART]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
             .collect();
         paths.sort();
         paths.dedup();
@@ -424,6 +539,8 @@ impl Assets {
             .clamp(1, 8);
         progress(0, paths.len());
         self.prepare_partner_badges();
+        // Read now, so the kept copy holds the blueprint it comes from.
+        let _ = self.expedition_stages();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
@@ -437,10 +554,49 @@ impl Assets {
         });
     }
 
+    /// The expedition stage banners by the banner number of the stage
+    /// table (`UI_ART` paths), read from the cases of the game's
+    /// GetTeamMissionDungeonTexture: an EX_ByteConst case, then an
+    /// EX_SoftObjectConst holding the texture's path as an EX_StringConst.
+    pub fn expedition_stages(&self) -> BTreeMap<u8, &'static str> {
+        const LIBRARY: &str = "Pal/Content/Pal/Blueprint/UI/System/BP_PalUIFunctionLibrary";
+        const MARK: &[u8] = b"\x67\x1f/Game/Pal/Texture/UI/IngameMenu/";
+        let Ok(lib) = package::Package::open(&self.pak, LIBRARY, ".uasset", true) else {
+            return BTreeMap::new();
+        };
+        let body = lib.body().unwrap_or_default();
+        let mut out = BTreeMap::new();
+        let mut from = 0;
+        while let Some(at) = body[from..]
+            .windows(MARK.len())
+            .position(|w| w == MARK)
+            .map(|p| p + from)
+        {
+            from = at + MARK.len();
+            let Some(&[0x24, case]) = at.checked_sub(2).and_then(|p| body.get(p..at)) else {
+                continue;
+            };
+            let end = body[from..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(body.len(), |e| e + from);
+            let name = String::from_utf8_lossy(&body[from..end]);
+            let name = name.split('.').next().unwrap_or_default();
+            if let Some(path) = UI_ART.iter().find(|p| {
+                p.strip_prefix("IngameMenu/")
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    && p.contains("expedition_Stage")
+            }) {
+                out.entry(case).or_insert(*path);
+            }
+        }
+        out
+    }
+
     /// Notes that every image of this build is prepared: with the kept
     /// copy, later starts read nothing from the game.
-    pub fn mark_art_complete(&self) {
-        self.art.mark_complete();
+    pub fn mark_art_complete(&self) -> bool {
+        self.art.mark_complete()
     }
 
     /// Optional UI textures, prepared once per game build and kept under
@@ -457,9 +613,13 @@ impl Assets {
     }
 }
 
+pub(crate) const RECRUITER_ART: &str =
+    "Pal/Content/Pal/Texture/PalIcon/Normal/T_Visitor_Recruiter_icon_normal";
+pub(crate) const ARENA_RANK_ART: &str = "Pal/Content/Pal/Texture/UI/Arena/T_icon_arena_rank_06";
+
 /// The menu textures pages draw by path (below `Texture/UI/`), prepared
 /// with the item icons.
-pub const UI_ART: [&str; 12] = [
+pub const UI_ART: [&str; 22] = [
     "Main_Menu/T_icon_tech_point_0",
     "Main_Menu/T_icon_tech_point_1",
     "Main_Menu/T_Icon_foodamount_on",
@@ -472,6 +632,16 @@ pub const UI_ART: [&str; 12] = [
     "Arena/T_icon_arena_rank_04",
     "Arena/T_icon_arena_rank_05",
     "Arena/T_icon_arena_rank_06",
+    "IngameMenu/T_image_expedition_Stage_00",
+    "IngameMenu/T_image_expedition_Stage_01",
+    "IngameMenu/T_image_expedition_Stage_02",
+    "IngameMenu/T_image_expedition_Stage_03",
+    "IngameMenu/T_image_expedition_Stage_04",
+    "IngameMenu/T_image_expedition_Stage_05",
+    "IngameMenu/T_image_expedition_Stage_06",
+    "IngameMenu/T_image_expedition_Stage_07",
+    "IngameMenu/T_image_expedition_Stage_08",
+    "IngameMenu/T_image_expedition_Stage_09",
 ];
 
 /// Whether pages may draw `path` (below `Texture/UI/`): prepared with
@@ -575,4 +745,73 @@ fn rarity_keys(d: &[u8]) -> Option<[u32; 5]> {
     Some(std::array::from_fn(|k| {
         (srgb(channels[0][k]) << 16) | (srgb(channels[1][k]) << 8) | srgb(channels[2][k])
     }))
+}
+
+/// Local directory observations. An overlapping table is evidence of a
+/// potential override, not proof of a mod's load order or active state.
+#[derive(Default)]
+pub struct ExtraTables {
+    pub packs: usize,
+    pub unknown: usize,
+    pub base: usize,
+    pub overlaps: Vec<String>,
+    pub additions: Vec<String>,
+}
+impl Assets {
+    pub fn extra_tables(&self) -> ExtraTables {
+        let tables = self.pak.table_maps().0;
+        let mut out = ExtraTables {
+            base: tables.len(),
+            ..Default::default()
+        };
+        let Some(root) = self.path().parent() else {
+            return out;
+        };
+        let mut dirs = vec![(root.to_owned(), 0)];
+        let mut remaining = 4096usize;
+        while let Some((dir, level)) = dirs.pop() {
+            let Ok(items) = std::fs::read_dir(dir) else {
+                out.unknown += 1;
+                continue;
+            };
+            for entry in items.flatten() {
+                if remaining == 0 || out.packs >= 128 {
+                    out.unknown += 1;
+                    return out;
+                }
+                remaining -= 1;
+                let Ok(ty) = entry.file_type() else { continue };
+                let path = entry.path();
+                if ty.is_dir() && level < 4 {
+                    dirs.push((path, level + 1));
+                    continue;
+                }
+                if !ty.is_file()
+                    || !path
+                        .extension()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("pak"))
+                    || path == self.path()
+                {
+                    continue;
+                }
+                out.packs += 1;
+                let Ok(rows) = Pak::extra_tables(&path) else {
+                    out.unknown += 1;
+                    continue;
+                };
+                for (k, v) in rows {
+                    if tables.get(&k) == Some(&v) {
+                        out.overlaps.push(k)
+                    } else {
+                        out.additions.push(k)
+                    }
+                }
+            }
+        }
+        for keys in [&mut out.overlaps, &mut out.additions] {
+            keys.sort();
+            keys.dedup()
+        }
+        out
+    }
 }

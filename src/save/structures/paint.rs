@@ -71,11 +71,7 @@ fn coating(color: Option<Color>) -> Coating {
 }
 
 pub(super) fn palette(w: &World, player: usize, updates: &Updates) -> Option<Palette> {
-    let user = w.profiles.get(player)?.user;
-    if user[..12] != [0; 12]
-        || user[12..] != 1u32.to_le_bytes()
-        || !w.files.as_ref()?.contains(Path::new(LOCAL))
-    {
+    if !w.is_host(player) || !w.files.as_ref()?.contains(Path::new(LOCAL)) {
         return None;
     }
     parse_local(&w.setting_read(updates, Path::new(LOCAL)).ok()?).ok()
@@ -87,6 +83,7 @@ impl Palette {
             .iter()
             .enumerate()
             .map(|(i, &c)| Setting {
+                category: None,
                 section: "建築色".into(),
                 key: format!("{PREFIX}{}", i + 1),
                 name: format!("パレット {:02}", i + 1),
@@ -102,7 +99,18 @@ impl Palette {
             self.colors
                 .iter()
                 .enumerate()
-                .map(|(i, &c)| (format!("{}", i + 1), format!("色 {:02}　{}", i + 1, hex(c)))),
+                .filter(|(i, c)| !self.colors[..*i].contains(c))
+                .map(|(i, &c)| {
+                    let indices = self
+                        .colors
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| **v == c)
+                        .map(|(j, _)| format!("{:02}", j + 1))
+                        .collect::<Vec<_>>()
+                        .join("・");
+                    ((i + 1).to_string(), format!("色 {indices}　{}", hex(c)))
+                }),
         );
         rows
     }
@@ -227,7 +235,7 @@ impl Groups {
             let n = group.offsets.len();
             let painted = group.offsets.iter().filter(|&&at| d[at + 16] == 1).count();
             out.push(Entry{
-                setting:Setting{section:"一括塗装".into(),key:format!("coat/{camp}/{name}"),name:format!("拠点{camp} {}　{n} 件",group.label),
+                setting:Setting{ category: None,section:"一括塗装".into(),key:format!("coat/{camp}/{name}"),name:format!("拠点{camp} {}　{n} 件",group.label),
                     detail:format!("{name}　塗装済み {painted}/{n}。対象すべてを変更。建築色を同時編集すると変更後のパレットを使用。"),
                     value,control:Control::Choice(choices)},
                 field:Field::Paint(Box::new(group)),

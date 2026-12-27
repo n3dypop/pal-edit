@@ -2,7 +2,7 @@
 //! handed to the creation page. (The training-preset panel was retired in
 //! favour of the passive and move presets beside each skill heading.)
 use super::*;
-use pal_edit::preset::{Part, Preset};
+use pal_edit::preset::Preset;
 
 impl Editor {
     pub(super) fn pick_template(&mut self, cx: &mut Context<Self>) {
@@ -27,72 +27,59 @@ fn template_name(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     stem.strip_prefix("Pal-").unwrap_or(&stem).to_owned()
 }
-pub(super) fn summary(p: &Preset, g: &Game) -> Vec<(Part, &'static str, String)> {
-    let names = |v: &[String], passive| {
-        if v.is_empty() {
-            "なし".into()
-        } else {
-            v.iter()
-                .map(|x| g.name(x, passive))
-                .collect::<Vec<_>>()
-                .join("・")
-        }
-    };
-    let work = p
-        .work
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v > 0)
-        .map(|(i, val)| format!("{} +{val}", WORK_LABELS[i]))
-        .collect::<Vec<_>>()
-        .join("　");
-    vec![
-        (Part::Level, "レベル", p.level.to_string()),
-        (
-            Part::Talent,
-            "個体値　HP / 攻撃 / 防御",
-            format!("{} / {} / {}", p.iv[0], p.iv[1], p.iv[2]),
-        ),
-        (
-            Part::Rank,
-            "濃縮",
-            format!("★{}　進捗 {}", p.rank.saturating_sub(1), p.progress),
-        ),
-        (
-            Part::Souls,
-            "パルソウル",
-            p.souls.map(|v| v.to_string()).join(" / "),
-        ),
-        (
-            Part::Work,
-            "作業適性の強化",
-            if work.is_empty() {
-                "なし".into()
-            } else {
-                work
-            },
-        ),
-        (Part::Friendship, "信頼度", p.friendship.to_string()),
-        (
-            Part::Awakened,
-            "覚醒",
-            if p.awakened {
-                "覚醒済み"
-            } else {
-                "未覚醒"
-            }
-            .into(),
-        ),
-        (Part::Gender, "性別", gender_name(&p.gender).into()),
-        (Part::Passives, "パッシブ", names(&p.passives, true)),
-        (
-            Part::Moves,
-            "習得技と装備技",
-            format!(
-                "習得　{}\n装備　{}",
-                names(&p.learned, false),
-                names(&p.equipped, false)
+impl Editor {
+    pub(super) fn template_summary(&self, p: &Preset) -> Vec<(&'static str, Div)> {
+        let plain = |v: String| note(v, self.colors.dim);
+        let work = p
+            .work
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v > 0)
+            .map(|(i, val)| format!("{} +{val}", WORK_LABELS[i]))
+            .collect::<Vec<_>>()
+            .join("　");
+        vec![
+            (
+                "濃縮",
+                plain(format!(
+                    "★{}　進捗 {}",
+                    p.rank.saturating_sub(1),
+                    p.progress
+                )),
             ),
-        ),
-    ]
+            (
+                "パルソウル",
+                plain(p.souls.map(|v| v.to_string()).join(" / ")),
+            ),
+            (
+                "覚醒",
+                plain(
+                    if p.awakened {
+                        "覚醒済み"
+                    } else {
+                        "未覚醒"
+                    }
+                    .into(),
+                ),
+            ),
+            ("レベル", plain(p.level.to_string())),
+            ("性別", plain(gender_name(&p.gender).into())),
+            ("装備技", self.skill_list(&p.equipped, false)),
+            ("パッシブ", self.skill_list(&p.passives, true)),
+            ("信頼度", plain(p.friendship.to_string())),
+            (
+                "個体値　攻撃 / 防御 / HP",
+                plain(TALENTS.map(|(i, _)| p.iv[i].to_string()).join(" / ")),
+            ),
+            (
+                "作業適性の強化",
+                plain(if work.is_empty() {
+                    "なし".into()
+                } else {
+                    work
+                }),
+            ),
+            ("習得技", self.skill_list(&p.learned, false)),
+        ]
+    }
 }

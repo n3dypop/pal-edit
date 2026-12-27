@@ -5,7 +5,7 @@ use pal_edit::save::structures::{Floor, FloorObject};
 pub(super) struct Group {
     pub anchor: usize,
     pub ids: BTreeSet<usize>,
-    pub z: i64,
+    pub z: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -22,7 +22,7 @@ pub(super) struct Marks {
 }
 
 impl Console {
-    fn stage_construction(&mut self, anchor: usize, row: usize, z: i64) -> Result<bool> {
+    fn stage_construction(&mut self, anchor: usize, row: usize, z: f64) -> Result<bool> {
         let (_, [x, y]) = self
             .destination()
             .context("Shift＋クリック、または地図で Enter を押して新設先を選択してください")?;
@@ -58,10 +58,10 @@ impl Console {
             .parse()
             .ok()
     }
-    pub(super) fn floors(&self, i: usize) -> Option<(usize, Vec<i64>)> {
+    pub(super) fn floors(&self, i: usize) -> Option<(usize, Vec<f64>)> {
         let j = self.view.anchors.get(&i)?.z?;
         let plan = self.view.plan.as_ref()?;
-        Some((j, plan.heights(self.object_no(i)?)))
+        Some((j, plan.levels(self.object_no(i)?)))
     }
     pub(super) fn floor_preview(&self, i: usize) -> Option<Floor> {
         let z = self.view.anchors.get(&i)?.z?;
@@ -69,7 +69,10 @@ impl Console {
             .group()
             .map(|g| g.z)
             .or_else(|| self.value(z).parse().ok())?;
-        self.view.plan.as_ref()?.floor(self.object_no(i)?, height)
+        self.view
+            .plan
+            .as_ref()?
+            .floor_at(self.object_no(i)?, height)
     }
     pub(super) fn group(&self) -> Option<&Group> {
         let no = self.object_no(self.active?)?;
@@ -99,10 +102,10 @@ impl Console {
             }
         }
     }
-    fn shift_destination(&self) -> Option<[i64; 3]> {
+    fn shift_destination(&self) -> Option<[f64; 3]> {
         let g = self.group()?;
         let [x, y] = self.destination()?.1;
-        Some([x, y, g.z])
+        Some([x as f64, y as f64, g.z])
     }
     pub(super) fn marks(&self, p: Projection) -> Marks {
         let (Some(plan), Some(g)) = (&self.view.plan, self.group()) else {
@@ -113,15 +116,18 @@ impl Console {
             ..Default::default()
         };
         for ob in plan.layer(g.anchor) {
-            if let Some(pt) = p.pixel(ob.xyz) {
-                let (x, y) = (f32::from(pt.x), f32::from(pt.y));
-                if (0.0..=p.side).contains(&x) && (0.0..=p.side).contains(&y) {
+            if let Some(uv) = p.bounds.project(ob.xyz) {
+                let pos = p.cam.place(uv);
+                if p.cam.inside(pos) {
+                    let [x, y] = pos.map(|v| v as f32 * p.side);
                     marks.dots.push((ob.no, x, y, g.ids.contains(&ob.no)));
                 }
             }
         }
         if let Some(dest) = self.shift_destination() {
-            marks.preview = plan.translated(g.anchor, &g.ids, dest).unwrap_or_default();
+            marks.preview = plan
+                .translated_at(g.anchor, &g.ids, dest)
+                .unwrap_or_default();
         }
         marks
     }
@@ -134,7 +140,7 @@ impl Console {
             .context("移設先を指定してください")?;
         let n = g.ids.len();
         ensure!(n > 1, "同じ階で移設する設備を追加してください");
-        let values = plan.shift(g.anchor, &g.ids, dest)?;
+        let values = plan.shift_at(g.anchor, &g.ids, dest)?;
         self.stage_positions(values)
     }
 
@@ -179,7 +185,7 @@ impl Console {
             };
             plan.export_layout(&path, group.anchor, &group.ids)?;
             return Ok(Some(format!(
-                "{} 台の種類と読込時の相対位置を保存しました",
+                "{} 台の種類と読み込み時の相対位置を保存しました",
                 group.ids.len()
             )));
         }
@@ -189,7 +195,7 @@ impl Console {
         let Some(path) = dialog.pick_file() else {
             return Ok(None);
         };
-        let changes = plan.import_layout(&path, group.anchor, &group.ids, dest)?;
+        let changes = plan.import_layout_at(&path, group.anchor, &group.ids, dest)?;
         let [x, y, z] = dest;
         let mut text = format!(
             "基準 #{} を X {x}　Y {y}　接地Z {z} に合わせ、{} 台の相対配置を変更予定に追加しますか？\n\n基準以外は同じ種類ごとに設備番号順で対応します。向き・内容物は各設備に残ります。\n",
@@ -354,7 +360,7 @@ impl Editor {
         &self,
         c: &Console,
         anchor: usize,
-        z: i64,
+        z: f64,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.colors;
@@ -416,7 +422,7 @@ impl Editor {
                 ))
                 .child(t.tool(
                     "shift-visible",
-                    Icon::Grid,
+                    Icon::ShiftArea,
                     "表示範囲の移設候補を追加",
                     t.fg,
                     cx,
@@ -461,7 +467,7 @@ impl Editor {
                 (
                     "layout-open",
                     Icon::Import,
-                    "配置図を読込　同じ種類と台数を選び、Shift＋クリックで移設先を指定",
+                    "配置図を読み込み　同じ種類と台数を選び、Shift＋クリックで移設先を指定",
                     true,
                 ),
             ] {
@@ -570,8 +576,8 @@ impl Editor {
         }
         bar.child(gap()).child(t.tool(
             "floor-svg",
-            Icon::Download,
-            "読込時の階層図をSVGで保存",
+            Icon::Export,
+            "読み込み時の階層図をSVGで保存",
             t.fg,
             cx,
             move |e, _| {
@@ -591,7 +597,7 @@ impl Editor {
                 match plan.export_diagram(&path, anchor, &ids) {
                     Ok(()) => {
                         e.warning = false;
-                        e.notice = "読込時の階層図を保存しました".into();
+                        e.notice = "読み込み時の階層図を保存しました".into();
                     }
                     Err(err) => e.warn(format!("{err:#}")),
                 }
@@ -599,7 +605,7 @@ impl Editor {
         ))
     }
 
-    pub(super) fn set_floor(&mut self, axis: usize, height: i64) {
+    pub(super) fn set_floor(&mut self, axis: usize, height: f64) {
         if let Panel::Settings(c) = &mut self.panel
             && c.group().is_some()
             && let Some(g) = &mut c.view.group

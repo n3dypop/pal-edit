@@ -1,9 +1,12 @@
 [package]
 name = "pal-edit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Local Palworld save editor"
+
+[features]
+diagnostics = []
 
 [dependencies]
 anyhow = "1"
@@ -21,11 +24,12 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
+unicode-segmentation = "1"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm","Win32_System_Registry","Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm","Win32_System_Registry","Win32_System_Diagnostics_ToolHelp","Win32_Storage_FileSystem","Win32_System_SystemServices","Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 debug = 0

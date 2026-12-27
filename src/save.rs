@@ -14,7 +14,7 @@ mod egg;
 #[path = "save/events.rs"]
 mod events;
 #[path = "save/expedition.rs"]
-mod expedition;
+pub(crate) mod expedition;
 #[path = "save/exploration.rs"]
 mod exploration;
 pub use exploration::camp_workers;
@@ -28,8 +28,11 @@ mod guild_transfer;
 mod gvas;
 #[path = "save/inventory.rs"]
 mod inventory;
-pub(crate) use inventory::item_ids;
-pub use inventory::{ItemSetPlan, ItemStack, RESERVED_NOTE, check_item_stacks, read_item_stacks};
+pub use inventory::{
+    ItemLimits, ItemSetPlan, ItemStack, RESERVED_NOTE, WITHDRAW_NOTE, check_item_stacks,
+    item_limits, read_item_stacks,
+};
+pub(crate) use inventory::{item_ids, item_order};
 #[path = "save/options.rs"]
 mod options;
 #[path = "save/player.rs"]
@@ -56,8 +59,8 @@ pub mod transfer;
 pub mod transform;
 pub use edit::HpCaps;
 pub use files::backup;
-pub use files::{global_file, set_global_file};
-pub(crate) use player::tables::QuestCache;
+pub use files::{GlobalSource, check_running, global_file, set_global_file};
+pub(crate) use player::tables::{QuestCache, join_characters};
 pub use storage::Storage;
 #[path = "save/training.rs"]
 mod training;
@@ -72,10 +75,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SUPPORTED_REVISION: u32 = 106683;
+/// The game revisions whose worlds can be edited. A world keeps the
+/// revision that last wrote it until the game saves it again, and 1.1.1
+/// (106792) writes the same format as 1.1.0 (106683).
+const REVISIONS: [u32; 2] = [106683, 106792];
+/// The `Version` those revisions write.
+const FORMAT: u32 = 100;
+
+/// Whether a world last written by this version and revision can be edited.
+fn editable(version: u32, revision: u32) -> bool {
+    version == FORMAT && REVISIONS.contains(&revision)
+}
 const IV: [&str; 3] = ["Talent_HP", "Talent_Shot", "Talent_Defense"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Location {
     Party,
     Box,
@@ -94,6 +109,25 @@ pub struct Stats {
     pub passives: Vec<String>,
     pub learned: Vec<String>,
     pub equipped: Vec<String>,
+}
+
+impl Stats {
+    /// Equipped initial moves can be absent from MasteredWaza. A new
+    /// assignment must still be learned or already equipped in the save.
+    pub(crate) fn permits_equipped(&self, original: &Stats, id: &str) -> bool {
+        let has = |set: &[String]| set.iter().any(|v| v.eq_ignore_ascii_case(id));
+        has(&self.learned) || (has(&original.equipped) && !has(&original.learned))
+    }
+
+    pub(crate) fn known_moves(&self) -> Vec<String> {
+        let mut moves = self.learned.clone();
+        for id in &self.equipped {
+            if !moves.iter().any(|v| v.eq_ignore_ascii_case(id)) {
+                moves.push(id.clone());
+            }
+        }
+        moves
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -174,7 +208,85 @@ pub struct World {
     plan_cache: structures::PlanCache,
 }
 
+// A settings preview can retain the previous world while copies are
+// staged or undone. Share immutable file buffers, never the preview cache.
+impl Clone for World {
+    fn clone(&self) -> Self {
+        Self {
+            title: self.title.clone(),
+            players: self.players.clone(),
+            pals: self.pals.clone(),
+            revision: self.revision,
+            modded: self.modded,
+            player_levels: self.player_levels.clone(),
+            files: self.files.clone(),
+            index: self.index.clone(),
+            profiles: self.profiles.clone(),
+            copies: self.copies.clone(),
+            plan_cache: Default::default(),
+        }
+    }
+}
+
+/// Global storage may contain an ID also present in this world. Neither
+/// player indices nor slot numbers identify a Pal across a rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PalKey {
+    instance: gvas::Guid,
+    location: Location,
+    owner: Option<gvas::Guid>,
+}
+
+fn host_uid(id: &gvas::Guid) -> bool {
+    id[..12] == [0; 12] && id[12..] == 1u32.to_le_bytes()
+}
+
 impl World {
+    // LocalData belongs to the host, independent of the player list order.
+    fn is_host(&self, player: usize) -> bool {
+        self.profiles.get(player).is_some_and(|p| host_uid(&p.user))
+    }
+
+    /// Stable identity for a comparison. The local host UID alone is the
+    /// same in unrelated single player saves.
+    pub fn player_identity(&self, player: usize) -> Option<([u8; 16], [u8; 16])> {
+        let p = self.profiles.get(player)?;
+        (p.instance != [0; 16] && p.user != [0; 16]).then_some((p.user, p.instance))
+    }
+    pub fn missing_containers(&self) -> &[(usize, String)] {
+        &self.index.missing
+    }
+    pub fn pal_key(&self, pal: &Pal) -> PalKey {
+        PalKey {
+            instance: pal.instance,
+            location: pal.location,
+            owner: pal.player.map(|i| self.profiles[i].user),
+        }
+    }
+
+    /// Only for restoring view focus. A mutation must always use find_pal
+    /// and stop if it cannot identify its target.
+    pub fn focus_after_save(&self, key: PalKey, slot: u32) -> Option<usize> {
+        self.find_pal(key).or_else(|| {
+            self.pals
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.location == key.location && self.pal_key(p).owner == key.owner)
+                .min_by_key(|(_, p)| p.slot.abs_diff(slot))
+                .map(|(i, _)| i)
+        })
+    }
+
+    pub fn find_pal(&self, key: PalKey) -> Option<usize> {
+        let mut matches = self
+            .pals
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| self.pal_key(p) == key);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
     fn title(files: &files::Snapshot) -> Result<String> {
         let data = codec::decode(&files.read(Path::new("LevelMeta.sav"))?)?;
         let top = gvas::open(&data, "/Script/Pal.PalWorldBaseInfoSaveGame")?;
@@ -190,13 +302,25 @@ impl World {
     fn from_snapshot(files: files::Snapshot) -> Result<Self> {
         let mut profiles = Vec::new();
         for path in files.players() {
-            let data =
-                codec::decode(&files.read(path)?).context("プレイヤーの展開に失敗しました")?;
-            profiles.push(roster::Profile::read(&data).context("プレイヤーの解析に失敗しました")?);
+            let name = path.display().to_string();
+            let mut profile = (|| -> Result<_> {
+                let data = codec::decode(&files.read(path)?)
+                    .map_err(input_error)
+                    .context("プレイヤーの展開に失敗しました")?;
+                roster::Profile::read(&data)
+                    .map_err(input_error)
+                    .context("プレイヤーの解析に失敗しました")
+            })()
+            .with_context(|| name.clone())?;
+            profile.source = name;
+            profiles.push(profile);
         }
         let packed = files.read(Path::new("Level.sav"))?;
-        let data = codec::decode(&packed).context("Level.sav の展開に失敗しました")?;
+        let data = codec::decode(&packed)
+            .map_err(input_error)
+            .context("Level.sav の展開に失敗しました")?;
         let parsed = roster::parse(&data, &profiles, &packed[8..12] == b"PlM1")
+            .map_err(input_error)
             .context("Level.sav の解析に失敗しました")?;
         let index = storage::Index::from_parsed(&parsed);
         Ok(Self {
@@ -227,6 +351,22 @@ impl World {
             .or_else(|| account?.pending.as_ref().map(|b| b.as_slice()));
         files::export(self.files.as_ref(), account.zip(data), dest, &updates)
     }
+    pub(crate) fn export_draft(
+        &self,
+        dest: &Path,
+        edits: &BTreeMap<usize, Stats>,
+        caps: &edit::HpCaps,
+    ) -> Result<()> {
+        let (updates, global) = self.prepare(edits, caps)?;
+        files::export_draft(
+            self.files.as_ref(),
+            self.index.account.as_ref(),
+            global.as_deref(),
+            dest,
+            &updates,
+        )
+    }
+
     /// The opened files' sizes on disk, by full path.
     pub fn file_sizes(&self) -> std::collections::HashMap<PathBuf, u64> {
         self.files
@@ -234,36 +374,19 @@ impl World {
             .map(files::Snapshot::sizes)
             .unwrap_or_default()
     }
-    /// While `run` overwrites the opened files, a note in the world folder
-    /// names the backup, so a save cut short is found when it is opened.
-    pub(crate) fn while_saving<T>(
-        &self,
-        backup: &Path,
-        run: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let note = self
-            .files
-            .as_ref()
-            .context("ワールドがありません")?
-            .dir()
-            .join(files::SAVING);
-        std::fs::write(&note, backup.display().to_string())?;
-        let result = run();
-        std::fs::remove_file(&note)?;
-        result
-    }
-    /// Writes the edits over the opened files. Returns the files replaced.
+    /// Resolve the entire write set before acquiring any recovery markers.
     pub(crate) fn overwrite(
         &self,
         edits: &BTreeMap<usize, Stats>,
         caps: &edit::HpCaps,
-    ) -> Result<Vec<PathBuf>> {
+        backup: &Path,
+    ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
         let (updates, global) = self.prepare(edits, caps)?;
         let account = self.index.account.as_ref();
         let data = global
             .as_deref()
             .or_else(|| account?.pending.as_ref().map(|b| b.as_slice()));
-        files::overwrite(self.files.as_ref(), account.zip(data), &updates)
+        files::overwrite(self.files.as_ref(), account.zip(data), &updates, backup)
     }
     pub fn pending(&self) -> bool {
         self.pending_files().next().is_some()
@@ -315,7 +438,7 @@ impl World {
             let mut expected = roster::parse(&before, &self.profiles, &packed[8..12] == b"PlM1")?;
             ensure!(
                 self.pals.get(..self.index.normal) == Some(&expected.pals[..]),
-                "読込後に個体一覧が変更されています。開き直してください"
+                "読み込み後に個体一覧が変更されています。開き直してください"
             );
             let mut batch =
                 edit::modifications(&before, &expected.pals, &expected.layouts, &normal, caps)?;
@@ -383,5 +506,157 @@ impl World {
         }
         ensure!(count == edits.len(), "変更する個体の保管場所が不明です");
         Ok((updates, global))
+    }
+}
+
+/// Keep decoder internals out of the save dialog. The local diagnostic
+/// contains only the decoder error, without the save or the file path.
+fn input_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<std::str::Utf8Error>()
+        || error.is::<std::string::FromUtf16Error>()
+        || error.is::<oozextract::OozError>()
+        || error.is::<zip::result::ZipError>()
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) || e.to_string().contains("checksum")
+                || e.to_string().contains("deflate")
+        })
+    {
+        if let Some(dir) = crate::home::sub("Logs")
+            && std::fs::create_dir_all(&dir).is_ok()
+        {
+            let _ = std::fs::write(dir.join("last-decode-error.txt"), format!("{error:#}"));
+        }
+        return anyhow::anyhow!("データが壊れているか、未対応の形式です");
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_equipment_counts_for_inheritance_without_unlocking_new_moves() {
+        let mut before = roster::stats(
+            &[],
+            &gvas::Fields {
+                map: Default::default(),
+                terminator: 0,
+            },
+        )
+        .unwrap();
+        before.learned = vec!["learned".into()];
+        before.equipped = vec!["Initial".into(), "Learned".into()];
+        let mut after = before.clone();
+        assert_eq!(after.known_moves(), ["learned", "Initial"]);
+        assert!(after.permits_equipped(&before, "initial"));
+        after.learned.clear();
+        assert!(!after.permits_equipped(&before, "learned"));
+        assert!(!after.permits_equipped(&before, "new"));
+    }
+
+    #[test]
+    fn selection_survives_copy_and_reordering_without_changing_a_preview() {
+        let profile = |user| roster::Profile {
+            source: String::new(),
+            user,
+            instance: [0; 16],
+            party: [0; 16],
+            storage: [0; 16],
+            bags: vec![],
+        };
+        let mut host = [0; 16];
+        host[12] = 1;
+        let pal = Pal {
+            id: String::new(),
+            rare: false,
+            on_expedition: false,
+            imported: false,
+            npc: None,
+            skin: None,
+            location: Location::Box,
+            slot: 1,
+            player: Some(1),
+            editable: true,
+            instance: [5; 16],
+            vitals: Vitals::default(),
+            stats: roster::stats(
+                &[],
+                &gvas::Fields {
+                    map: Default::default(),
+                    terminator: 0,
+                },
+            )
+            .unwrap(),
+        };
+        let mut world = std::sync::Arc::new(World {
+            title: None,
+            players: vec![],
+            pals: vec![pal.clone()],
+            revision: 0,
+            modded: false,
+            player_levels: vec![],
+            files: None,
+            index: Default::default(),
+            profiles: vec![profile([1; 16]), profile(host)],
+            copies: vec![],
+            plan_cache: Default::default(),
+        });
+        assert!(!world.is_host(0) && world.is_host(1) && !world.is_host(2));
+        let key = world.pal_key(&pal);
+        let preview = world.clone();
+        let w = std::sync::Arc::make_mut(&mut world);
+        w.profiles.swap(0, 1);
+        w.pals[0].player = Some(0);
+        w.pals[0].slot = 7;
+        w.pals.insert(
+            0,
+            Pal {
+                instance: [6; 16],
+                ..pal.clone()
+            },
+        );
+        w.pals.push(pal.clone());
+        w.pals.push(Pal {
+            location: Location::Dimension,
+            player: Some(0),
+            ..pal
+        });
+        assert_eq!(w.find_pal(key), Some(1));
+        assert_eq!(preview.find_pal(key), Some(0));
+        assert_eq!(preview.pals.len(), 1);
+        let mut global = w.pals[1].clone();
+        global.location = Location::Global;
+        global.player = None;
+        let global_key = w.pal_key(&global);
+        let global_index = w.pals.len();
+        w.pals.push(global.clone());
+        assert_eq!(w.find_pal(key), Some(1));
+        assert_eq!(w.find_pal(global_key), Some(global_index));
+        global.slot += 1;
+        w.pals.push(global);
+        assert_eq!(w.find_pal(global_key), None);
+        assert_eq!(w.find_pal(key), Some(1));
+        w.pals.truncate(global_index);
+        w.pals.push(w.pals[1].clone());
+        assert_eq!(w.find_pal(key), None);
+        w.pals.pop();
+        w.pals.remove(1);
+        assert_eq!(w.find_pal(key), None);
+        assert_eq!(w.focus_after_save(key, 7), None);
+        w.pals[0].player = Some(0);
+        assert_eq!(w.focus_after_save(key, 7), Some(0));
+    }
+
+    #[test]
+    fn only_checked_revisions_are_editable() {
+        assert!(REVISIONS.iter().all(|&r| editable(FORMAT, r)));
+        assert!(!editable(FORMAT, 106792 + 1) && !editable(FORMAT + 1, 106792));
+        // The supported game writes one of them.
+        let own = crate::gate::SUPPORTED_GAME.rsplit('.').next().unwrap();
+        assert_eq!(own.parse(), Ok(REVISIONS[1]));
     }
 }

@@ -93,7 +93,7 @@ impl Sign {
     pub(super) fn patch(&self, patch: &mut Patches, value: &str) -> Result<()> {
         ensure!(
             !value.contains(['<', '>']) && (value.is_empty() || !value.trim().is_empty()),
-            "看板にタグや空白だけの文字列は使えません"
+            "看板には < と > を含む文字列や、空白だけの文字列は使えません"
         );
         let mut text = if value.is_empty() {
             vec![0; 4]
@@ -144,6 +144,7 @@ pub(super) fn sign(d: &[u8], part: &Part<'_>, out: &mut Vec<Entry>) -> Result<()
             size: ancestor.body.len(),
         })),
         setting: Setting {
+            category: None,
             section: "看板".into(),
             key: format!("sign/{}", part.no),
             name: part.title.into(),
@@ -184,6 +185,7 @@ pub(super) struct Mapping {
 }
 
 struct Candidate {
+    template_ok: bool,
     no: usize,
     kind: String,
     title: String,
@@ -418,8 +420,9 @@ impl Mapping {
             z.to_bits()
         );
         let location = format!("#{}　X {x:.0}　Y {y:.0}　Z {z:.0}", part.no);
-        self.candidates.push(Candidate {
+        let mut candidate = Candidate {
             no: part.no,
+            template_ok: false,
             kind: part.name.to_string(),
             title: part.title.to_string(),
             base: part.base,
@@ -436,7 +439,10 @@ impl Mapping {
                 reverse: 0,
                 chest: None,
             },
-        });
+        };
+        candidate.template_ok =
+            Target::template(d, part.object, &candidate.place, part.name).is_ok();
+        self.candidates.push(candidate);
         Ok(())
     }
 
@@ -525,7 +531,7 @@ impl Mapping {
             );
             for entry in group {
                 rows.push((entry.no,Entry{
-                    setting:Setting{
+                    setting:Setting{ category: None,
                         section:"配置交換".into(),key:format!("swap/{}",entry.no),
                         name:format!("{}　位置",entry.title),
                         detail:"同じ拠点・種類の設備と位置・向き・接続先を交換。収納内容や個別設定は設備と一緒に移動します。".into(),

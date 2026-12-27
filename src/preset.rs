@@ -1,15 +1,12 @@
 //! Portable training data, without instance, account, inventory or guild data.
+use crate::gate::limits;
 use crate::{
-    gate::{Game, Mode, SUPPORTED_GAME},
-    save::{Stats, WORK_COUNT, World},
+    gate::{Game, Mode, SUPPORTED_GAME, accepts},
+    save::{Stats, WORK_COUNT},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
-    path::Path,
-};
+use std::{collections::BTreeSet, io::Read, path::Path};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {
@@ -59,12 +56,7 @@ impl Preset {
         let t = &s.training;
         // Native skills can be equipped without an explicit MasteredWaza row.
         // A portable build must keep those moves when applied to another Pal.
-        let mut learned = s.learned.clone();
-        for id in &s.equipped {
-            if !learned.iter().any(|v| v.eq_ignore_ascii_case(id)) {
-                learned.push(id.clone());
-            }
-        }
+        let learned = s.known_moves();
         Self {
             schema: 1,
             game: SUPPORTED_GAME.to_string(),
@@ -89,7 +81,7 @@ impl Preset {
 
     fn check(&self, g: &Game) -> Result<()> {
         ensure!(
-            self.schema == 1 && self.game == SUPPORTED_GAME,
+            self.schema == 1 && accepts(&self.game),
             "対応するプリセット形式とゲーム版を確認してください"
         );
         ensure!(
@@ -97,12 +89,16 @@ impl Preset {
             "保存元の種別をゲーム本体で確認できません"
         );
         ensure!(
-            (1..=80).contains(&self.level)
-                && self.iv.iter().all(|&n| n <= 100)
-                && self.souls.iter().all(|&n| n <= 20)
-                && (1..=5).contains(&self.rank)
+            (1..=limits::LEVEL).contains(&self.level)
+                && self.iv.iter().all(|&n| n <= limits::IV)
+                && self.souls.iter().all(|&n| n <= limits::SOUL)
+                && (1..=limits::RANK).contains(&self.rank)
                 && self.work.iter().all(|n| (0..=10).contains(n)),
             "プリセットの育成値が範囲外です"
+        );
+        ensure!(
+            valid_condition(self.health, self.hunger, self.sick),
+            "プリセットの怪我・空腹・病気の指定が範囲外です"
         );
         ensure!(
             matches!(
@@ -122,9 +118,9 @@ impl Preset {
             "信頼度または濃縮進捗が範囲外です"
         );
         for (v, limit, known) in [
-            (&self.passives, 4, &g.learn.passives),
-            (&self.learned, 4096, &g.learn.actions),
-            (&self.equipped, 3, &g.learn.actions),
+            (&self.passives, limits::PASSIVES, &g.learn.passives),
+            (&self.learned, limits::LEARNED, &g.learn.actions),
+            (&self.equipped, limits::EQUIPPED, &g.learn.actions),
         ] {
             let mut seen = BTreeSet::new();
             ensure!(
@@ -201,83 +197,30 @@ impl Preset {
         g.estimated_hp(&pal).context("初期HPを算出できません")?;
         Ok(pal)
     }
+}
 
-    /// Resolve this against every target before modifying a single record.
-    pub fn prepare(
-        &self,
-        game: &Game,
-        world: &World,
-        current: &BTreeMap<usize, Stats>,
-        ids: &[usize],
-        parts: &BTreeSet<Part>,
-        mode: Mode,
-    ) -> Result<BTreeMap<usize, Stats>> {
-        ensure!(
-            !ids.is_empty() && !parts.is_empty(),
-            "個体と反映する項目を選択してください"
-        );
-        let mut edits = current.clone();
-        let mut changed = false;
-        let mut seen = BTreeSet::new();
-        for &i in ids {
-            let p = world.pals.get(i).context("対象の個体がありません")?;
-            ensure!(
-                p.editable && seen.insert(i),
-                "読み取り専用または重複した対象があります"
-            );
-            let original = current.get(&i).unwrap_or(&p.stats);
-            let mut s = original.clone();
-            for part in parts {
-                let t = &mut s.training;
-                match part {
-                    Part::Level => {
-                        let lv = original.level.unwrap_or(1);
-                        if self.level != lv {
-                            s.level = Some(self.level);
-                            s.exp = Some(
-                                *game
-                                    .learn
-                                    .exp
-                                    .get(&self.level)
-                                    .context("レベルが範囲外です")?,
-                            );
-                            for (n, id) in game.native(p) {
-                                if *n > lv && *n <= self.level && !s.learned.contains(id) {
-                                    s.learned.push(id.clone());
-                                }
-                            }
-                        }
-                    }
-                    Part::Talent => s.iv = self.iv.map(Some),
-                    Part::Rank => {
-                        t.rank = self.rank;
-                        t.progress = self.progress;
-                    }
-                    Part::Souls => t.souls = self.souls,
-                    Part::Work => t.work = self.work,
-                    Part::Friendship => t.friendship = self.friendship,
-                    Part::Awakened => t.awakened = self.awakened,
-                    Part::Gender => t.gender.clone_from(&self.gender),
-                    Part::Passives => s.passives.clone_from(&self.passives),
-                    Part::Moves => {
-                        s.learned.clone_from(&self.learned);
-                        s.equipped.clone_from(&self.equipped);
-                    }
-                }
-            }
-            if &s == original {
-                continue;
-            }
-            game.validate_change(world, i, &s, mode)
-                .with_context(|| format!("{}　枠 {} の育成条件を確認してください", p.id, p.slot))?;
-            changed = true;
-            if s == p.stats && i < world.original_count() {
-                edits.remove(&i);
-            } else {
-                edits.insert(i, s);
-            }
+fn valid_condition(health: u8, hunger: u8, sick: Option<u8>) -> bool {
+    usize::from(health) < crate::save::HEALTHS.len() - 1
+        && usize::from(hunger) < crate::save::HUNGERS.len()
+        && sick.is_none_or(|v| usize::from(v) < crate::save::SICKNESSES.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn presets_only_allow_generatable_conditions() {
+        assert!(valid_condition(0, 0, None));
+        assert!(valid_condition(2, 2, Some(7)));
+        for (h, f, s) in [
+            (3, 0, None),
+            (200, 0, None),
+            (0, 3, None),
+            (0, 9, None),
+            (0, 0, Some(8)),
+            (0, 0, Some(99)),
+        ] {
+            assert!(!valid_condition(h, f, s));
         }
-        ensure!(changed, "対象はすでに指定した値です");
-        Ok(edits)
     }
 }

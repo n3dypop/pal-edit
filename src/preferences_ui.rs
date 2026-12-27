@@ -1,11 +1,13 @@
 use super::*;
 
 pub(crate) struct PreferencesPage {
-    previous: Panel,
+    pub(crate) previous: Panel,
     draft: Preferences,
     steam: Option<PathBuf>,
     current_game: Option<PathBuf>,
     current_save: Option<PathBuf>,
+    inventory: std::cell::RefCell<Option<FileInventory>>,
+    relative_error: bool,
     game_picked: bool,
     startup_picked: bool,
     /// Where the editor keeps its own files, as chosen now and as opened.
@@ -14,6 +16,38 @@ pub(crate) struct PreferencesPage {
     /// The tab shown, and the kind of preset on the presets tab.
     tab: PrefTab,
     pub(crate) preset_kind: skill_preset_ui::PresetKind,
+}
+
+#[derive(Default)]
+struct FileInventory {
+    players: Option<PathBuf>,
+    global: Option<PathBuf>,
+    counts: [usize; 2],
+    files: std::collections::HashSet<PathBuf>,
+}
+impl FileInventory {
+    fn refresh(
+        players: Option<PathBuf>,
+        global: Option<PathBuf>,
+        paths: impl Iterator<Item = PathBuf>,
+    ) -> Self {
+        let mut counts = [0; 2];
+        if let Some(list) = players.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) {
+            for entry in list.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(".sav") && entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                    counts[usize::from(name.ends_with("_dps.sav"))] += 1;
+                }
+            }
+        }
+        let files = paths.filter(|p| p.is_file()).collect();
+        Self {
+            players,
+            global,
+            counts,
+            files,
+        }
+    }
 }
 
 /// The settings page's tabs.
@@ -145,7 +179,7 @@ impl PreferencesPage {
             return false;
         };
         if path.is_relative() {
-            self.data.path = self.data.resolve();
+            self.data.path = self.data.resolve().map(|p| pal_edit::home::normal_path(&p));
             return true;
         }
         match pal_edit::home::relative_to_exe(&path) {
@@ -165,7 +199,9 @@ impl Editor {
             mode: self.mode,
             theme: self.theme,
             motion: self.motion,
+            text_size: self.text_size,
             language: self.language.clone(),
+            window: self.window_place,
         }
     }
     pub(crate) fn open_preferences(&mut self) {
@@ -175,6 +211,8 @@ impl Editor {
             draft: self.preferences(),
             steam: preferences::detect(),
             game_picked: false,
+            inventory: Default::default(),
+            relative_error: false,
             startup_picked: false,
             data: pal_edit::home::choice(),
             data_before: pal_edit::home::choice(),
@@ -197,7 +235,18 @@ impl Editor {
             ));
         }
     }
+    /// Preview a draft without changing what is persisted on close or cancel.
+    pub(super) fn preview_text_size(&self) -> TextSize {
+        match &self.panel {
+            Panel::Preferences(p) => p.draft.text_size,
+            _ => self.text_size,
+        }
+    }
+
     pub(crate) fn close_preferences(&mut self) {
+        if self.preset_rename.take().is_some() {
+            self.filter.clear();
+        }
         if let Panel::Preferences(p) = std::mem::replace(&mut self.panel, Panel::Roster) {
             self.panel = p.previous;
         }
@@ -206,18 +255,7 @@ impl Editor {
     }
     fn can_use_normal(&self) -> Result<()> {
         let Some(s) = &self.data else { return Ok(()) };
-        ensure!(
-            !s.needs_cheat,
-            "Extended mode で適用した変更があります。変更を戻すか、保存して開き直してください"
-        );
-        for (&i, st) in &s.edits {
-            let g = self.game.as_ref().context("本体の設定が必要です")?;
-            ensure!(
-                g.validate_change(&s.world, i, st, Mode::Normal).is_ok(),
-                "Standard mode で許可されない変更があります。該当個体の変更を戻してください"
-            );
-        }
-        Ok(())
+        s.check_standard(self.game.as_deref())
     }
     pub(super) fn apply_preferences(&mut self, cx: &mut Context<Self>) {
         let Panel::Preferences(p) = &self.panel else {
@@ -225,8 +263,12 @@ impl Editor {
         };
         let next = p.draft.clone();
         let old = self.preferences();
-        let requested_game = p.display_path(LocationField::Game);
         let relabel = next.language != old.language && self.game.is_some();
+        let requested_game = if relabel && !p.game_picked && next.paths.game == old.paths.game {
+            self.game.as_ref().map(|g| g.assets.path().to_owned())
+        } else {
+            p.display_path(LocationField::Game)
+        };
         let change_game = relabel
             || (p.game_picked || next.paths.game != old.paths.game)
                 && match (requested_game.as_deref(), &self.game) {
@@ -270,6 +312,10 @@ impl Editor {
         }
         let data_choice = (p.data != p.data_before).then(|| p.data.clone());
         let data_restore = p.data_before.clone();
+        if data_choice.is_some() {
+            self.remember_view();
+        }
+        let original_language = old.language.clone();
         let current_game = self.game.clone();
         let current_world = self.data.as_ref().map(|s| s.world.clone());
         let source = if reload_save {
@@ -282,6 +328,18 @@ impl Editor {
         } else {
             None
         };
+        let global = source
+            .as_deref()
+            .map(|path| {
+                if !change_global
+                    && !reload_save
+                    && let Some(w) = &current_world
+                {
+                    return w.global_source();
+                }
+                Session::choose_global(path, next.paths.global.clone())
+            })
+            .unwrap_or_default();
         self.run(
             cx,
             "参照先と編集モードを確認しています…",
@@ -307,10 +365,14 @@ impl Editor {
                     if moved.is_some() {
                         let _ = pal_edit::home::choose(&data_restore);
                     }
+                    pal_edit::assets::set_language(&original_language);
                     pal_edit::save::set_global_file(global_before.clone());
                     err
                 };
                 let rest = || -> Result<_> {
+                // A destination with unreadable protection data is unsafe
+                // to enter. Keep the old profile active on failure.
+                let labels = moved.as_ref().map(|_| pal_edit::labels::Book::load()).transpose()?;
                 let game = if change_game {
                     let dir = requested_game.context(
                         "Steam からゲーム本体を検出できません。フォルダを指定してください",
@@ -324,7 +386,7 @@ impl Editor {
                 };
                 let data = source
                     .as_deref()
-                    .map(|p| Session::read(game.as_deref(), p))
+                    .map(|p| Session::read(game.as_deref(), p, global))
                     .transpose()?;
                 if let Some(dir) = &next.paths.backups
                     && (next.paths.backups != old.paths.backups || reload)
@@ -333,17 +395,22 @@ impl Editor {
                     w.check_backup_parent(dir)?;
                 }
                 next.save().context("エディタの設定を保存できません")?;
-                Ok((game, data))
+                Ok((game, data, labels))
                 };
-                let (game, data) = rest().map_err(undo)?;
-                Ok((next, game, data, report, moved))
+                let (game, data, labels) = rest().map_err(undo)?;
+                Ok((next, game, data, report, moved, labels))
             },
-            move |e, (p, g, data, report, moved)| {
+            move |e, (p, g, data, report, moved, labels)| {
+                e.settings_error=None;
                 e.close_preferences();
                 e.paths = p.paths;
+                if e.mode != p.mode {
+                    e.mode_pulse = Some(std::time::Instant::now());
+                }
                 e.mode = p.mode;
                 e.theme = p.theme;
                 e.motion = p.motion;
+                e.text_size = p.text_size;
                 e.language = p.language.clone();
                 // Without a game to read again, the editor's own words still
                 // follow the new language.
@@ -352,6 +419,7 @@ impl Editor {
                 }
                 e.refresh_theme = true;
                 if change_game {
+                    e.prepared = None;
                     e.forget_guide();
                     e.atlas = None;
                     e.skill_images = SkillImages::load(g.as_deref());
@@ -363,6 +431,20 @@ impl Editor {
                     "設定を保存しました"
                 }
                 .into();
+                if let Some(labels)=labels{
+                    e.labels=labels;
+                    e.labels_error=None;
+                    e.preset_store.get_mut().take();
+                    e.preset_view=None;
+                    e.feedback.preset=None;
+                    e.settings_cache=None;
+                    e.panel=Panel::Roster;
+                    e.filter.clear();
+                    // Clear the old writer before accept_world saves a
+                    // view. Never write profile A's pins into profile B.
+                    e.studio=Default::default();
+                    if data.is_none(){e.restore_view();}
+                }
                 if let Some(data) = data {
                     e.accept_world(data);
                 } else if old.mode != p.mode && !matches!(e.panel, Panel::Training(_)) {
@@ -377,7 +459,7 @@ impl Editor {
                 }
                 if let Some(r) = report {
                     if let Some(s) = r.summary() {
-                        e.warn(s);
+                        e.warn(format!("{s}\n{}", pal_edit::i18n::text(&e.notice)));
                     }
                     e.prepared = Some(r);
                 }
@@ -387,7 +469,7 @@ impl Editor {
 
     pub(super) fn preference_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.colors;
-        t.tool(
+        self.header_tool(
             "preferences",
             Icon::Settings,
             "エディタ設定（Ctrl+,）",
@@ -398,7 +480,6 @@ impl Editor {
         .aria_keyshortcuts("Control+,")
     }
 
-    /// The game's languages as a grid of choices, each named in itself.
     /// A drop-down of the game's languages: a button with the current
     /// one, the list below it while open.
     pub(super) fn language_menu(
@@ -414,6 +495,11 @@ impl Editor {
             .find(|(c, _)| *c == current)
             .map_or("日本語", |(_, n)| *n);
         let open = self.language_open == Some(id);
+        let options = std::rc::Rc::new(std::cell::RefCell::new(Vec::<FocusHandle>::new()));
+        let enter = options.clone();
+        thread_local! {
+            static BUTTON: std::cell::Cell<Option<(&'static str,Bounds<Pixels>)>>=const{std::cell::Cell::new(None)};
+        }
         let button = act((id, 0usize), cx, move |e, _| {
             e.language_open = if e.language_open == Some(id) {
                 None
@@ -421,9 +507,26 @@ impl Editor {
                 Some(id)
             };
         })
-        .aria_label(tr(format!("言語　{name}")))
         .aria_expanded(open)
-        .on_key_down(cx.listener(move |e, k: &KeyDownEvent, _, cx| {
+        .child(
+            canvas(move |b, _, _| BUTTON.set(Some((id, b))), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
+        .on_key_down(cx.listener(move |e, k: &KeyDownEvent, window, cx| {
+            if open && matches!(k.keystroke.key.as_str(), "down" | "tab" | "up") {
+                let handles = enter.borrow();
+                if let Some(h) = if k.keystroke.key == "up" || k.keystroke.modifiers.shift {
+                    handles.last()
+                } else {
+                    handles.first()
+                } {
+                    window.focus(h, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                return;
+            }
             if k.keystroke.key == "escape" && e.language_open == Some(id) {
                 e.language_open = None;
                 cx.stop_propagation();
@@ -436,9 +539,14 @@ impl Editor {
         .border_1()
         .border_color(rgb(if open { t.fg } else { t.border }))
         .rounded(px(6.))
-        .bg(rgb(t.surface))
-        .hover(move |d| d.bg(rgb(t.hover)))
-        .child(Icon::Globe.view(15., t.dim))
+        .bg(rgb(t.surface));
+        let button = if id == "language-first" {
+            self.header_icon(button, Icon::Language, t.dim, cx)
+        } else {
+            button
+                .hover(move |d| d.bg(rgb(t.hover)))
+                .child(Icon::Language.view(15., t.dim))
+        }
         .child(bold(name, 13., t.fg))
         .child(
             if open {
@@ -448,9 +556,12 @@ impl Editor {
             }
             .view(14., t.dim),
         )
-        .hint(t, "言語　ゲームの名前とエディタの表示");
+        .when(!open, |d| d.hint(t, "言語　ゲームの名前とエディタの表示"))
+        .aria_label(tr(format!("言語　{name}")));
+        let trigger = keys_ui::last_built();
         let mut shell = div().relative().flex_none().child(button);
         if open {
+            let choices = options.clone();
             let mut list = div()
                 .id((id, 1usize))
                 .role(Role::ListBox)
@@ -467,8 +578,32 @@ impl Editor {
                     e.language_open = None;
                     cx.notify();
                 }))
-                .on_key_down(cx.listener(|e, k: &KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(move |e, k: &KeyDownEvent, window, cx| {
+                    let handles = choices.borrow();
+                    if !handles.is_empty()
+                        && let Some(i) = handles.iter().position(|h| h.is_focused(window))
+                    {
+                        let n = handles.len();
+                        let j = match k.keystroke.key.as_str() {
+                            "home" => Some(0),
+                            "end" => Some(n - 1),
+                            "up" => Some(i.saturating_sub(1)),
+                            "down" => Some((i + 1).min(n - 1)),
+                            "tab" if k.keystroke.modifiers.shift => Some((i + n - 1) % n),
+                            "tab" => Some((i + 1) % n),
+                            _ => None,
+                        };
+                        if let Some(j) = j {
+                            window.focus(&handles[j], cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
                     if k.keystroke.key == "escape" {
+                        if let Some(handle) = &trigger {
+                            window.focus(handle, cx);
+                        }
                         e.language_open = None;
                         cx.stop_propagation();
                         cx.notify();
@@ -481,6 +616,7 @@ impl Editor {
                         e.language_open = None;
                         pick(e, code, cx)
                     })
+                    .role(Role::ListBoxOption)
                     .aria_label(tr(format!("言語　{label}")))
                     .aria_selected(on)
                     .h(px(30.))
@@ -493,13 +629,23 @@ impl Editor {
                     .child(mono(code, 10.5, t.dim))
                     .when(on, |d| d.child(Icon::Check.view(14., t.fg))),
                 );
+                if let Some(h) = keys_ui::last_built() {
+                    options.borrow_mut().push(h);
+                }
+            }
+            let mut menu = anchored().snap_to_window_with_margin(px(8.));
+            if let Some((_, b)) = BUTTON.get().filter(|(key, _)| *key == id) {
+                menu = menu
+                    .anchor(Anchor::TopRight)
+                    .attach(b, Anchor::BottomRight)
+                    .offset(point(px(0.), px(4.)));
             }
             shell = shell.child(
-                deferred(
-                    anchored()
-                        .snap_to_window_with_margin(px(8.))
-                        .child(div().pt_1().child(glass::still(t, None, div().child(list)))),
-                )
+                deferred(menu.child(glass::still(
+                    t,
+                    None,
+                    div().relative().child(list).child(keys_ui::popup_bar(t)),
+                )))
                 .with_priority(3),
             );
         }
@@ -512,8 +658,8 @@ impl Editor {
         if self.language == code {
             return;
         }
-        if self.data.is_some() {
-            // With a world open, go through the settings so the world is
+        if self.data.is_some() || self.game.is_some() {
+            // With a game open, go through the settings so the world is
             // read again with the new names and unsaved edits are asked for.
             self.open_preferences();
             if let Panel::Preferences(p) = &mut self.panel {
@@ -562,13 +708,8 @@ impl Editor {
                         if relative { t.surface } else { t.dim },
                         cx,
                         |e, _| {
-                            if let Panel::Preferences(p) = &mut e.panel
-                                && !p.toggle_relative()
-                            {
-                                e.warn(
-                                    "実行ファイルと別のドライブにあるため、相対パスにできません"
-                                        .into(),
-                                );
+                            if let Panel::Preferences(p) = &mut e.panel {
+                                p.relative_error = !p.toggle_relative();
                             }
                         },
                     )
@@ -579,31 +720,39 @@ impl Editor {
                     )))
                     .when(relative, |d| d.bg(rgb(t.fg))),
                 )
-                .child(t.tool(
-                    "data-reset",
-                    Icon::Reset,
-                    "標準に戻す",
-                    t.dim,
-                    cx,
-                    |e, _| {
-                        if let Panel::Preferences(p) = &mut e.panel {
-                            p.data.path = None;
-                        }
-                    },
-                ));
+                .child(
+                    t.tool(
+                        "data-reset",
+                        Icon::Reset,
+                        "標準に戻す",
+                        t.dim,
+                        cx,
+                        |e, _| {
+                            if let Panel::Preferences(p) = &mut e.panel {
+                                p.relative_error = false;
+                                p.data.path = None;
+                            }
+                        },
+                    )
+                    .aria_label(tr(format!("エディタのデータ　標準に戻す　{value}"))),
+                );
         }
-        controls = controls.child(t.tool(
-            "data-pick",
-            Icon::Folder,
-            "フォルダを選択",
-            t.fg,
-            cx,
-            |e, _| {
-                if let Panel::Preferences(p) = &mut e.panel {
-                    p.choose_data();
-                }
-            },
-        ));
+        controls = controls.child(
+            t.tool(
+                "data-pick",
+                Icon::Folder,
+                "フォルダを選択",
+                t.fg,
+                cx,
+                |e, _| {
+                    if let Panel::Preferences(p) = &mut e.panel {
+                        p.relative_error = false;
+                        p.choose_data();
+                    }
+                },
+            )
+            .aria_label(tr(format!("エディタのデータ　フォルダを選択　{value}"))),
+        );
         col()
             .gap_1()
             .px_4()
@@ -617,15 +766,14 @@ impl Editor {
                     .child(gap())
                     .child(controls),
             )
-            .child(note(value, t.fg).text_size(px(13.)))
+            .child(note(value, t.fg).text_size(font_px(13.)))
+            .when(p.relative_error,|d|d.child(note("実行ファイルと別のドライブにあるため、相対パスにできません",t.gold)))
             .child(note(
                 "設定・タグ・プリセット・標準のバックアップ・パルの絵・ゲームのデータ・記録の保存先です。変えると設定・タグ・プリセットを新しい場所へ写し、絵とゲームのデータはそこで作り直します。相対パスは実行ファイルのフォルダを基準にし、実行ファイルの隣の pal-edit.location に記録します（USB メモリなどで持ち運ぶとき）。",
                 t.dim,
             ))
     }
 
-    /// Makes everything taken from the game again: art, tables, map,
-    /// executable checks and timings.
     /// The game data card: the version read, the button that reads it
     /// again, and the game values the editor uses.
     fn game_data_settings(&self, cx: &mut Context<Self>) -> Div {
@@ -677,7 +825,7 @@ impl Editor {
                     .gap_1()
                     .child(bold("ゲームデータ", 14., t.fg))
                     .child(note(
-                        "絵・数値・地図などをゲーム本体から作り直します。ゲームの更新後や表示がおかしいときに使います。",
+                        "絵・数値・地図をゲーム本体から作り直し、開いているセーブを再度読み込みます。",
                         t.dim,
                     ))
                     .child(note(state, if supported { t.dim } else { t.gold })),
@@ -726,24 +874,39 @@ impl Editor {
                 .replace('/', std::path::MAIN_SEPARATOR_STR)
         };
         let players = world.as_ref().map(|w| w.join("Players"));
-        let count = |dps: bool| {
-            players
-                .as_ref()
-                .and_then(|d| std::fs::read_dir(d).ok())
-                .map_or(0, |list| {
-                    list.flatten()
-                        .filter(|e| {
-                            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                            n.ends_with(".sav") && n.ends_with("_dps.sav") == dps
-                        })
-                        .count()
-                })
-        };
         let global_auto = world
             .as_ref()
             .and_then(|w| w.parent())
             .map(|d| d.join("GlobalPalStorage.sav"));
-        let global = p.draft.paths.global.clone().or(global_auto);
+        let active = self.data.as_ref().filter(|s| {
+            p.draft.paths.global == self.paths.global
+                && (p.current_save.as_ref() == Some(&s.dir) || world.as_ref() == Some(&s.dir))
+        });
+        let opened_global = p
+            .current_save
+            .as_ref()
+            .or(p.draft.paths.startup.as_ref())
+            .filter(|s| {
+                s.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("GlobalPalStorage.sav"))
+            });
+        let global = if let Some(path) = opened_global {
+            Some(path.clone())
+        } else if let Some(s) = active {
+            s.world
+                .global_path()
+                .map(Path::to_owned)
+                .or_else(|| match s.world.global_source() {
+                    GlobalSource::Nearby => global_auto,
+                    GlobalSource::Specified(path) => Some(path),
+                    GlobalSource::Unresolved(_) => None,
+                })
+        } else {
+            p.draft.paths.global.clone().or(global_auto)
+        };
+        let specified = active.map_or(p.draft.paths.global.is_some(), |s| {
+            s.world.global_only() || matches!(s.world.global_source(), GlobalSource::Specified(_))
+        });
         let common = world
             .as_ref()
             .and_then(|w| w.parent()?.parent())
@@ -767,13 +930,13 @@ impl Editor {
                 "プレイヤーデータ",
                 "Players\\*.sav",
                 players.clone(),
-                format!("プレイヤー {} 人", count(false)),
+                String::new(),
             ),
             (
-                "別次元のパルボックス",
+                "パル次元ストレージ",
                 "Players\\*_dps.sav",
                 players.clone(),
-                format!("{} 件", count(true)),
+                String::new(),
             ),
             (
                 "ホストのデータ",
@@ -790,7 +953,7 @@ impl Editor {
             (
                 "グローバルパルボックス",
                 "GlobalPalStorage.sav",
-                global,
+                global.clone(),
                 "アカウント共通の保管".into(),
             ),
             (
@@ -809,7 +972,7 @@ impl Editor {
             .child(
                 note(
                     match &world {
-                        Some(_) => "開いているセーブ（未読込なら起動時に開くセーブ）の位置から、ゲームと同じ並びで自動検出しています。グローバルパルボックスだけは別の場所のファイルを指定できます。",
+                        Some(_) => "開いているセーブ（未読み込みなら起動時に開くセーブ）の位置から、ゲームと同じ並びで自動検出しています。グローバルパルボックスだけは別の場所のファイルを指定できます。",
                         None => "セーブを開くか、起動時に開くセーブを指定すると、その位置から自動検出します。",
                     },
                     t.dim,
@@ -817,39 +980,79 @@ impl Editor {
                 .px_4()
                 .py_3(),
             );
-        for (j, (title, file, path, what)) in rows.into_iter().enumerate() {
-            let exists = path.as_deref().is_some_and(Path::exists);
+        let mut cache = p.inventory.borrow_mut();
+        if cache
+            .as_ref()
+            .is_none_or(|c| c.players != players || c.global != global)
+        {
+            *cache = Some(FileInventory::refresh(
+                players,
+                global,
+                rows.iter().filter_map(|(_, _, path, _)| path.clone()),
+            ));
+        }
+        let info = cache.as_ref().unwrap();
+        for (j, (title, file, path, mut what)) in rows.into_iter().enumerate() {
+            let group = match file {
+                "Players\\*.sav" => {
+                    what = format!("プレイヤー {} 人", info.counts[0]);
+                    Some(0)
+                }
+                "Players\\*_dps.sav" => {
+                    what = format!("{} 件", info.counts[1]);
+                    Some(1)
+                }
+                _ => None,
+            };
+            let exists = group.map_or_else(
+                || path.as_ref().is_some_and(|path| info.files.contains(path)),
+                |i| info.counts[i] > 0,
+            );
             let global = file == "GlobalPalStorage.sav";
             let mut controls = row().gap_2().flex_none();
             if global {
+                let value = path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "未検出".into());
                 if p.draft.paths.global.is_some() {
-                    controls = controls.child(t.tool(
-                        "prefer-global-reset",
-                        Icon::Reset,
-                        "自動検出に戻す",
-                        t.dim,
+                    controls = controls.child(
+                        t.tool(
+                            "prefer-global-reset",
+                            Icon::Reset,
+                            "自動検出に戻す",
+                            t.dim,
+                            cx,
+                            |e, _| {
+                                if let Panel::Preferences(p) = &mut e.panel {
+                                    p.draft.paths.global = None;
+                                }
+                            },
+                        )
+                        .aria_label(tr(format!(
+                            "グローバルパルボックス　自動検出に戻す　{value}"
+                        ))),
+                    );
+                }
+                controls = controls.child(
+                    t.tool(
+                        "prefer-global-pick",
+                        Icon::File,
+                        "GlobalPalStorage.sav を選択",
+                        t.fg,
                         cx,
                         |e, _| {
                             if let Panel::Preferences(p) = &mut e.panel {
-                                p.draft.paths.global = None;
+                                p.choose_global();
                             }
                         },
-                    ));
-                }
-                controls = controls.child(t.tool(
-                    "prefer-global-pick",
-                    Icon::File,
-                    "GlobalPalStorage.sav を選択",
-                    t.fg,
-                    cx,
-                    |e, _| {
-                        if let Panel::Preferences(p) = &mut e.panel {
-                            p.choose_global();
-                        }
-                    },
-                ));
+                    )
+                    .aria_label(tr(format!(
+                        "グローバルパルボックス　ファイルを選択　{value}"
+                    ))),
+                );
             }
-            let state = if path.is_none() {
+            let state = if path.is_none() || (group.is_some() && !exists) {
                 "未検出"
             } else if exists {
                 "あり"
@@ -869,14 +1072,7 @@ impl Editor {
                             .child(bold(title, 14., t.fg))
                             .child(mono(file, 11.5, t.dim))
                             .when(global, |d| {
-                                d.child(t.badge(
-                                    if p.draft.paths.global.is_some() {
-                                        "指定"
-                                    } else {
-                                        "自動検出"
-                                    },
-                                    t.dim,
-                                ))
+                                d.child(t.badge(if specified { "指定" } else { "自動検出" }, t.dim))
                             })
                             .child(gap())
                             .child(
@@ -896,7 +1092,7 @@ impl Editor {
                             path.as_deref().map_or_else(|| "—".into(), shown),
                             if exists { t.fg } else { t.dim },
                         )
-                        .text_size(px(13.)),
+                        .text_size(font_px(13.)),
                     )
                     .child(txt(what, 12., t.dim).truncate()),
             );
@@ -911,6 +1107,34 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.colors;
+        if self.busy {
+            use std::sync::atomic::Ordering::Relaxed;
+            let progress = &self.art_progress;
+            let stage = pal_edit::prepare::Stage::ALL
+                .get(progress.stage.load(Relaxed))
+                .copied()
+                .unwrap_or(pal_edit::prepare::Stage::Art);
+            let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
+            let counts = if total > 0 {
+                format!("　{done} / {total}")
+            } else {
+                String::new()
+            };
+            window.request_animation_frame();
+            return col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(bold(self.notice.clone(), 15., t.fg))
+                .when(self.feedback.preparing, |d| {
+                    d.child(txt(format!("{}{counts}", tr(stage.label())), 14., t.fg))
+                })
+                .child(note(
+                    "処理が終わるまで設定を変更したり閉じたりできません",
+                    t.dim,
+                ));
+        }
         let mut paths = col()
             .flex_none()
             .border_1()
@@ -957,6 +1181,11 @@ impl Editor {
                     .map(Path::to_owned),
                 _ => None,
             };
+            let use_label = match field {
+                LocationField::Game => "開いているゲームの場所を使う",
+                LocationField::Startup => "開いているセーブを使う",
+                _ => "開いているセーブの親フォルダを使う",
+            };
             let mode = match field {
                 LocationField::Game if p.draft.paths.game.is_none() => Some("Steam 自動検出"),
                 LocationField::Saves if p.draft.paths.saves.is_none() => Some("標準"),
@@ -977,53 +1206,65 @@ impl Editor {
                 });
             let mut controls = row().gap_2().flex_none();
             if let Some(active) = current.filter(|v| Some(v) != path.as_ref()) {
-                controls = controls.child(t.tool(
-                    ("prefer-current", j),
-                    Icon::Recent,
-                    "読込中を使う",
-                    t.dim,
-                    cx,
-                    move |e, _| {
-                        if let Panel::Preferences(p) = &mut e.panel {
-                            *field.value(&mut p.draft.paths) = Some(active.clone());
-                        }
-                    },
-                ));
+                controls = controls.child(
+                    t.tool(
+                        ("prefer-current", j),
+                        Icon::Import,
+                        use_label,
+                        t.dim,
+                        cx,
+                        move |e, _| {
+                            if let Panel::Preferences(p) = &mut e.panel {
+                                *field.value(&mut p.draft.paths) = Some(active.clone());
+                            }
+                        },
+                    )
+                    .aria_label(tr(format!("{title}　{}　{value}", use_label))),
+                );
             }
             if mode.is_none() && path.is_some() {
-                controls = controls.child(t.tool(
-                    ("prefer-reset", j),
-                    Icon::Reset,
-                    reset,
-                    t.dim,
+                controls = controls.child(
+                    t.tool(
+                        ("prefer-reset", j),
+                        Icon::Reset,
+                        reset,
+                        t.dim,
+                        cx,
+                        move |e, _| {
+                            if let Panel::Preferences(p) = &mut e.panel {
+                                *field.value(&mut p.draft.paths) = None;
+                            }
+                        },
+                    )
+                    .aria_label(tr(format!("{title}　{}　{value}", reset))),
+                );
+            }
+            controls = controls.child(
+                t.tool(
+                    ("prefer-pick", j),
+                    Icon::Folder,
+                    if field == LocationField::Startup {
+                        "ファイルを選択"
+                    } else {
+                        "フォルダを選択"
+                    },
+                    t.fg,
                     cx,
                     move |e, _| {
                         if let Panel::Preferences(p) = &mut e.panel {
-                            *field.value(&mut p.draft.paths) = None;
+                            p.choose(field);
                         }
                     },
-                ));
-            }
-            controls = controls.child(t.tool(
-                ("prefer-pick", j),
-                if field == LocationField::Startup {
-                    Icon::File
-                } else {
-                    Icon::Folder
-                },
-                if field == LocationField::Startup {
-                    "ファイルを選択"
-                } else {
-                    "フォルダを選択"
-                },
-                t.fg,
-                cx,
-                move |e, _| {
-                    if let Panel::Preferences(p) = &mut e.panel {
-                        p.choose(field);
+                )
+                .aria_label(tr(format!(
+                    "{title}　{}　{value}",
+                    if field == LocationField::Startup {
+                        "ファイルを選択"
+                    } else {
+                        "フォルダを選択"
                     }
-                },
-            ));
+                ))),
+            );
             if j > 0 {
                 paths = paths.child(t.line());
             }
@@ -1042,13 +1283,19 @@ impl Editor {
                             .child(controls),
                     )
                     .child(
-                        note(value, if path.is_none() { t.dim } else { t.fg }).text_size(px(13.)),
+                        note(value, if path.is_none() { t.dim } else { t.fg })
+                            .text_size(font_px(13.)),
                     )
                     .child(txt(hint, 12., t.dim).truncate()),
             );
         }
         paths = paths.child(t.line()).child(self.data_location(p, cx));
-        let mut themes = row().gap_1().flex_none();
+        let mut themes = row()
+            .id("preferences_ui-themes")
+            .role(Role::RadioGroup)
+            .aria_label(tr("外観"))
+            .gap_1()
+            .flex_none();
         for (i, theme) in [Theme::System, Theme::Light, Theme::Dark]
             .into_iter()
             .enumerate()
@@ -1071,7 +1318,48 @@ impl Editor {
                 .when(on, |d| d.bg(rgb(t.fg))),
             );
         }
-        let mut motions = row().gap_1().flex_none();
+        let mut sizes = row()
+            .id("preferences-text-sizes")
+            .role(Role::RadioGroup)
+            .aria_label(tr("文字サイズ"))
+            .gap_1()
+            .flex_none();
+        let viewport = window.viewport_size();
+        for (i, size) in TextSize::ALL.into_iter().enumerate() {
+            let active = size == p.draft.text_size;
+            let value = size.percent(viewport.width.into(), viewport.height.into());
+            let label = if size == TextSize::Auto {
+                format!("{}  {value}%", tr("自動"))
+            } else {
+                format!("{value}%")
+            };
+            let ink = if active { t.surface } else { t.dim };
+            let button = t
+                .button(
+                    ("preference-text-size", i),
+                    label.clone(),
+                    ink,
+                    cx,
+                    move |e, _| {
+                        if let Panel::Preferences(p) = &mut e.panel {
+                            p.draft.text_size = size;
+                        }
+                    },
+                )
+                .checked(Role::RadioButton, active)
+                .when(active, |d| d.bg(rgb(t.fg)))
+                .when(size == TextSize::Auto, |d| {
+                    d.hint(t, "ウィンドウの大きさに合わせて調整")
+                })
+                .aria_label(format!("{}  {label}", tr("文字サイズ")));
+            sizes = sizes.child(button);
+        }
+        let mut motions = row()
+            .id("preferences_ui-motions")
+            .role(Role::RadioGroup)
+            .aria_label(tr("動き"))
+            .gap_1()
+            .flex_none();
         for (i, motion) in [Motion::System, Motion::On, Motion::Off]
             .into_iter()
             .enumerate()
@@ -1105,15 +1393,11 @@ impl Editor {
             }
         })
         .checked(Role::Switch, cheat)
-        .aria_label(tr("Extended mode"))
+        .aria_label(tr("Extended mode を有効にする"))
         .gap_2()
         .h(px(32.))
         .child(bold(
-            if cheat {
-                "Extended mode"
-            } else {
-                "Standard mode"
-            },
+            "Extended mode",
             13.,
             if cheat { t.gold } else { t.dim },
         ))
@@ -1125,7 +1409,7 @@ impl Editor {
                 .px(px(3.))
                 .bg(rgb(if cheat { t.gold } else { t.border_hover }))
                 .when(cheat, |d| d.justify_end())
-                .child(div().rounded_full().bg(rgb(0xffffff)).size(px(17.))),
+                .child(div().rounded_full().bg(rgb(t.surface)).size(px(17.))),
         );
         let description = if cheat {
             "通常の取得条件を一部解除します。次回も有効です。整合性の検査は継続します。"
@@ -1153,7 +1437,7 @@ impl Editor {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(bold("編集モード", 14., t.fg))
+                            .child(bold(format!("編集モード　{}",mode_name(cheat)), 14., t.fg))
                             .child(note(description, if cheat { t.gold } else { t.dim })),
                     )
                     .child(mode),
@@ -1170,6 +1454,15 @@ impl Editor {
             .child(t.line())
             .child(
                 row()
+                    .px_4()
+                    .py_3()
+                    .child(bold("文字サイズ", 14., t.fg))
+                    .child(gap())
+                    .child(sizes),
+            )
+            .child(t.line())
+            .child(
+                row()
                     .gap_3()
                     .px_4()
                     .py_3()
@@ -1180,7 +1473,7 @@ impl Editor {
                             .gap_1()
                             .child(bold("演出の動き", 14., t.fg))
                             .child(note(
-                                "覚醒のオーラと世界樹パッシブの光です。止めると静止画で表示します。システムは Windows の「アニメーション効果」に従います。",
+                                "起動・画面切替・ホバーや、覚醒、レア度、世界樹パッシブの演出を切り替えます。システムは Windows の「アニメーション効果」に従います。",
                                 t.dim,
                             )),
                     )
@@ -1214,6 +1507,9 @@ impl Editor {
         // One tab a group: everyday choices, the game's data, the presets
         // (each kind its own page, as more kinds come) and the files.
         let mut tabs = row()
+            .id("preferences_ui-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("エディタ設定"))
             .gap_4()
             .flex_none()
             .border_b_1()
@@ -1224,6 +1520,9 @@ impl Editor {
             tabs = tabs.child(
                 act(("preference-tab", k), cx, move |e, _| {
                     if let Panel::Preferences(p) = &mut e.panel {
+                        if tab == PrefTab::Files {
+                            p.inventory.take();
+                        }
                         p.tab = tab;
                     }
                 })
@@ -1235,17 +1534,22 @@ impl Editor {
                 .border_b_2()
                 .border_color(rgb(if on { color } else { t.base }))
                 .focus_visible(keys_ui::underline)
+                .relative()
+                .group("section-tab")
+                .child(t.tab_light(on))
                 .child(bold(tab.label(), 14., color)),
             );
         }
         let content = match p.tab {
             PrefTab::General => col().gap_3().child(behavior).child(language),
             PrefTab::Game => col().gap_3().child(self.game_data_settings(cx)),
-            PrefTab::Presets => {
-                col()
-                    .gap_3()
-                    .child(self.preset_settings(p.preset_kind, window, cx))
-            }
+            PrefTab::Presets => col()
+                .gap_3()
+                .when(
+                    !self.warning && self.feedback.preset.as_ref() == Some(&self.notice),
+                    |d| d.child(note(self.notice.clone(), t.dim)),
+                )
+                .child(self.preset_settings(p.preset_kind, window, cx)),
             PrefTab::Files => col()
                 .gap_3()
                 .child(bold("ファイルの場所", 15., t.fg))

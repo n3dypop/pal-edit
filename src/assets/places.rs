@@ -271,6 +271,10 @@ impl Scan<'_> {
             let parent = index_of(&actor, "ParentComponent");
             if parent > 0 {
                 let Some(up) = self.pose(p, parent, 0) else {
+                    *self
+                        .misses
+                        .entry(format!("{layer} parent {parent}"))
+                        .or_default() += 1;
                     continue;
                 };
                 pose = up.then(pose);
@@ -418,15 +422,14 @@ impl Assets {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// The scan without the cache, for private checks only.
-    #[doc(hidden)]
-    pub fn scan_spots_for_qa(&self) -> Result<(Vec<Spot>, Misses)> {
-        let (spots, misses) = self.scan(self.reflection()?)?;
-        Ok((spots, misses.into_iter().collect()))
-    }
-
     fn scan_spots(&self, reflection: &Reflection) -> Result<Vec<Spot>> {
-        Ok(self.scan(reflection)?.0)
+        let (spots, misses) = self.scan(reflection)?;
+        for (reason, count) in misses {
+            if !reason.starts_with("level exports ") {
+                self.pak.issue(format!("地図の地点　{count} 件　{reason}"));
+            }
+        }
+        Ok(spots)
     }
 
     fn scan(
@@ -439,7 +442,10 @@ impl Assets {
             misses: Default::default(),
         };
         // Awakening auras are spawner sheets listed in a table of their own.
-        if let Ok(t) = self.data_table("DT_PalSpawnerPlacement") {
+        if let Ok(t) = self.data_table("DT_PalSpawnerPlacement").inspect_err(|e| {
+            self.pak
+                .issue(format!("地図の地点　DT_PalSpawnerPlacement: {e:#}"))
+        }) {
             for (_, row) in &t.rows {
                 let aura = row
                     .get("SpawnerName")
@@ -468,13 +474,18 @@ impl Assets {
         cells.sort_unstable();
         for cell in cells {
             let base = cell.trim_end_matches(".umap");
-            let Ok(head) = Package::open(&self.pak, base, ".umap", false) else {
+            let Ok(head) = Package::open(&self.pak, base, ".umap", false)
+                .inspect_err(|e| self.pak.issue(format!("地図の区画　{base}: {e:#}")))
+            else {
                 continue;
             };
             if !promising(&head.names) {
                 continue;
             }
-            if let Ok(full) = head.with_body(&self.pak) {
+            if let Ok(full) = head
+                .with_body(&self.pak)
+                .inspect_err(|e| self.pak.issue(format!("地図の区画　{base}: {e:#}")))
+            {
                 scan.package(&full);
             }
         }
@@ -482,25 +493,4 @@ impl Assets {
     }
 }
 
-impl Assets {
-    /// Class names in the level and its cells containing `part`, with the
-    /// number of cells naming each, for private checks only.
-    #[doc(hidden)]
-    pub fn cell_classes_for_qa(&self, part: &str) -> Vec<(String, usize)> {
-        let mut out = std::collections::BTreeMap::new();
-        let mut cells = self.pak.files_in(CELLS, ".umap");
-        cells.sort_unstable();
-        for cell in cells {
-            let Ok(head) = Package::open(&self.pak, cell.trim_end_matches(".umap"), ".umap", false)
-            else {
-                continue;
-            };
-            for n in &head.names {
-                if n.contains(part) && n.ends_with("_C") {
-                    *out.entry(n.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-        out.into_iter().collect()
-    }
-}
+impl Assets {}

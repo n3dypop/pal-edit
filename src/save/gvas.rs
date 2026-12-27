@@ -187,7 +187,7 @@ impl Tag {
     pub fn value<const N: usize>(&self, d: &[u8]) -> Result<[u8; N]> {
         d[self.body.clone()]
             .try_into()
-            .context("値の長さが異なります")
+            .map_err(|_| anyhow::anyhow!("値の長さが異なります"))
     }
 
     pub fn map<'a>(&self, d: &'a [u8]) -> Result<(usize, Reader<'a>)> {
@@ -266,4 +266,71 @@ pub(super) fn open(d: &[u8], class: &str) -> Result<Fields> {
     ensure!(r.take(4)? == [0; 4], "GVAS の終端が異なります");
     r.done()?;
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save::{
+        duplicate,
+        edit::{tag_bytes, text_value},
+        training,
+    };
+
+    fn fields(data: &[u8]) -> Result<Fields> {
+        let mut reader = Reader {
+            bytes: data,
+            pos: 0,
+        };
+        let fields = reader.fields()?;
+        reader.done()?;
+        Ok(fields)
+    }
+
+    #[test]
+    fn first_slot_array_has_the_normal_layout() -> Result<()> {
+        let version = tag_bytes("CustomVersionData", "ArrayProperty:ByteProperty", &[0; 4]);
+        let mut data =
+            duplicate::initial_slots(vec![(4, [1; 16], [2; 16]), (0, [3; 16], [4; 16])], &version);
+        data.extend(text_value("None"));
+        let f = fields(&data)?;
+        let (n, mut entries) = f
+            .get("Slots", training::ARRAY)?
+            .reader(&data)
+            .struct_array("Slots", "StructProperty:PalCharacterSlotSaveData")?;
+        assert_eq!(n, 2);
+        for (slot, owner, pal) in [(0, 3, 4), (4, 1, 2)] {
+            let entry = entries.fields()?;
+            assert_eq!(entry.integer(&data, "SlotIndex")?, slot);
+            let mut raw = entry.raw(&data)?;
+            assert_eq!(raw.take(16)?, [owner; 16]);
+            assert_eq!(raw.take(16)?, [pal; 16]);
+            assert_eq!(raw.take(6)?, [0; 6]);
+            raw.done()?;
+            let v = entry.get("CustomVersionData", "ArrayProperty:ByteProperty")?;
+            assert_eq!(data[v.start_offset..v.body.end], version);
+        }
+        entries.done()
+    }
+
+    #[test]
+    fn unknown_conditions_cannot_be_reset_to_defaults() -> Result<()> {
+        let none = text_value("None");
+        let clean = training::Training::read(&none, &fields(&none)?)?;
+        assert_eq!((clean.health, clean.hunger, clean.sick), (0, 0, None));
+        for (key, ty) in [
+            ("PhysicalHealth", training::HEALTH),
+            ("HungerType", training::HUNGER),
+            ("WorkerSick", training::SICK),
+        ] {
+            let mut bytes = tag_bytes(key, ty, &text_value("Future::Unknown"));
+            bytes.extend(&none);
+            let old = training::Training::read(&bytes, &fields(&bytes)?)?;
+            assert!(clean.validate(&old).is_err());
+            let mut renamed = old.clone();
+            renamed.nickname = "Renamed".to_owned();
+            renamed.validate(&old)?;
+        }
+        Ok(())
+    }
 }

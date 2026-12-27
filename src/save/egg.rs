@@ -124,7 +124,7 @@ fn status(w: &World, player: usize, g: &Game, updates: &mut Updates, commit: boo
             .pals
             .iter()
             .any(|p| p.id.eq_ignore_ascii_case(HATCHLING)),
-        "仲間用ゼロヴァースが既にいるため、重複受領を保護しています"
+        "このワールドに仲間用ゼロヴァースがいます。他のプレイヤーの個体も含めて重複受領を防いでいます"
     );
     let mut patch = Patches::default();
     journal(w, player, &d, &q, Some(&mut patch))?;
@@ -160,6 +160,7 @@ pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<
         Err(err) => ("保護", format!("{err:#}"), Control::ReadOnly),
     };
     Ok(vec![Setting {
+        category: None,
         key: CLAIM.into(),
         section: "NPC報酬".into(),
         name: "星の終わり　ゼロヴァースのタマゴと設計図".into(),

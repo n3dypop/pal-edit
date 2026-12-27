@@ -21,7 +21,7 @@ fn status(p: &Pal, st: &Stats) -> [Option<PalIcon>; 4] {
 
 fn title(key: PalIcon) -> String {
     match key {
-        PalIcon::Boss => "ボス".into(),
+        PalIcon::Boss => "アルファパル".into(),
         PalIcon::Lucky => "ラッキー（希少）".into(),
         PalIcon::Favorite(n) => format!("お気に入り{n}"),
         PalIcon::Expedition => "遠征中".into(),
@@ -134,21 +134,12 @@ impl Editor {
                     .size(px(side))
                     .child(icon)
             } else {
-                // Without the game's pictures: a symbol on a dark disc.
-                let plate = row()
-                    .justify_center()
-                    .flex_none()
-                    .rounded_full()
-                    .size(px(side - 2.))
-                    .bg(rgb(0x202329));
-                match key {
-                    PalIcon::Lucky => plate.child(Icon::Star.view(side - 4., 0xb6e5ff)),
-                    PalIcon::Boss => plate.child(Icon::Crown.view(side - 4., 0xffc4ad)),
-                    PalIcon::Favorite(id) => {
-                        plate.child(bold(format!("{id}"), side - 4., 0xffe121))
-                    }
-                    PalIcon::Expedition => plate.child(Icon::MapPin.view(side - 4., 0xffb476)),
-                    _ => plate.child(Icon::Globe.view(side - 4., 0xffffff)),
+                // Keep the actual status available even if a texture is missing.
+                let fallback = row().justify_center().flex_none().size(px(side));
+                if let Some(pic) = self.unknown_pic(side) {
+                    fallback.child(pic)
+                } else {
+                    fallback.child(bold("?", side - 3., t.fg))
                 }
             };
             let badge = badge.child(plate);

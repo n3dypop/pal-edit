@@ -36,6 +36,20 @@ pub(super) fn moving() -> bool {
     MODE.with(Cell::get).moving
 }
 
+/// Keep variable-length content inside the window, with space for the
+/// border, the entrance animation and the keyboard focus card's margin.
+/// The trigger must let the pointer enter the card for wheel scrolling.
+pub(super) fn scrollable(body: Div, window: &Window) -> Div {
+    let height = f32::from(window.viewport_size().height);
+    div().child(
+        div()
+            .id("card-scroll")
+            .max_h(px((height - 28.).max(1.)))
+            .overflow_y_scroll()
+            .child(body.flex_none()),
+    )
+}
+
 /// `body` on a glass card. `accent` tints the light inside it; `born` is
 /// when the card was first shown, for its entrance.
 pub(super) fn card(
@@ -70,7 +84,7 @@ fn framed(t: Palette, accent: Option<u32>, progress: f32, body: Div) -> Div {
     let frame = div()
         .relative()
         .top(px(5. * (1. - eased)))
-        .opacity(0.15 + 0.85 * eased)
+        .opacity(if mode.clear { 0.15 + 0.85 * eased } else { 1. })
         .rounded(px(RADIUS));
     if !mode.clear {
         return frame

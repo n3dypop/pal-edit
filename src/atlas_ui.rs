@@ -66,6 +66,100 @@ fn reward_ids(f: &Setting) -> impl Iterator<Item = &str> {
         .flat_map(|(_, ids)| ids.split(','))
         .filter(|id| !id.is_empty())
 }
+fn relation_key(f: &Setting) -> Option<String> {
+    if let Some(id) = quest(f) {
+        return (!id.is_empty()).then(|| format!("quest/{id}"));
+    }
+    let mut parts = f.key.split('/');
+    let domain = parts.next()?;
+    let kind = parts.next()?;
+    match domain {
+        "structures"
+            if matches!(
+                kind,
+                "move"
+                    | "swap"
+                    | "build"
+                    | "dismantle"
+                    | "hp"
+                    | "switch"
+                    | "lock"
+                    | "production"
+                    | "energy"
+                    | "field_job"
+                    | "water"
+                    | "growth"
+                    | "sign"
+            ) =>
+        {
+            let no = parts.next()?.parse::<usize>().ok()?;
+            (no > 0).then(|| format!("structure/{no}"))
+        }
+        "condition" if kind.len() == 32 => Some(format!("condition/{kind}")),
+        // The membership provider emits only roles of the current player's
+        // source guild. Each prospective destination has a separate key.
+        "membership" if kind == "role" || kind == "master" => Some("guild/source".to_owned()),
+        "membership" if kind == "join" => Some(format!(
+            "guild/join/{}",
+            parts.next()?.parse::<usize>().ok()?
+        )),
+        "expedition" if kind == "site" => {
+            let id = parts.next()?;
+            (id.len() == 32 && u128::from_str_radix(id, 16).is_ok_and(|n| n != 0))
+                .then(|| format!("site/{id}"))
+        }
+        _ => None,
+    }
+}
+fn linked_fields(fields: &[Setting], plan: Option<&FloorPlan>) -> HashMap<String, Vec<usize>> {
+    let mut index = HashMap::<String, Vec<usize>>::new();
+    for (i, f) in fields.iter().enumerate() {
+        if let Some(key) = relation_key(f) {
+            index.entry(key).or_default().push(i);
+        }
+    }
+    let links = index
+        .keys()
+        .filter_map(|group| {
+            let other = if group.starts_with("guild/join/") {
+                "guild/source".to_owned()
+            } else {
+                let id = u128::from_str_radix(group.strip_prefix("site/")?, 16).ok()?;
+                format!("structure/{}", plan?.expedition_number(id)?)
+            };
+            Some((group.clone(), other))
+        })
+        .collect::<Vec<_>>();
+    for (group, other) in links {
+        if let Some(fields) = index.get(&other).cloned() {
+            if group.starts_with("site/") {
+                let site = index[&group].clone();
+                index.get_mut(&other).unwrap().extend(site);
+            }
+            index.get_mut(&group).unwrap().extend(fields);
+        }
+    }
+    for ids in index.values_mut() {
+        ids.sort_by_key(|&i| {
+            let key = &fields[i].key;
+            [
+                "player/active/",
+                "player/stage/",
+                "player/completed/",
+                "player/npc/",
+                "player/join/",
+                "player/return/",
+                "player/claim/",
+                "quest/claim/",
+                "egg/claim",
+            ]
+            .iter()
+            .position(|p| key.starts_with(p))
+            .unwrap_or(10)
+        });
+    }
+    index
+}
 fn quest(f: &Setting) -> Option<&str> {
     if f.key == "egg/claim" {
         return Some("Sub_BossCapture_WorldTreeDragon");
@@ -111,10 +205,24 @@ struct Camera {
     cursor: Option<[i64; 2]>,
     stage: Option<usize>,
     area: Option<Area>,
-    /// The view's width and height in map widths at zoom 1. The view may be
-    /// wider than tall: the map then fills the width and pans up and down.
+    /// View size in multiples of the full map side.
     aspect: [f64; 2],
 }
+type TechLine = [Option<(usize, u32)>; 9];
+
+fn add_tech(lines: &mut Vec<TechLine>, ancient: bool, tile: (usize, u32)) {
+    for line in lines.iter_mut() {
+        let columns = if ancient { 8..9 } else { 0..8 };
+        if let Some(slot) = line[columns].iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(tile);
+            return;
+        }
+    }
+    let mut next = TechLine::default();
+    next[if ancient { 8 } else { 0 }] = Some(tile);
+    lines.push(next);
+}
+
 impl Camera {
     fn full(sheet: usize) -> Self {
         Self {
@@ -176,9 +284,9 @@ impl Camera {
             }
         });
     }
-    fn zoom_at(&mut self, scale: f64, pos: [f64; 2]) {
+    fn zoom_at(&mut self, scale: f64, pos: [f64; 2], limit: f64) {
         let uv = self.uv(pos);
-        self.zoom = (self.zoom * scale).clamp(1., 2048.);
+        self.zoom = (self.zoom * scale).clamp(1., limit);
         let half = self.middle();
         self.recenter(std::array::from_fn(|i| {
             uv[i] - (pos[i] - half[i]) / self.zoom
@@ -197,8 +305,14 @@ pub(super) struct Viewer {
     pub(super) art: Arc<Artwork>,
     badges: HashMap<String, Arc<RenderImage>>,
     fog: HashMap<usize, Arc<RenderImage>>,
+    initial_fog: HashMap<usize, Arc<RenderImage>>,
+    before: Option<usize>,
+    saved_camera: Option<(Camera, BTreeSet<usize>)>,
+    expanded: Option<usize>,
+    by_event: HashMap<String, Vec<usize>>,
     companions: HashMap<usize, Arc<RenderImage>>,
     keys: HashMap<String, usize>,
+    flag_keys: HashMap<String, usize>,
     anchors: HashMap<usize, Anchor>,
     missions: HashMap<String, usize>,
     route: Vec<Pin>,
@@ -208,6 +322,7 @@ pub(super) struct Viewer {
     last_shift: Option<Values>,
     marker_kind: u8,
     marker_count: usize,
+    marker_limit: usize,
     trace: Vec<[usize; 2]>,
     camera: Option<Camera>,
     pub(super) list: bool,
@@ -216,7 +331,8 @@ pub(super) struct Viewer {
     pub(super) layers: BTreeSet<usize>,
     /// The sharper piece of the map in view, and whether one is being made.
     detail: Option<detail_ui::MapDetail>,
-    detail_pending: std::cell::Cell<bool>,
+    previous_detail: Option<detail_ui::MapDetail>,
+    detail_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The shape of the map view last drawn, for the camera's geometry.
     frame: std::cell::Cell<[f64; 2]>,
     /// Where a drag that pans the map began: the pointer and the centre.
@@ -246,7 +362,7 @@ impl Viewer {
                 Some((i, image_source(g.assets.portrait(id, None).ok()?)))
             })
             .collect();
-        let fog = fields
+        let fog: HashMap<_, _> = fields
             .iter()
             .enumerate()
             .filter_map(|(i, f)| {
@@ -329,9 +445,20 @@ impl Viewer {
         Self {
             art,
             badges,
+            initial_fog: fog.clone(),
             fog,
+            before: None,
+            saved_camera: None,
+            expanded: None,
+            by_event: linked_fields(fields, plan.as_deref()),
             companions,
             keys,
+            flag_keys: fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.key.starts_with("exploration/record/"))
+                .map(|(i, f)| (f.key.to_ascii_lowercase(), i))
+                .collect(),
             anchors,
             missions,
             route,
@@ -340,6 +467,7 @@ impl Viewer {
             region: None,
             last_shift: None,
             marker_kind: 3,
+            marker_limit: pins::limit(g).unwrap_or_default(),
             marker_count: fields
                 .iter()
                 .filter(|f| f.key.starts_with("exploration/local/marker/") && f.key.ends_with("/X"))
@@ -357,6 +485,7 @@ impl Viewer {
                 .map(|(i, _)| i)
                 .collect(),
             detail: None,
+            previous_detail: None,
             detail_pending: Default::default(),
             frame: std::cell::Cell::new([1.; 2]),
             drag: None,
@@ -365,12 +494,23 @@ impl Viewer {
     pub(super) fn reset(&mut self) {
         self.group = None;
         self.region = None;
+        self.remember_camera();
         self.camera = None;
+        self.before = None;
+        self.expanded = None;
         self.trace.clear();
         self.list = false;
         self.level_page = 0;
     }
+    fn remember_camera(&mut self) {
+        if let Some(mut cam) = self.camera {
+            cam.area = None;
+            cam.cursor = None;
+            self.saved_camera = Some((cam, self.layers.clone()));
+        }
+    }
     pub(super) fn update_mask(&mut self, i: usize, mask: &Mask, value: &str) -> Result<()> {
+        self.before = None;
         self.fog.insert(i, image_source(mask.preview(value)?));
         if let Some(cam) = &mut self.camera
             && !matches!(cam.area, Some(Area::Brush(..)))
@@ -386,9 +526,10 @@ impl Viewer {
 impl Console {
     pub(super) fn select_tab(&mut self, i: usize) {
         self.tab = i;
+        self.only = 0;
         self.page = 0;
         self.picking = false;
-        self.narrow = vec![None; 2];
+        self.narrow = vec![None; self.facets[i].len()];
         self.active = self.tabs[i].1.first().copied();
         self.view.reset();
         if self.tabs[i].0 == "クエスト" {
@@ -446,6 +587,7 @@ impl Console {
                     ),
             );
         }
+        let completed = quest(f).is_some() && self.completed(self.primary(i));
         let img = if let Some(id) = reward_ids(f).next() {
             v.badges.get(id)
         } else if let Some(q) = quest(f) {
@@ -461,11 +603,18 @@ impl Console {
             v.art.icons.get(&f.key)
         };
         img.map(|pic| {
-            row().justify_center().flex_none().size(px(size)).child(
-                gpui::img(pic.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            )
+            row()
+                .justify_center()
+                .flex_none()
+                .size(px(size))
+                .when(completed && t.surface > 0x808080, |d| {
+                    d.rounded_full().bg(rgb(t.fg)).p(px(2.))
+                })
+                .child(
+                    gpui::img(pic.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
         })
     }
     fn pin(&self, a: Anchor) -> Option<Pin> {
@@ -560,6 +709,13 @@ impl Console {
             .iter()
             .position(|(b, _)| b.tree == tree)
             .unwrap_or_default();
+        if let Some((cam, layers)) = &self.view.saved_camera
+            && self.active.is_none()
+        {
+            self.view.layers = layers.clone();
+            self.view.camera = Some(*cam);
+            return;
+        }
         self.choose_sheet(sheet);
         if let Some(i) = self.active {
             let points = self.coordinates(i);
@@ -577,15 +733,23 @@ impl Console {
         self.view.camera.is_some() && !self.picking
     }
     pub(super) fn visible_count(&self, matching: &[usize]) -> usize {
-        if self.route_on() {
+        if self.picking || self.view.list || self.map_on() {
+            return matching.len();
+        }
+        self.rail_count(&self.tabs[self.tab].0, matching)
+    }
+    pub(super) fn rail_count(&self, tab: &str, matching: &[usize]) -> usize {
+        if tab == buff_ui::TAB {
+            self.buffs.len()
+        } else if tab == "クエスト" && !self.view.missions.is_empty() {
             matching
                 .iter()
                 .filter_map(|&i| quest(&self.fields[i]))
                 .collect::<BTreeSet<_>>()
                 .len()
-        } else if self.lab_on() {
+        } else if tab == research_ui::TAB && !self.view.art.data.research.is_empty() {
             self.lab_count(matching)
-        } else if self.tech_on() {
+        } else if tab == "テクノロジー" && !self.view.art.data.technology.is_empty() {
             self.view
                 .art
                 .data
@@ -657,6 +821,41 @@ impl Editor {
         let t = self.colors;
         let tab = c.tabs[c.tab].0.as_str();
         if !c.picking && !self.filter.naming {
+            if let Some(s) = &self.data
+                && let Some(i) = s.selection()
+                && let Some(indices) = c
+                    .view
+                    .by_event
+                    .get(&format!("condition/{}", s.world.pals[i].setting_id()))
+                && let Some(&first) = indices.first()
+            {
+                heading = heading.child(t.tool(
+                    "pal-settings",
+                    Icon::Pal,
+                    format!("{} · {}", tr("この個体に関係する項目"), s.pal_at(i)),
+                    t.fg,
+                    cx,
+                    move |e, _| {
+                        e.jump_field(first);
+                        if let Panel::Settings(c) = &mut e.panel {
+                            c.view.expanded = Some(first);
+                        }
+                    },
+                ));
+            }
+            if c.tab + 1 == c.tabs.len()
+                && let Some(i) = c.active
+                && c.changes.contains_key(&c.fields[i].key)
+            {
+                heading = heading.child(t.tool(
+                    "origin-field",
+                    Icon::ArrowLeft,
+                    "前の表示に戻る",
+                    t.fg,
+                    cx,
+                    move |e, _| e.jump_field(i),
+                ));
+            }
             if (tab == "テクノロジー" && !c.view.art.data.technology.is_empty())
                 || (tab == research_ui::TAB && !c.view.art.data.research.is_empty())
                 || (tab == "クエスト" && !c.map_on() && !c.view.missions.is_empty())
@@ -670,7 +869,7 @@ impl Editor {
                     } else if tab == "クエスト" || tab == research_ui::TAB {
                         Icon::ListTree
                     } else {
-                        Icon::Grid
+                        Icon::Gallery
                     },
                     if c.tech_on() || c.lab_on() || c.route_on() || c.player_on() || c.buff_on() {
                         "一覧"
@@ -716,6 +915,8 @@ impl Editor {
                         if let Panel::Settings(c) = &mut e.panel {
                             if c.map_on() {
                                 c.view.group = None;
+                                c.view.remember_camera();
+                                c.view.before = None;
                                 c.view.camera = None;
                             } else {
                                 c.show_map();
@@ -728,7 +929,7 @@ impl Editor {
         heading
     }
 
-    fn item_link(&self, c: &Console, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn item_link(&self, c: &Console, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.colors;
         act(("link", i), cx, move |e, _| e.jump_field(i))
             .aria_label(tr(format!("{}　{}", c.fields[i].name, c.display(i))))
@@ -750,7 +951,7 @@ impl Editor {
     fn technologies(&self, c: &Console, matching: &[usize], cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let a = &c.view.art.data;
-        let mut layout = BTreeMap::<u32, [Option<(usize, u32)>; 9]>::new();
+        let mut layout = BTreeMap::<u32, Vec<TechLine>>::new();
         let mut unlocked = 0;
         // The points the staged unlocks cost, normal and ancient.
         let mut staged = [0_i64; 2];
@@ -764,15 +965,11 @@ impl Editor {
                     staged[usize::from(tile.ancient)] += i64::from(tile.cost);
                 }
             }
-            let row = layout.entry(tile.level).or_default();
-            let slot = if tile.ancient {
-                Some(8)
-            } else {
-                row[..8].iter().position(Option::is_none)
-            };
-            if let Some(slot) = slot {
-                row[slot] = Some((i, tile.cost));
-            }
+            add_tech(
+                layout.entry(tile.level).or_default(),
+                tile.ancient,
+                (i, tile.cost),
+            );
         }
         let mut ranges = row().flex_none().gap_1();
         let pages = layout
@@ -888,7 +1085,10 @@ impl Editor {
             .min_h_0()
             .gap_1();
         let mut count = 0;
-        for (lv, slots) in layout {
+        for (lv, slots) in layout
+            .into_iter()
+            .flat_map(|(lv, lines)| lines.into_iter().map(move |slots| (lv, slots)))
+        {
             if filtered && !slots.iter().flatten().any(|(i, _)| matching.contains(i))
                 || !filtered && (lv as usize - 1) / 10 != c.view.level_page
             {
@@ -982,6 +1182,72 @@ impl Editor {
         if c.picking || self.filter.naming {
             return out;
         }
+        if let Some(group) = relation_key(f)
+            && let Some(indices) = c.view.by_event.get(&group)
+            && indices.len() > 1
+        {
+            let expanded = c.view.expanded == Some(i);
+            out = out.child(t.button(
+                "relations",
+                format!(
+                    "{}  {}  {}",
+                    tr("関連項目"),
+                    indices.len() - 1,
+                    if expanded { "−" } else { "+" }
+                ),
+                t.fg,
+                cx,
+                move |e, _| {
+                    if let Panel::Settings(c) = &mut e.panel {
+                        c.view.expanded = (!expanded).then_some(i);
+                    }
+                },
+            ));
+            if expanded {
+                out = out.child(note("未確認の関連項目が残る場合があります", t.dim));
+                let mut related = col()
+                    .id(("linked-fields", i))
+                    .max_h(px(218.))
+                    .overflow_y_scroll()
+                    .gap_1();
+                for &j in indices.iter().filter(|&&j| j != i) {
+                    let field = &c.fields[j];
+                    let value = if c.value(j) != field.value {
+                        format!("{} → {}", field.value, c.display(j))
+                    } else {
+                        c.display(j)
+                    };
+                    let label = format!("{} · {}  {}", tr(&field.section), field.name, value);
+                    related = related.child(
+                        act(("relation", j), cx, move |e, _| e.jump_field(j))
+                            .justify_start()
+                            .gap_1()
+                            .py_1()
+                            .aria_label(label.clone())
+                            .hover(move |d| d.bg(rgb(t.hover)))
+                            .child(Icon::ChevronRight.view(12., t.dim))
+                            .child(txt(label, 12., t.fg).min_w_0().whitespace_normal()),
+                    );
+                }
+                out = out.child(related);
+            }
+        }
+        if let Some(slot) = f
+            .key
+            .strip_prefix("expedition/box/")
+            .or_else(|| f.key.strip_prefix("expedition/visiting/"))
+            .and_then(|n| n.parse::<u32>().ok())
+            && let Some(s) = self.data.as_ref()
+            && let Some(p) = s.world.pals.iter().find(|p| {
+                p.player == Some(s.player) && p.location == crate::Location::Box && p.slot == slot
+            })
+            && let Some(&index) = c.view.keys.get(&format!(
+                "condition/{}/bIsExcludedFromTeamMission",
+                p.setting_id()
+            ))
+        {
+            out = out.child(self.item_link(c, index, cx));
+        }
         if f.section == "パルを見せる依頼" {
             let mut pictures = row().gap_2().flex_wrap();
             for key in reward_ids(f) {
@@ -1019,10 +1285,33 @@ impl Editor {
             out = out.child(self.research_detail(c, i, cx));
         }
         if let Some(tile) = c.view.art.data.technology.iter().find(|v| v.key == f.key) {
-            if let Some(prev) = tile.previous.as_ref().and_then(|p| c.view.keys.get(p)) {
-                out = out
-                    .child(txt("前提テクノロジー", 12., t.dim))
-                    .child(self.item_link(c, *prev, cx));
+            let mut previous = tile.previous.as_ref();
+            let mut seen = BTreeSet::from([i]);
+            let mut chain = Vec::new();
+            while let Some(key) = previous {
+                let Some(&prev) = c.view.keys.get(key) else {
+                    out = out.child(note("要確認", t.dim));
+                    break;
+                };
+                if !seen.insert(prev) {
+                    out = out.child(note("要確認", t.gold));
+                    break;
+                }
+                chain.push(prev);
+                previous = c
+                    .view
+                    .art
+                    .data
+                    .technology
+                    .iter()
+                    .find(|v| &v.key == key)
+                    .and_then(|v| v.previous.as_ref());
+            }
+            if !chain.is_empty() {
+                out = out.child(txt("前提テクノロジー", 12., t.dim));
+                for prev in chain.into_iter().rev() {
+                    out = out.child(self.item_link(c, prev, cx));
+                }
             }
             let next = c
                 .view
@@ -1042,47 +1331,51 @@ impl Editor {
         }
         if let Some(q) = quest(f) {
             let key = c.primary(i);
-            if key != i {
-                out = out.child(self.item_link(c, key, cx));
-            }
-            for &j in c
-                .tabs
-                .iter()
-                .filter(|(name, _)| matches!(name.as_str(), "NPC加入" | "NPC報酬" | "クエスト報酬"))
-                .flat_map(|(_, rows)| rows)
-                .filter(|&&j| j != i && quest(&c.fields[j]) == Some(q))
-            {
-                out = out
-                    .child(txt(c.fields[j].section.clone(), 12., t.dim))
-                    .child(self.item_link(c, j, cx));
-            }
-            for (position, &j) in c
-                .tabs
-                .iter()
-                .find(|(k, _)| k == "クエスト")
-                .into_iter()
-                .flat_map(|(_, v)| v)
-                .filter(|&&j| {
-                    j != i
-                        && c.fields[j].key.starts_with("player/active/")
-                        && quest(&c.fields[j]) == Some(q)
-                })
-                .enumerate()
-            {
-                if position == 0 {
-                    out = out.child(txt("現在の目的", 12., t.dim));
+            if c.view.expanded != Some(i) {
+                if key != i {
+                    out = out.child(self.item_link(c, key, cx));
                 }
-                out = out.child(self.item_link(c, j, cx));
-            }
-            if let Some(&npc) = c
-                .view
-                .keys
-                .get(&format!("player/npc/{q}"))
-                .filter(|n| **n != i)
-            {
-                out = out
-                    .child(txt("NPC の出現条件", 12., t.dim))
-                    .child(self.item_link(c, npc, cx));
+                for &j in c
+                    .tabs
+                    .iter()
+                    .filter(|(name, _)| {
+                        matches!(name.as_str(), "NPC加入" | "NPC報酬" | "クエスト報酬")
+                    })
+                    .flat_map(|(_, rows)| rows)
+                    .filter(|&&j| j != i && quest(&c.fields[j]) == Some(q))
+                {
+                    out = out
+                        .child(txt(c.fields[j].section.clone(), 12., t.dim))
+                        .child(self.item_link(c, j, cx));
+                }
+                for (position, &j) in c
+                    .tabs
+                    .iter()
+                    .find(|(k, _)| k == "クエスト")
+                    .into_iter()
+                    .flat_map(|(_, v)| v)
+                    .filter(|&&j| {
+                        j != i
+                            && c.fields[j].key.starts_with("player/active/")
+                            && quest(&c.fields[j]) == Some(q)
+                    })
+                    .enumerate()
+                {
+                    if position == 0 {
+                        out = out.child(txt("現在の目的", 12., t.dim));
+                    }
+                    out = out.child(self.item_link(c, j, cx));
+                }
+                if let Some(&npc) = c
+                    .view
+                    .keys
+                    .get(&format!("player/npc/{q}"))
+                    .filter(|n| **n != i)
+                {
+                    out = out
+                        .child(txt("NPC の出現条件", 12., t.dim))
+                        .child(self.item_link(c, npc, cx));
+                }
             }
             if let Some(steps) = c.view.art.data.missions.get(q).filter(|s| !s.is_empty()) {
                 let current = c.stage(key);
@@ -1090,6 +1383,7 @@ impl Editor {
                 out = out
                     .child(t.line())
                     .child(bold("ミッションの進行", 13., t.fg));
+                let mut target_index = 0;
                 for (stage, objectives) in steps.iter().enumerate() {
                     let active = current == Some(stage);
                     let past = done || current.is_some_and(|n| n > stage);
@@ -1118,9 +1412,10 @@ impl Editor {
                                     txt("目標", 12., ink)
                                 }),
                         );
-                    for (j, o) in objectives.iter().enumerate() {
+                    for o in objectives {
                         card = card.child(note(o.name.clone(), t.fg));
-                        for (n, &at) in o.targets.iter().enumerate() {
+                        for &at in &o.targets {
+                            target_index += 1;
                             card = card.child(self.target_button(
                                 c,
                                 Pin {
@@ -1128,7 +1423,7 @@ impl Editor {
                                     stage: Some(stage),
                                     at,
                                 },
-                                stage * 512 + j * 64 + n,
+                                target_index,
                                 cx,
                             ));
                         }
@@ -1177,11 +1472,11 @@ impl Editor {
                     .child(txt("接地 Z を指定  ·  cm", 12., t.dim))
                     .child(levels);
                 if c.map_on() {
-                    out=out.child(t.help("floor-info","複数選択・階層図","同じ階の設備を点・矩形・表示範囲で追加します。Shift＋クリックで基準設備の移設先を指定します。Zで別階を選択できます。図面は読込時の配置、余白は概算です。",cx));
+                    out=out.child(t.help("floor-info","複数選択・階層図","同じ階の設備を点・矩形・表示範囲で追加します。Shift＋クリックで基準設備の移設先を指定します。Z の欄で別の階を選べます。図面は読み込み時の配置、余白は概算です。",cx));
                 }
             }
             for (n, pin) in c.coordinates(i).into_iter().enumerate() {
-                out = out.child(self.target_button(c, pin, n, cx));
+                out = out.child(self.target_button(c, pin, n + 1, cx));
             }
         }
         out
@@ -1204,12 +1499,20 @@ impl Editor {
         } else {
             format!("{name}　{x:.0}, {y:.0}, {z:.0}")
         };
+        let owner = &c.fields[pin.field].name;
+        let point = if let Some(stage) = pin.stage {
+            format!("{owner}　段階 {}　目標 {n}", stage + 1)
+        } else {
+            format!("{owner}　地点 {n}")
+        };
+        let speech = format!("{point}　{name}　{x:.0}, {y:.0}, {z:.0}　地図で見る");
         row().flex_none().child(
             t.button(("target", n), label, t.blue, cx, move |e, _| {
                 if let Panel::Settings(c) = &mut e.panel {
                     c.focus_point(pin, true);
                 }
             })
+            .aria_label(tr(speech))
             .w_full(),
         )
     }
@@ -1287,6 +1590,9 @@ impl Editor {
         let side = mask.side();
         let tree = f.key == "exploration/local/mask/Tree";
         let mut out = col().flex_none().gap_2();
+        if c.view.before == Some(i) && c.map_on() && value != f.value {
+            return out.child(note("参照のみ", t.dim));
+        }
         let undo = mask.undo(value);
         if value != f.value && undo.is_none() {
             return out.child(note(
@@ -1415,23 +1721,90 @@ impl Editor {
             if (f.key == "exploration/local/mask/Tree") != bounds.tree {
                 return None;
             }
-            Some((mask.side(), c.view.fog.get(&i)?))
+            let images = if c.view.before == Some(i) {
+                &c.view.initial_fog
+            } else {
+                &c.view.fog
+            };
+            Some((mask.side(), images.get(&i)?))
         });
         let selecting = fog.filter(|_| cam.area.is_some()).map(|(n, _)| n);
         let floor = active.and_then(|i| c.floor_preview(i));
-        let mut tools = row().gap_1().flex_none();
-        for (j, (map, _)) in c.view.art.maps.iter().enumerate() {
-            tools = tools.child(t.button(
-                ("sheet", j),
-                if map.tree { "世界樹" } else { "地上" },
-                if j == cam.sheet { t.blue } else { t.dim },
+        let max_zoom = if floor
+            .as_ref()
+            .is_some_and(|f| bounds.project(f.target.xyz).is_some())
+        {
+            2048.
+        } else {
+            16.
+        };
+        let mut cam = cam;
+        cam.zoom = cam.zoom.min(max_zoom);
+        let mut tools = row().gap_1().flex_none().flex_wrap();
+        if c.view.saved_camera.is_some() {
+            tools = tools.child(t.tool(
+                "last-camera",
+                Icon::ArrowLeft,
+                "前の表示に戻る",
+                t.fg,
                 cx,
-                move |e, _| {
-                    if let Panel::Settings(c) = &mut e.panel {
-                        c.choose_sheet(j);
+                |e, _| {
+                    if let Panel::Settings(c) = &mut e.panel
+                        && let Some((cam, layers)) = c.view.saved_camera.take()
+                    {
+                        c.view.remember_camera();
+                        c.view.camera = Some(cam);
+                        c.view.layers = layers;
+                        c.view.trace.clear();
+                        c.view.before = None;
                     }
                 },
             ));
+        }
+        if let Some(i) = active
+            && fog.is_some()
+            && c.value(i) != c.fields[i].value
+            && cam.area.is_none()
+        {
+            let before = c.view.before == Some(i);
+            tools = tools.child(
+                t.button(
+                    "before-mask",
+                    if before { "反映前" } else { "反映後" },
+                    t.fg,
+                    cx,
+                    move |e, _| {
+                        if let Panel::Settings(c) = &mut e.panel {
+                            c.view.before = (!before).then_some(i);
+                        }
+                    },
+                )
+                .hint(t, "比較")
+                .aria_label(format!(
+                    "{} · {}",
+                    tr("比較"),
+                    tr(if before { "反映前" } else { "反映後" })
+                )),
+            );
+        }
+        for (j, (map, _)) in c.view.art.maps.iter().enumerate() {
+            tools = tools.child(
+                t.button(
+                    ("sheet", j),
+                    if map.tree { "世界樹" } else { "地上" },
+                    if j == cam.sheet { t.blue } else { t.dim },
+                    cx,
+                    move |e, _| {
+                        if let Panel::Settings(c) = &mut e.panel {
+                            c.choose_sheet(j);
+                        }
+                    },
+                )
+                .checked(Role::RadioButton, j == cam.sheet)
+                .when(j == cam.sheet, |d| {
+                    d.bg(rgb(t.soft)).border_1().border_color(rgb(t.fg))
+                }),
+            );
         }
         if let Some(f) = &floor
             && let Some(uv) = bounds.project(f.target.xyz)
@@ -1459,8 +1832,8 @@ impl Editor {
         let overlay = floor.filter(|f| cam.zoom >= 32. && bounds.project(f.target.xyz).is_some());
         let building = overlay.is_some();
         let layered = c.tabs[c.tab].0 == "マップ" && selecting.is_none() && !building;
-        // The map fills the width it has, up to a third more than the height:
-        // the view is then wider than tall and the map pans up and down.
+        // At full extent the whole square is visible. Zoomed views can
+        // use the extra horizontal room.
         let room_w = (f32::from(size.width) - 574.).clamp(196., 1800.);
         let header_height = if building {
             357.
@@ -1471,7 +1844,11 @@ impl Editor {
             321.
         };
         let room_h = (f32::from(size.height) - header_height).clamp(196., 1100.);
-        let side = room_w.min(room_h * 1.34);
+        let side = room_w.min(if cam.zoom <= 1. {
+            room_h
+        } else {
+            room_h * 1.34
+        });
         let (view_w, view_h) = (side, side.min(room_h));
         let aspect = [1., f64::from(view_h / side)];
         c.view.frame.set(aspect);
@@ -1480,13 +1857,13 @@ impl Editor {
             .child(gap())
             .child(
                 t.tool("zoom-out", Icon::Minus, "縮小", t.fg, cx, move |e, _| {
-                    e.zoom_map(0.5)
+                    e.zoom_map(0.5, max_zoom)
                 }),
             )
             .child(mono(format!("×{}", cam.zoom as u32), 12., t.fg))
             .child(
                 t.tool("zoom-in", Icon::Plus, "拡大", t.fg, cx, move |e, _| {
-                    e.zoom_map(2.)
+                    e.zoom_map(2., max_zoom)
                 }),
             )
             .child(
@@ -1639,6 +2016,40 @@ impl Editor {
                 }
                 _ => {}
             }
+        }
+        if let Some(i) = active
+            && let Some(anchor) = c.view.anchors.get(&i)
+            && [anchor.x, anchor.y]
+                .into_iter()
+                .any(|n| c.fields[n].value != c.value(n))
+            && let (Ok(x), Ok(y)) = (
+                c.fields[anchor.x].value.parse(),
+                c.fields[anchor.y].value.parse(),
+            )
+            && let Some(uv) = bounds.project([
+                x,
+                y,
+                anchor
+                    .z
+                    .and_then(|z| c.fields[z].value.parse().ok())
+                    .unwrap_or_default(),
+            ])
+            && cam.inside(cam.place(uv))
+        {
+            let [x, y] = cam.place(uv).map(|v| v as f32 * side);
+            map = map.child(
+                div()
+                    .absolute()
+                    .left(px(x - 9.))
+                    .top(px(y - 9.))
+                    .size(px(18.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(t.fg))
+                    .bg(rgb(t.surface))
+                    .id("original-location")
+                    .hint(t, "反映前"),
+            );
         }
         let mut dots = Vec::new();
         if let Some(floor) = overlay
@@ -1869,6 +2280,7 @@ impl Editor {
                     };
                     let moved = evt.position - start;
                     if f32::from(moved.x).hypot(f32::from(moved.y)) >= DRAG {
+                        cx.notify();
                         return;
                     }
                     let pos = click(start);
@@ -1938,16 +2350,31 @@ impl Editor {
                     return;
                 }
                 let mut next = cam;
-                next.zoom_at(if dy > 0. { 2. } else { 0.5 }, at(ev.position));
+                if let Panel::Settings(c) = &e.panel
+                    && !c.view.trace.is_empty()
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                next.zoom_at(if dy > 0. { 2. } else { 0.5 }, at(ev.position), max_zoom);
                 e.set_camera(next);
                 cx.notify();
             }))
             // The keyboard does what the mouse does: arrows pan, + and −
             // zoom, and Enter marks the point at the centre.
             .press(("world-atlas", 0usize), cx)
+            .map(keys_ui::above_map)
             .role(Role::Group)
             .aria_label(tr(
-                "地図　矢印キーで移動・＋と−で拡大縮小・Enter で中央を地点に指定",
+                if region.is_some()
+                    || selecting.is_some() && !matches!(cam.area, Some(Area::Brush(..)))
+                {
+                    "地図　矢印キーで移動・Enter で中央を範囲の端に指定"
+                } else if selecting.is_some() {
+                    "地図　矢印キーで移動・Enter で中央を塗る"
+                } else {
+                    "地図　矢印キーで移動・＋と−で拡大縮小・Enter で中央を地点に指定"
+                },
             ))
             .on_key_down(cx.listener(move |e, k: &KeyDownEvent, _, cx| {
                 let m = k.keystroke.modifiers;
@@ -1956,13 +2383,45 @@ impl Editor {
                 }
                 let mut next = cam;
                 let step = 0.15;
+                if (selecting.is_some() || region.is_some())
+                    && matches!(k.keystroke.key.as_str(), "left" | "right" | "up" | "down")
+                {
+                    if next.zoom <= 1. {
+                        next.zoom = 2.;
+                    }
+                    if let Some(Area::Selected([x, y, ..])) = next.area {
+                        next.area = Some(Area::Corner([x, y]));
+                    }
+                }
                 match k.keystroke.key.as_str() {
                     "left" => next.pan(cam.center, [step * cam.aspect[0], 0.]),
                     "right" => next.pan(cam.center, [-step * cam.aspect[0], 0.]),
                     "up" => next.pan(cam.center, [0., step * cam.aspect[1]]),
                     "down" => next.pan(cam.center, [0., -step * cam.aspect[1]]),
-                    "+" | "=" | "add" => next.zoom_at(2., cam.middle()),
-                    "-" | "subtract" => next.zoom_at(0.5, cam.middle()),
+                    "+" | "=" | "add" => next.zoom_at(2., cam.middle(), max_zoom),
+                    "-" | "subtract" => next.zoom_at(0.5, cam.middle(), max_zoom),
+                    "enter" | "space" if region.is_some() => {
+                        if let Panel::Settings(c) = &mut e.panel {
+                            c.add_region(cam.center, bounds);
+                        }
+                    }
+                    "enter" | "space" if selecting.is_some() => {
+                        if let Some(Area::Brush(..)) = cam.area {
+                            if let (Some(i), Some(n)) = (active, selecting)
+                                && let Panel::Settings(c) = &mut e.panel
+                                && c.view.trace.is_empty()
+                            {
+                                c.trace(i, cam.middle(), n, true);
+                                e.finish_stroke(i, cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(n) = selecting {
+                            next.corner(cam.middle(), n);
+                        }
+                    }
                     "enter" | "space" if selecting.is_none() && region.is_none() => {
                         next.cursor = bounds.unproject(cam.uv(cam.middle()));
                     }
@@ -2040,7 +2499,11 @@ impl Editor {
         } else {
             strip = strip.child(note("地点を選択すると内部座標を表示します", t.dim));
         }
-        if c.tabs[c.tab].0 == "マップ" && !bounds.tree && selecting.is_none() {
+        let pins_enabled = c.tabs[c.tab].0 == "マップ"
+            && !bounds.tree
+            && selecting.is_none()
+            && !self.filter.naming;
+        if pins_enabled {
             strip = self.pin_tools(c, strip, cam, cx);
         }
         let mut legend = row().flex_none().gap_2().justify_center();
@@ -2070,7 +2533,16 @@ impl Editor {
             ]
         };
         for &(color, name) in keys {
-            legend = legend.child(dot(color)).child(txt(name, 11., t.dim));
+            let mark = match name {
+                "自分" | "選択中" => "●",
+                "設備" | "支持床" | "霧" => "■",
+                "ボス" | "障害物" => "▲",
+                "目標" | "指定先" | "選択範囲" => "◆",
+                _ => "○",
+            };
+            legend = legend
+                .child(txt(mark, 11., color))
+                .child(txt(name, 11., t.dim));
         }
         let mut header = col().flex_none().gap_1().child(tools);
         if layered {
@@ -2090,7 +2562,7 @@ impl Editor {
             .gap_2()
             .child(header)
             .child(row().flex_1().min_h_0().justify_center().child(map))
-            .child(legend)
+            .child(if pins_enabled && cam.cursor.is_some() && c.marker_plan().is_ok() {self.pin_choices(c,cx)}else{legend})
             .child(strip)
             .child(
                 txt(
@@ -2110,12 +2582,15 @@ impl Editor {
     }
     fn set_camera(&mut self, cam: Camera) {
         if let Panel::Settings(c) = &mut self.panel {
-            c.view.trace.clear();
+            if !c.view.trace.is_empty() {
+                return;
+            }
             c.view.camera = Some(cam);
         }
     }
-    fn zoom_map(&mut self, scale: f64) {
+    fn zoom_map(&mut self, scale: f64, max_zoom: f64) {
         if let Panel::Settings(c) = &mut self.panel
+            && c.view.trace.is_empty()
             && let Some(cam) = &mut c.view.camera
         {
             *cam = cam.fit(c.view.frame.get());
@@ -2129,7 +2604,7 @@ impl Editor {
                 .map(|uv| cam.place(uv))
                 .filter(|pos| cam.inside(*pos))
                 .unwrap_or(cam.middle());
-            cam.zoom_at(scale, pos);
+            cam.zoom_at(scale, pos, max_zoom);
         }
     }
 }
@@ -2224,8 +2699,10 @@ impl Editor {
                 .bg(rgb(t.surface))
                 .border_1()
                 .border_color(rgb(if on { t.fg } else { t.line }));
+            // Different requests can have exactly the same title and stage.
+            let spoken = format!("{}　{}", marked.len(), f.name);
             let header = act(("mission", key), cx, move |e, _| e.select_field(key))
-                .aria_label(tr(format!("{}　{status}", f.name)))
+                .aria_label(tr(format!("{spoken}　{status}")))
                 .aria_selected(on)
                 .h(px(36.))
                 .px_1()
@@ -2282,11 +2759,11 @@ impl Editor {
                             }
                         })
                         .aria_label(tr(format!(
-                            "段階 {}{}{}",
+                            "{spoken}　段階 {}{}{}",
                             j + 1,
                             if passed { "　達成" } else { "" },
                             if target.is_some() {
-                                "　地図に目標あり"
+                                "　地図で見る"
                             } else {
                                 ""
                             }
@@ -2329,4 +2806,66 @@ impl Editor {
             ))
             .child(list)
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn relations_are_scoped_by_exact_ids_and_ordered_by_stage() {
+    let fields = [
+        "player/claim/Q",
+        "player/stage/Q",
+        "player/stage/Q2",
+        "player/active/Q/1",
+        "structures/move/13/x",
+        "structures/swap/13",
+        "structures/build/130",
+        "structures/move/invalid/x",
+        "egg/claim",
+        "player/completed/Sub_BossCapture_WorldTreeDragon",
+        "player/active//1",
+        "player/other/Q",
+        "membership/role/0",
+        "membership/master",
+        "membership/join/1",
+        "membership/join/2",
+        "expedition/box/13",
+        "expedition/box/14",
+        "structures/lottery/13/1/2",
+        "structures/hp/13",
+        "expedition/site/00000000000000000000000000000010/1/0",
+        "expedition/site/00000000000000000000000000000010/1/0/manual",
+    ]
+    .map(|key| Setting {
+        key: key.to_owned(),
+        category: None,
+        section: String::new(),
+        name: String::new(),
+        detail: String::new(),
+        value: String::new(),
+        control: Control::ReadOnly,
+    });
+    let index = linked_fields(&fields, None);
+    assert_eq!(index.len(), 9);
+    assert_eq!(index["guild/join/1"], [14, 12, 13]);
+    assert_eq!(index["guild/join/2"], [15, 12, 13]);
+    assert_eq!(index["site/00000000000000000000000000000010"], [20, 21]);
+    assert!(relation_key(&fields[16]).is_none() && relation_key(&fields[17]).is_none());
+    assert_eq!(index["quest/Q"], [3, 1, 0]);
+    assert_eq!(index["quest/Q2"], [2]);
+    assert_eq!(index["structure/13"], [4, 5, 19]);
+    assert_eq!(index["structure/130"], [6]);
+    assert_eq!(index["quest/Sub_BossCapture_WorldTreeDragon"], [9, 8]);
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn tech_overflow_keeps_all_tiles() {
+    let mut lines = Vec::new();
+    for i in 0..19 {
+        add_tech(&mut lines, i >= 17, (i, 1));
+    }
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.iter().flatten().flatten().count(), 19);
+    assert_eq!(lines[1][8], Some((18, 1)));
+    assert_eq!(lines[2][0], Some((16, 1)));
 }

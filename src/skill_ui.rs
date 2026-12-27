@@ -4,7 +4,7 @@ use super::*;
 use image::RgbaImage;
 use pal_edit::assets::{Keys, NoneFlameArt, PrismArt, SkillArt, WorldTreeArt, icon_art};
 use pal_edit::gate::Tone;
-use pal_edit::preset::{Part, Preset};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -136,6 +136,9 @@ impl Flame {
     /// The noise map at `u`, `v`, wrapped and blended between pixels.
     fn noise(&self, u: f32, v: f32) -> f32 {
         let (w, h, noise) = (&self.art.noise.0, &self.art.noise.1, &self.art.noise.2);
+        if *w == 0 || *h == 0 {
+            return 0.;
+        }
         let x = u.rem_euclid(1.) * *w as f32 - 0.5;
         let y = v.rem_euclid(1.) * *h as f32 - 0.5;
         let (x0, y0) = (x.floor(), y.floor());
@@ -143,7 +146,7 @@ impl Flame {
         let at = |a: f32, b: f32| {
             let a = (a as i64).rem_euclid(i64::from(*w)) as usize;
             let b = (b as i64).rem_euclid(i64::from(*h)) as usize;
-            f32::from(noise[b * *w as usize + a]) / 255.
+            f32::from(noise.get(b * *w as usize + a).copied().unwrap_or(0)) / 255.
         };
         let top = at(x0, y0) * (1. - fx) + at(x0 + 1., y0) * fx;
         let bottom = at(x0, y0 + 1.) * (1. - fx) + at(x0 + 1., y0 + 1.) * fx;
@@ -317,6 +320,17 @@ fn gradient_noise(x: f32, y: f32, z: f32) -> f32 {
 /// at most `strength` opaque, eaten away by moving noise as
 /// M_UI_Dissolve_0 does: drawn at a third of the box's size and
 /// stretched, a frame every eighth of a second.
+fn sample_mask(bytes: &[u8], w: u32, h: u32, x: u32, y: u32) -> f32 {
+    let at = u64::from(y.min(h.saturating_sub(1))) * u64::from(w)
+        + u64::from(x.min(w.saturating_sub(1)));
+    f32::from(
+        usize::try_from(at)
+            .ok()
+            .and_then(|i| bytes.get(i))
+            .copied()
+            .unwrap_or(0),
+    )
+}
 fn haze(art: &Arc<WorldTreeArt>, strength: f32, w: f32, h: f32) -> Haze {
     let iw = ((w / 3.).round() as u32).clamp(8, 128);
     let ih = ((h / 3.).round() as u32).clamp(4, 64);
@@ -328,7 +342,7 @@ fn haze(art: &Arc<WorldTreeArt>, strength: f32, w: f32, h: f32) -> Haze {
         iw << 16 | ih,
     );
     let art = art.clone();
-    made(&HAZES, key, 4, move || {
+    made(&HAZES, key, 8, move || {
         // Half a cell a second, so one loop of the depth.
         let loop_secs = HAZE_DEPTH as f32 / 0.5;
         let count = (loop_secs * HAZE_FPS).round() as usize;
@@ -349,7 +363,7 @@ fn haze(art: &Arc<WorldTreeArt>, strength: f32, w: f32, h: f32) -> Haze {
                     );
                     let mx = ((x as f32 + 0.5) / iw as f32 * *mw as f32) as u32;
                     let my = ((y as f32 + 0.5) / ih as f32 * *mh as f32) as u32;
-                    let m = f32::from(mask[(my.min(mh - 1) * mw + mx.min(mw - 1)) as usize]) / 255.;
+                    let m = sample_mask(mask, *mw, *mh, mx, my) / 255.;
                     let n = gradient_noise(px_ / cell, py_ / cell, z).abs();
                     (color, m * ramp(n) * strength)
                 })
@@ -668,8 +682,7 @@ impl TornEdge {
 /// (`TornEdge`), its right corners of `radius`, with the game's flame
 /// licking out of the middle of that edge in the same colour.
 /// Decorative.
-/// How an effect laid over a box (the plate, a rank's glow, the update
-/// flash) meets the box's one-pixel border, which every chip keeps so its
+/// How an effect laid over a box (the plate, a rank's glow) meets the box's one-pixel border, which every chip keeps so its
 /// size never changes. GPUI paints a border after the box's children, so a
 /// border with a colour is always above every effect.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -832,7 +845,7 @@ impl TornText {
                 let runs: Vec<TextRun> = spans
                     .iter()
                     .filter(|(s, _, _)| !s.is_empty())
-                    .map(|(s, ink, heavy)| {
+                    .flat_map(|(s, ink, heavy)| {
                         let mut font = sans();
                         if mono {
                             font.family = "Geist Mono".into();
@@ -840,18 +853,27 @@ impl TornText {
                         if *heavy {
                             font.weight = FontWeight::SEMIBOLD;
                         }
-                        TextRun {
-                            len: s.len(),
-                            font,
-                            color: rgb(ink.of(palette)).into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }
+                        crate::typography::runs(
+                            s,
+                            TextRun {
+                                len: s.len(),
+                                font,
+                                color: rgb(ink.of(palette)).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            },
+                        )
                     })
                     .collect();
                 system
-                    .shape_text(text.clone().into(), px(size), &runs, wrap.map(px), None)
+                    .shape_text(
+                        text.clone().into(),
+                        font_px(size),
+                        &runs,
+                        wrap.map(px),
+                        None,
+                    )
                     .unwrap_or_default()
             };
             let (off, on) = (shape(off_palette), shape(on_palette));
@@ -873,8 +895,9 @@ impl TornText {
         };
         let x = Self::PAD_X;
         let mut y = Self::PAD_Y;
-        // The heading: the name, then the kind, on one 20 px line.
-        let (_, name_w) = place(
+        // Use the shaped advances for both labels. Keep the kind beside a
+        // single-line name when it fits, otherwise put it below the name.
+        let (name_h, name_w) = place(
             &mut out,
             &[(&tip.name, Ink::Fg, true)],
             13.,
@@ -882,21 +905,31 @@ impl TornText {
             false,
             x,
             y,
-            None,
+            Some(inner),
         );
+        y += name_h;
         if let Some(kind) = &tip.kind {
-            place(
+            let at = out.lines.len();
+            let (h, w) = place(
                 &mut out,
                 &[(kind, Ink::Dim, false)],
                 11.,
                 20.,
                 false,
-                x + name_w + 8.,
+                x,
                 y,
-                None,
+                Some(inner),
             );
+            if name_h == 20. && h == 20. && name_w + 8. + w <= inner {
+                if let Some(line) = out.lines.get_mut(at) {
+                    line.x += name_w + 8.;
+                    line.y -= name_h;
+                }
+            } else {
+                y += h;
+            }
         }
-        y += 20. + Self::GAP;
+        y += Self::GAP;
         if let Some(stats) = &tip.stats {
             let (h, _) = place(
                 &mut out,
@@ -906,7 +939,7 @@ impl TornText {
                 true,
                 x,
                 y,
-                None,
+                Some(inner),
             );
             y += h + Self::GAP;
         }
@@ -1062,7 +1095,11 @@ impl SkillTip {
         let effect = effect_speech(&self.effect);
         [
             Some(&self.name),
-            self.kind.as_ref(),
+            self.kind.as_ref().filter(|kind| {
+                self.stats
+                    .as_ref()
+                    .is_none_or(|s| !s.starts_with(kind.as_str()))
+            }),
             self.stats.as_ref(),
             Some(&effect).filter(|s| !s.is_empty()),
             self.source.as_ref().filter(|s| !s.is_empty()),
@@ -1114,7 +1151,11 @@ impl Render for SkillTip {
         if let Some(glyph) = &self.glyph {
             head = head.child(img(glyph.clone()).size(px(20.)).flex_none());
         }
-        head = head.child(bold(self.name.clone(), 13., t.fg).min_w_0().truncate());
+        head = head.child(
+            bold(self.name.clone(), 13., t.fg)
+                .min_w_0()
+                .whitespace_normal(),
+        );
         if let Some(kind) = &self.kind {
             head = head.child(txt(kind.clone(), 11., dim).flex_none());
         }
@@ -1126,7 +1167,7 @@ impl Render for SkillTip {
             .px_3()
             .child(head);
         if let Some(stats) = &self.stats {
-            body = body.child(mono(stats.clone(), 11.5, t.fg));
+            body = body.child(mono(stats.clone(), 11.5, t.fg).whitespace_normal());
         }
         if !self.effect.is_empty() {
             body = body.child(effect_lines(t, &self.effect, 12.));
@@ -1140,11 +1181,11 @@ impl Render for SkillTip {
                     .border_t_1()
                     .border_color(rgb(t.line))
                     .child(txt("入手", 11., dim).flex_none())
-                    .child(note(source.clone(), t.fg).text_size(px(11.5)).flex_1()),
+                    .child(note(source.clone(), t.fg).text_size(font_px(11.5)).flex_1()),
             );
         }
         if let Some(n) = &self.note {
-            body = body.child(note(n.clone(), dim).text_size(px(11.)));
+            body = body.child(note(n.clone(), dim).text_size(font_px(11.)));
         }
         if let Some(art) = self.glow.clone() {
             // Its loop runs from when the card appeared; still frames when
@@ -1217,10 +1258,10 @@ pub(super) fn effect_lines(t: Palette, lines: &[Vec<(String, Tone)>], size: f32)
         }
         out = out.child(
             div()
-                .text_size(px(size))
+                .text_size(font_px(size))
                 .line_height(px(size * 1.5))
                 .text_color(rgb(t.fg))
-                .child(StyledText::new(text).with_highlights(marks)),
+                .child(crate::typography::Label::new(text).with_highlights(marks)),
         );
     }
     out
@@ -1325,54 +1366,13 @@ impl Editor {
         Some(img(pic).size(px(size)).flex_none())
     }
 
-    /// Milliseconds into the game's looping effects, or None when they are
-    /// still. A moving effect asks for the next frame; see `next_effect_frame`.
-    pub(super) fn effect_ms(&self) -> Option<u64> {
-        if !self.animate {
-            return None;
-        }
-        self.moving.set(true);
-        Some(self.epoch.elapsed().as_millis() as u64)
-    }
-
-    /// Redraw for the next effect frame while a moving effect is on screen,
-    /// in step with the display and at most about 60 times a second (the
-    /// whole window is rebuilt each time, in about 4 ms).
-    pub(super) fn next_effect_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.moving.take() || self.tick_pending {
-            return;
-        }
-        self.tick_pending = true;
-        self.tick_asked = std::time::Instant::now();
-        Self::await_effect_frame(window, cx);
-    }
-
-    /// Ask again for an effect frame that is overdue. A frame that comes
-    /// while the app is busy (a native dialog is open) runs none of its
-    /// callbacks and drops them, which would leave the effects still, or
-    /// moving only when something else redraws the window.
-    pub(crate) fn effect_watch(&mut self, cx: &mut Context<Self>) {
-        if self.tick_pending && self.tick_asked.elapsed() > std::time::Duration::from_millis(250) {
-            self.tick_pending = false;
-            cx.notify();
-        }
-    }
-
-    fn await_effect_frame(window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_next_frame(window, |e, window, cx| {
-            // A faster display skips refreshes rather than doubling the work.
-            if e.effect_drawn.elapsed() < std::time::Duration::from_millis(12) {
-                Self::await_effect_frame(window, cx);
-                return;
-            }
-            e.effect_drawn = std::time::Instant::now();
-            e.tick_pending = false;
-            cx.notify();
-        });
-    }
-
     /// The awakening aura in `color`, `size` pixels wide. `moving` draws
     /// the frame of the loop for now; otherwise the first frame.
+    pub(super) fn awakening_badge(&self, size: f32) -> Option<Arc<RenderImage>> {
+        self.skill_images
+            .loop_step(Looped::Aura, 0, 0, size, self.scale, 0xffffff)
+    }
+
     pub(super) fn aura_pic(&self, size: f32, color: u32, moving: bool) -> Option<Img> {
         self.loop_pic(Looped::Aura, size, color, moving)
     }
@@ -1583,7 +1583,7 @@ impl Editor {
         for (i, (art, available, total)) in groups.into_values().enumerate() {
             let label = art.label.clone();
             let active = self.skill_filter.as_ref() == Some(&label);
-            let bg = if passive { 0x242424 } else { t.surface };
+            let bg = if passive { t.soft } else { t.surface };
             let hint = format!(
                 "{}　選択可 {available} / {total}　・　{}",
                 art.label,
@@ -1695,7 +1695,7 @@ impl Editor {
             .as_ref()
             .map_or_else(|| id.to_owned(), |g| g.name(id, passive));
         let mut line = row().min_w_0().gap_1();
-        if enabled && let Some(a) = self.art(id, passive) {
+        if let Some(a) = self.art(id, passive) {
             // One glyph size beside any skill name; a larger one beside a
             // heading-sized name.
             let side = if size >= 15. {
@@ -1716,7 +1716,7 @@ impl Editor {
                 // could not be drawn, the names keeping their line.
                 glyph = glyph.child(Icon::Minus.view(16., ink));
             }
-            line = line.child(glyph);
+            line = line.child(glyph.when(!enabled, |d| d.opacity(0.45)));
         }
         line.child(txt(name, size, ink).min_w_0().truncate())
     }
@@ -1741,7 +1741,7 @@ impl Editor {
     /// clear; it takes no room.
     pub(super) fn rarity_mark(&self, id: &str, radius: f32) -> Option<Div> {
         let r = self.item_rarity(id)?;
-        let color = self.game.as_ref()?.rarity_colors()?[usize::from(r)];
+        let color = *self.game.as_ref()?.rarity_colors()?.get(usize::from(r))?;
         // One breath in 3.2 s, eased at both ends; still at mid light.
         let k = self.effect_ms().map_or(0.5, |ms| {
             0.5 - 0.5 * (ms as f32 / 3200. * std::f32::consts::TAU).cos()
@@ -1781,34 +1781,39 @@ impl Editor {
             .unwrap_or_default()
     }
 
+    pub(super) fn skill_full_name(&self, id: &str, passive: bool) -> Div {
+        let t = self.colors;
+        let name = self
+            .game
+            .as_ref()
+            .map_or_else(|| id.to_owned(), |g| g.name(id, passive));
+        row()
+            .gap_1()
+            .min_w_0()
+            .w_full()
+            .when_some(
+                self.art(id, passive)
+                    .and_then(|a| self.skill_pic(&a.label, ELEMENT_INLINE)),
+                |d, i| d.child(i),
+            )
+            .child(txt(name, 12., t.fg).whitespace_normal().min_w_0().flex_1())
+    }
+
     pub(super) fn skill_list(&self, ids: &[String], passive: bool) -> Div {
         let t = self.colors;
-        let mut wrap = row().gap_1().flex_wrap().min_w_0();
+        let mut wrap = col().gap_1().min_w_0();
         if ids.is_empty() {
             return wrap.child(txt("—", 12., t.dim));
         }
         for (n, id) in ids.iter().enumerate() {
             wrap = wrap.child(
-                self.skill_name(id, passive, true, t.surface, 12.)
+                self.skill_full_name(id, passive)
                     .px_1()
                     .id((SharedString::from(format!("skill-tip-{id}")), n))
                     .skill_hint(self.skill_tip(id, passive)),
             );
         }
         wrap
-    }
-    pub(super) fn preset_value(&self, p: &Preset, part: Part, plain: String) -> Div {
-        match part {
-            Part::Passives => self.skill_list(&p.passives, true),
-            Part::Moves => col()
-                .min_w_0()
-                .gap_1()
-                .child(txt("装備", 11., self.colors.dim))
-                .child(self.skill_list(&p.equipped, false))
-                .child(txt("習得", 11., self.colors.dim))
-                .child(self.skill_list(&p.learned, false)),
-            _ => note(plain, self.colors.dim),
-        }
     }
 }
 
@@ -1996,9 +2001,9 @@ fn paint_glow(
     );
     let (mw, mh, mask) = (&art.mask.0, &art.mask.1, &art.mask.2);
     let mask_at = |u: f32, v: f32| -> f32 {
-        let x = ((u.clamp(0., 0.999) * *mw as f32) as u32).min(mw - 1);
-        let y = ((v.clamp(0., 0.999) * *mh as f32) as u32).min(mh - 1);
-        f32::from(mask[(y * mw + x) as usize]) / 255.
+        let x = ((u.clamp(0., 0.999) * *mw as f32) as u32).min(mw.saturating_sub(1));
+        let y = ((v.clamp(0., 0.999) * *mh as f32) as u32).min(mh.saturating_sub(1));
+        sample_mask(mask, *mw, *mh, x, y) / 255.
     };
     // Square tiles sized from a one-line row, so taller rows show more
     // dashes rather than larger ones over their text.
@@ -2037,4 +2042,26 @@ fn paint_glow(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::{Made, made, sample_mask};
+    use std::cell::RefCell;
+    #[test]
+    fn six_concurrent_haze_sizes_stay_cached() {
+        thread_local! {static FRAMES:Made<usize>=const{RefCell::new(Vec::new())};}
+        let mut count = 0;
+        for _ in 0..3 {
+            for size in 0..6 {
+                made(&FRAMES, (0, 0, 0, size), 8, || {
+                    count += 1;
+                    count
+                });
+            }
+        }
+        assert_eq!(count, 6);
+        assert_eq!(sample_mask(&[255; 3], 2, 2, 1, 1), 0.);
+        assert_eq!(sample_mask(&[], 0, 0, 0, 0), 0.);
+    }
 }

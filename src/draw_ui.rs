@@ -9,7 +9,11 @@ impl Console {
             .keys
             .get(pins::FIELD)
             .context("個人ピンを編集できません")?;
-        let pins = Pins::parse(self.value(i), self.view.marker_count)?;
+        let pins = Pins::parse(
+            self.value(i),
+            self.view.marker_count,
+            self.view.marker_limit,
+        )?;
         Ok((i, pins))
     }
     pub(super) fn pin_no(&self, i: usize) -> Option<usize> {
@@ -40,7 +44,7 @@ impl Console {
             format!("{current} {command}").trim().to_owned()
         };
         if !command.is_empty() {
-            let plan = Pins::parse(&next, self.view.marker_count)?;
+            let plan = Pins::parse(&next, self.view.marker_count, self.view.marker_limit)?;
             for (&j, &a) in &self.view.anchors {
                 if a.x == j
                     && let Some(id) = self.pin_no(j)
@@ -76,7 +80,10 @@ impl Console {
             self.view.trace.clear();
         }
         let path = &mut self.view.trace;
-        if (start || !path.is_empty()) && path.last() != Some(&pt) && path.len() <= 1024 {
+        if (start || !path.is_empty())
+            && path.last() != Some(&pt)
+            && path.len() <= pal_edit::save::atlas::fog::MAX_POINTS
+        {
             path.push(pt);
         }
     }
@@ -87,6 +94,9 @@ impl Editor {
         let Panel::Settings(c) = &mut self.panel else {
             return;
         };
+        if self.filter.naming {
+            return self.warn("値の入力を終えてからピンを変更してください".into());
+        }
         match c.change_pins(i, value) {
             Ok(()) => {
                 self.notice = if value.is_empty() {
@@ -102,6 +112,40 @@ impl Editor {
             Err(e) => self.warn(e.to_string()),
         }
     }
+    pub(super) fn pin_choices(&self, c: &Console, cx: &mut Context<Self>) -> Div {
+        let t = self.colors;
+        let mut list = row().flex_wrap().gap_1().justify_center().flex_none();
+        for i in 0..pins::KINDS {
+            let on = c.view.marker_kind == i;
+            list = list.child(
+                act(("marker-kind", i as usize), cx, move |e, _| {
+                    if let Panel::Settings(c) = &mut e.panel {
+                        c.view.marker_kind = i;
+                    }
+                })
+                .checked(Role::RadioButton, on)
+                .size(px(25.))
+                .justify_center()
+                .rounded_md()
+                .bg(rgb(0x162431))
+                .border_1()
+                .border_color(rgb(if on { 0xffffff } else { 0x344457 }))
+                .when(on, |d| d.border_2().bg(rgb(0x415979)))
+                .hover(|d| d.bg(rgb(0x415979)))
+                .map(|d| match c.view.art.icons.get(&format!("pin:{i}")) {
+                    Some(icon) => d.child(
+                        img(icon.clone())
+                            .size(px(17.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                    None => d.child(mono(i.to_string(), 12., 0xffffff)),
+                })
+                .hint(t, format!("ピンの種類　{i}")),
+            );
+        }
+        list
+    }
+
     pub(super) fn pin_tools(
         &self,
         c: &Console,
@@ -115,28 +159,14 @@ impl Editor {
         let t = self.colors;
         if let Some([x, y]) = cam.cursor {
             let kind = c.view.marker_kind;
-            strip = strip
-                .child(t.tool(
-                    "marker-kind",
-                    Icon::Recent,
-                    format!("ピンの種類　{kind}（次に切り替え）"),
-                    t.dim,
-                    cx,
-                    |e, _| {
-                        if let Panel::Settings(c) = &mut e.panel {
-                            c.view.marker_kind = (c.view.marker_kind + 1) % 7;
-                        }
-                    },
-                ))
-                .child(mono(kind.to_string(), 12., t.fg))
-                .child(t.tool(
-                    "marker-add",
-                    Icon::MapPin,
-                    "指定地点にピンを追加",
-                    t.blue,
-                    cx,
-                    move |e, _| e.queue_pin(i, &format!("{x},{y},{kind}")),
-                ));
+            strip = strip.child(t.tool(
+                "marker-add",
+                Icon::MapPin,
+                "指定地点にピンを追加",
+                t.blue,
+                cx,
+                move |e, _| e.queue_pin(i, &format!("{x},{y},{kind}")),
+            ));
         } else if let Some(id) = c.active.and_then(|n| c.pin_no(n))
             && !plan.remove.contains(&id)
         {

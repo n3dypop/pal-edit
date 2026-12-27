@@ -3,13 +3,15 @@
 //! a dish. Both give an index from the game's own numbers for comparing
 //! choices; the exact damage is worked out natively by the game.
 use super::*;
-use pal_edit::dex::calc::{Build, Data, Species};
+use pal_edit::dex::calc::{Build, Data, MoveScore, Species, Weapon};
 use pal_edit::dex::fmt_num;
 use slider_ui::SliderSet;
 use std::rc::Rc;
 
-/// The calculator's inputs, kept while the guide is open.
+type DamageCache = (Build, bool, Vec<Option<(f64, f64)>>);
+/// The calculator's inputs while the guide is open.
 pub(super) struct CalcState {
+    best: std::cell::RefCell<DamageCache>,
     pub(super) player: bool,
     /// Indexes into the species and the weapons.
     pub(super) pal: usize,
@@ -29,9 +31,48 @@ pub(super) struct CalcState {
     pub(super) compare_order: usize,
 }
 
+impl CalcState {
+    fn pick_pal(&mut self, i: usize) {
+        if self.pal != i {
+            self.move_element = None;
+        }
+        self.pal = i;
+    }
+
+    fn toggle_fruits(&mut self) {
+        self.all_moves = !self.all_moves;
+        self.build.learned_only = false;
+        self.move_element = None;
+    }
+
+    /// The entire comparison, the available elements and the effective filter.
+    fn ranked_moves(&self, data: &Data, s: &Species) -> (Vec<MoveScore>, BTreeSet<u8>, Option<u8>) {
+        let mut scores = data.pal_moves(s, &self.build, self.all_moves);
+        let present: BTreeSet<u8> = scores
+            .iter()
+            .filter_map(|m| data.moves.get(&m.key).map(|mv| mv.element))
+            .collect();
+        let active = self.move_element.filter(|e| present.contains(e));
+        if let Some(e) = active {
+            scores.retain(|m| data.moves.get(&m.key).is_some_and(|mv| mv.element == e));
+        }
+        match self.move_order {
+            1 => scores.sort_by(|a, b| b.hit.total_cmp(&a.hit)),
+            2 => scores.sort_by(|a, b| {
+                let power = |k: &str| data.moves.get(k).map_or(0., |m| m.power);
+                power(&b.key).total_cmp(&power(&a.key))
+            }),
+            3 => scores.sort_by_key(|m| m.level.unwrap_or(u32::MAX)),
+            _ => {}
+        }
+        (scores, present, active)
+    }
+}
+
 impl Default for CalcState {
     fn default() -> Self {
         Self {
+            best: Default::default(),
             player: false,
             pal: 0,
             weapon: 0,
@@ -58,6 +99,32 @@ const WEAPON_ORDERS: [&str; 3] = ["1 発", "1 秒あたり（目安）", "攻撃
 
 /// Passive picks at most.
 const MAX_PASSIVES: usize = 4;
+
+/// Preserve every weapon in scope, including those without a known firing rate.
+fn ranked_weapons(
+    weapons: &[Weapon],
+    kind: Option<&str>,
+    value: impl Fn(&Weapon) -> Option<f64>,
+) -> Vec<(usize, Option<f64>)> {
+    let mut rows: Vec<_> = weapons
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| kind.is_none_or(|k| w.kind == k))
+        .map(|(i, w)| (i, value(w)))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.1.unwrap_or(f64::NEG_INFINITY)
+            .total_cmp(&a.1.unwrap_or(f64::NEG_INFINITY))
+    });
+    rows
+}
+
+fn comparison_heading(t: Palette, title: &'static str, count: usize) -> Div {
+    row()
+        .gap_2()
+        .child(bold(title, 14., t.fg))
+        .child(t.badge(format!("{count} 件"), t.dim))
+}
 
 fn index(v: f64) -> String {
     if v >= 100. {
@@ -124,7 +191,10 @@ pub(super) fn list_facets(dex: &Dex, pal: &dex::Facets) -> [Arc<dex::Facets>; 2]
         }
     }
     let weapons = dex::Facets {
-        filters: vec![(KIND.to_owned(), kinds), (ELEMENT.to_owned(), elements)],
+        filters: vec![(KIND.to_owned(), kinds), (ELEMENT.to_owned(), elements)]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .collect(),
         numbers: [ATTACK, RATE, MAGAZINE, RANK].map(str::to_owned).to_vec(),
         marks,
     };
@@ -173,17 +243,24 @@ impl DexPage {
         let s = &c.pals[i];
         match key {
             BEST_PER_SECOND | BEST_PER_USE => {
-                let moves = c.pal_moves(s, &self.calc.build, self.calc.all_moves);
-                let best = moves
-                    .iter()
-                    .map(|m| {
-                        if key == BEST_PER_USE {
-                            m.hit
-                        } else {
-                            m.per_second
-                        }
+                let mut cache = self.calc.best.borrow_mut();
+                if cache.0 != self.calc.build
+                    || cache.1 != self.calc.all_moves
+                    || cache.2.len() != c.pals.len()
+                {
+                    *cache = (
+                        self.calc.build.clone(),
+                        self.calc.all_moves,
+                        vec![None; c.pals.len()],
+                    );
+                }
+                let (hit, dps) = *cache.2[i].get_or_insert_with(|| {
+                    let moves = c.pal_moves(s, &self.calc.build, self.calc.all_moves);
+                    moves.into_iter().fold((0f64, 0f64), |(hit, dps), m| {
+                        (hit.max(m.hit), dps.max(m.per_second))
                     })
-                    .fold(0., f64::max);
+                });
+                let best = if key == BEST_PER_USE { hit } else { dps };
                 (best > 0.).then_some(best)
             }
             _ => self.calc_entry[i].and_then(|e| self.dex.entries[&Cat::Pal][e].number(key)),
@@ -226,7 +303,6 @@ impl DexPage {
         out
     }
 
-    /// A list row's title and second line.
     /// A row of the list: name, the line under it and the art beside it,
     /// as the breeding simulator's list shows a pal (No., elements, owned).
     pub(super) fn calc_row(&self, i: usize) -> (String, String, Option<(Cat, String)>) {
@@ -260,14 +336,6 @@ impl DexPage {
             }
         }
     }
-
-    pub(super) fn calc_chosen(&self, i: usize) -> bool {
-        i == if self.calc.player {
-            self.calc.weapon
-        } else {
-            self.calc.pal
-        }
-    }
 }
 
 impl Editor {
@@ -276,7 +344,7 @@ impl Editor {
             if p.calc.player {
                 p.calc.weapon = i;
             } else {
-                p.calc.pal = i;
+                p.calc.pick_pal(i);
             }
             p.detail = ScrollHandle::new();
         }
@@ -330,16 +398,23 @@ impl Editor {
         });
         row()
             .gap_3()
-            .h(px(30.))
-            .child(txt(label.to_owned(), 12., t.dim).w(px(96.)).flex_none())
+            .min_h(px(30.))
+            .flex_none()
             .child(
-                self.slider(
+                txt(label.to_owned(), 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            )
+            .child(
+                self.scaled_slider(
                     id,
                     format!("{label}　{shown}"),
                     value,
                     range,
                     t.fg,
                     true,
+                    if id == "calc-lag" { 0.1 } else { 1. },
                     cx,
                     set,
                 )
@@ -357,24 +432,34 @@ impl Editor {
         set: fn(&mut CalcState, f64),
     ) -> Div {
         let t = self.colors;
-        let mut chips = row()
-            .gap_1()
-            .flex_wrap()
-            .child(txt("相手との相性", 12., t.dim).w(px(96.)).flex_none());
+        let mut chips = row().gap_1().flex_wrap().child(
+            txt("相手との相性", 12., t.dim)
+                .w(px(138.))
+                .flex_none()
+                .whitespace_normal(),
+        );
         if data.settings.weak.is_empty() {
             return chips.child(note("相性の倍率を読めないため、等倍で計算します。", t.dim));
         }
         for (k, (&scale, name)) in data.settings.weak.iter().zip(MATCHUPS).enumerate() {
             let on = (current - scale).abs() < 1e-6;
-            chips = chips.child(self.calc_chip(
-                ("calc-matchup", k),
-                format!("{name} ×{}", fmt_num(scale)),
-                on,
-                cx,
-                move |c| set(c, scale),
-            ));
+            chips = chips.child(
+                self.calc_chip(
+                    ("calc-matchup", k),
+                    format!("{name} ×{}", fmt_num(scale)),
+                    on,
+                    cx,
+                    move |c| set(c, scale),
+                )
+                .checked(Role::RadioButton, on),
+            );
         }
-        chips
+        col().child(
+            chips
+                .id("calc-matchups")
+                .role(Role::RadioGroup)
+                .aria_label(tr("相手との相性")),
+        )
     }
 
     /// The target's elements: with them, each move or weapon takes its
@@ -387,7 +472,12 @@ impl Editor {
             .flex_wrap()
             .role(Role::Group)
             .aria_label(tr("相手の属性"))
-            .child(txt("相手の属性", 12., t.dim).w(px(96.)).flex_none())
+            .child(
+                txt("相手の属性", 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            )
             .child(self.calc_chip(
                 "calc-target-none",
                 "指定なし",
@@ -447,7 +537,12 @@ impl Editor {
             .flex_wrap()
             .role(Role::RadioGroup)
             .aria_label(tr(label.to_owned()))
-            .child(txt(label.to_owned(), 12., t.dim).w(px(96.)).flex_none());
+            .child(
+                txt(label.to_owned(), 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            );
         for (k, o) in options.iter().enumerate() {
             let on = k == current;
             chips = chips.child(
@@ -460,7 +555,12 @@ impl Editor {
 
     pub(super) fn dex_calc(&self, p: &DexPage, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
-        let mut modes = row().gap_1().flex_none();
+        let mut modes = row()
+            .id("dex_calc_ui-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("火力計算機"))
+            .gap_1()
+            .flex_none();
         for (k, label) in ["パルの技", "プレイヤーの武器"].into_iter().enumerate() {
             let on = p.calc.player == (k == 1);
             modes = modes.child(
@@ -569,6 +669,7 @@ impl Editor {
                     .child(txt("攻撃", 11., t.dim))
                     .child(mono(format!("{attack}"), 22., t.fg)),
             );
+        let max_level = (data.settings.number("CharacterMaxLevel") as i32).clamp(1, 255);
         let sliders = col()
             .gap_1()
             .flex_none()
@@ -577,9 +678,12 @@ impl Editor {
                 "レベル",
                 format!("Lv.{}", b.level),
                 i32::from(b.level),
-                1..=80,
+                1..=max_level,
                 cx,
-                |c, v| c.build.level = v.clamp(1, 80) as u8,
+                move |c, v| {
+                    c.build.level = v.clamp(1, max_level) as u8;
+                    c.move_element = None;
+                },
             ))
             .child(self.calc_slider(
                 "calc-stars",
@@ -620,7 +724,12 @@ impl Editor {
         let mut toggles = row()
             .gap_1()
             .flex_wrap()
-            .child(txt("状態", 12., t.dim).w(px(96.)).flex_none())
+            .child(
+                txt("状態", 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            )
             .child(self.calc_chip("calc-awake", "覚醒", b.awakened, cx, |c| {
                 c.build.awakened = !c.build.awakened
             }))
@@ -634,7 +743,18 @@ impl Editor {
                 "技の実の技も含める",
                 p.calc.all_moves,
                 cx,
-                |c| c.all_moves = !c.all_moves,
+                CalcState::toggle_fruits,
+            ))
+            .child(self.calc_chip(
+                "calc-learned",
+                "現在のレベルまで",
+                b.learned_only,
+                cx,
+                |c| {
+                    c.build.learned_only = !c.build.learned_only;
+                    c.all_moves = false;
+                    c.move_element = None;
+                },
             ));
         if !b.riding {
             toggles = toggles
@@ -663,6 +783,11 @@ impl Editor {
             }
             let id = ps.id.clone();
             let full = b.passives.len() >= MAX_PASSIVES;
+            if full && !on {
+                effect.push(format!(
+                    "上限は {MAX_PASSIVES} 個です。選択中のパッシブを外してください。"
+                ));
+            }
             let speech = format!("{}　{}", ps.name, effect.join("　"));
             chips = chips.child(
                 self.calc_chip(("calc-passive", k), ps.name.clone(), on, cx, move |c| {
@@ -672,7 +797,8 @@ impl Editor {
                         c.build.passives.push(id.clone());
                     }
                 })
-                .when(full && !on, |d| d.opacity(0.55))
+                .child(self.dex_art(&p.dex, Cat::Passive, &ps.id, 18.))
+                .when(full && !on, |d| d.opacity(0.55).cursor_not_allowed())
                 .hint(t, effect.join("　"))
                 .aria_label(tr(speech)),
             );
@@ -682,7 +808,7 @@ impl Editor {
             .flex_none()
             .child(row().gap_2().child(bold("パッシブ", 13., t.fg)).child(txt(
                 format!(
-                    "{} / {MAX_PASSIVES}　攻撃と属性ダメージを上げるもの",
+                    "{} / {MAX_PASSIVES}　攻撃・属性ダメージに影響するもの",
                     b.passives.len()
                 ),
                 11.,
@@ -696,23 +822,7 @@ impl Editor {
         }
 
         // Results, in the chosen order and element.
-        let mut scores = data.pal_moves(s, b, p.calc.all_moves);
-        let present: BTreeSet<u8> = scores
-            .iter()
-            .filter_map(|m| data.moves.get(&m.key).map(|mv| mv.element))
-            .collect();
-        if let Some(e) = p.calc.move_element {
-            scores.retain(|m| data.moves.get(&m.key).is_some_and(|mv| mv.element == e));
-        }
-        match p.calc.move_order {
-            1 => scores.sort_by(|a, b| b.hit.total_cmp(&a.hit)),
-            2 => scores.sort_by(|a, b| {
-                let power = |k: &str| data.moves.get(k).map_or(0., |m| m.power);
-                power(&b.key).total_cmp(&power(&a.key))
-            }),
-            3 => scores.sort_by_key(|m| m.level.unwrap_or(u32::MAX)),
-            _ => {}
-        }
+        let (scores, present, active) = p.calc.ranked_moves(data, s);
         let orders: Vec<String> = MOVE_ORDERS.iter().map(|s| s.to_string()).collect();
         let mut kinds = row()
             .id("calc-move-element")
@@ -720,19 +830,24 @@ impl Editor {
             .flex_wrap()
             .role(Role::RadioGroup)
             .aria_label(tr("技の属性"))
-            .child(txt("技の属性", 12., t.dim).w(px(96.)).flex_none())
+            .child(
+                txt("技の属性", 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            )
             .child(
                 self.calc_chip(
                     "calc-move-element-all",
                     "すべて",
-                    p.calc.move_element.is_none(),
+                    active.is_none(),
                     cx,
                     |c| c.move_element = None,
                 )
-                .checked(Role::RadioButton, p.calc.move_element.is_none()),
+                .checked(Role::RadioButton, active.is_none()),
             );
         for e in present {
-            let on = p.calc.move_element == Some(e);
+            let on = active == Some(e);
             let name = data.elements.get(&e).cloned().unwrap_or_default();
             let mut chip = self
                 .calc_chip(("calc-move-element", e as usize), name, on, cx, move |c| {
@@ -779,7 +894,11 @@ impl Editor {
                 t.dim,
             ));
         }
-        for (n, m) in scores.iter().take(60).enumerate() {
+        let mut name_counts = HashMap::new();
+        for m in data.moves.values() {
+            *name_counts.entry(m.name.as_str()).or_insert(0usize) += 1;
+        }
+        for (n, m) in scores.iter().enumerate() {
             let Some(mv) = data.moves.get(&m.key) else {
                 continue;
             };
@@ -799,22 +918,29 @@ impl Editor {
             if let Some(lv) = m.level {
                 tags = tags.child(t.badge(format!("Lv.{lv}"), t.dim));
             }
-            let speech = format!(
-                "{}　威力 {}　クールタイム {} 秒　1 回あたり {}（乱数で {}〜{}）　1 秒あたり {}",
-                mv.name,
-                fmt_num(mv.power),
-                fmt_num(mv.cool),
-                index(m.hit),
-                index(m.low),
-                index(m.high),
-                index(m.per_second)
+            let title = if name_counts[mv.name.as_str()] > 1 {
+                format!("{}（{}）", mv.name, m.key)
+            } else {
+                mv.name.clone()
+            };
+            let speech = pal_edit::i18n::format(
+                "{0}　威力 {1}　クールタイム {2} 秒　1 回あたり {3}（乱数で {4}〜{5}）　1 秒あたり {6}",
+                &[
+                    &title,
+                    &fmt_num(mv.power),
+                    &fmt_num(mv.cool),
+                    &index(m.hit),
+                    &index(m.low),
+                    &index(m.high),
+                    &index(m.per_second),
+                ],
             );
             let share = (m.per_second / best).clamp(0., 1.) as f32;
             table = table.child(
                 row()
                     .id(("calc-move", n))
                     .role(Role::Row)
-                    .aria_label(tr(speech))
+                    .aria_label(speech)
                     .gap_2()
                     .px_2()
                     .py_1()
@@ -832,7 +958,7 @@ impl Editor {
                             .child(
                                 col()
                                     .min_w_0()
-                                    .child(bold(mv.name.clone(), 13., t.fg).truncate())
+                                    .child(bold(title, 13., t.fg).whitespace_normal())
                                     .child(
                                         row()
                                             .gap_1()
@@ -875,18 +1001,43 @@ impl Editor {
                     ),
             );
         }
-        let formula = format!(
-            "1 回あたり ＝ 威力 × 攻撃 ÷ 100 × 属性一致 ×{} × (1 ＋ 属性強化) × 相性 × (Lv ＋ 1) の {} 乗 × 技の最終倍率 {}。掛けるたびに小数を切り捨て、さらに乱数で ×{}〜{} になります。相手の防御は含みません。1 秒あたり ＝ 1 回あたり ÷ (クールタイム ＋ 技の間の待ち)。騎乗中は待ちなしで計算します。",
-            fmt_num(data.same_element()),
-            fmt_num(
-                data.settings
-                    .get("WazaAttackerLevelDamage_Power")
-                    .unwrap_or(0.5)
-            ),
-            fmt_num(data.settings.get("FinalDamageRate_Waza").unwrap_or(0.8)),
-            fmt_num(data.settings.get("DamageRandomRate_Min").unwrap_or(0.9)),
-            fmt_num(data.settings.get("DamageRandomRate_Max").unwrap_or(1.1)),
-        );
+        let formula = calc_steps(
+            t,
+            "火力指数（各段階で小数を切り捨て）",
+            &[
+                ("威力と攻撃", format!("威力 × {attack} ÷ 100")),
+                (
+                    "属性一致",
+                    format!("一致するとき ×{}", fmt_num(data.same_element())),
+                ),
+                ("属性強化", "×（1 ＋ 強化率）".into()),
+                ("相性", "× 相性倍率".into()),
+                (
+                    "レベル",
+                    format!(
+                        "×（Lv ＋ 1）の {} 乗",
+                        fmt_num(data.settings.number("WazaAttackerLevelDamage_Power"))
+                    ),
+                ),
+                (
+                    "最終倍率",
+                    format!("×{}", fmt_num(data.settings.number("FinalDamageRate_Waza"))),
+                ),
+                (
+                    "乱数の範囲",
+                    format!(
+                        "×{}〜{}",
+                        fmt_num(data.settings.number("DamageRandomRate_Min")),
+                        fmt_num(data.settings.number("DamageRandomRate_Max"))
+                    ),
+                ),
+                (
+                    "1 秒あたり",
+                    "1 回の指数 ÷ 発動間隔（騎乗中は待ちなし）".into(),
+                ),
+            ],
+        )
+        .child(note("相手の防御は含みません。", t.dim));
         col()
             .gap_4()
             .child(head)
@@ -894,10 +1045,10 @@ impl Editor {
             .child(toggles)
             .child(matchup)
             .child(passives)
-            .child(bold("技ごとの火力", 14., t.fg))
+            .child(comparison_heading(t, "技ごとの火力", scores.len()))
             .child(move_tools)
             .child(table)
-            .child(note(formula, t.dim))
+            .child(formula)
     }
 
     fn calc_player(&self, p: &DexPage, data: &Data, cx: &mut Context<Self>) -> Div {
@@ -949,18 +1100,27 @@ impl Editor {
             "攻撃のポイント",
             format!("{}", c.points),
             c.points as i32,
-            0..=100,
+            0..=50,
             cx,
-            |c, v| c.points = v.clamp(0, 100) as u32,
+            |c, v| c.points = v.clamp(0, 50) as u32,
         );
         let mut foods = row()
+            .id("calc-foods")
+            .role(Role::RadioGroup)
+            .aria_label(tr("料理"))
             .gap_1()
             .flex_wrap()
-            .child(txt("料理", 12., t.dim).w(px(96.)).flex_none())
+            .child(
+                txt("料理", 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            )
             .child(
                 self.calc_chip("calc-food-none", "なし", c.food.is_none(), cx, |c| {
                     c.food = None
-                }),
+                })
+                .checked(Role::RadioButton, c.food.is_none()),
             );
         for (k, f) in data.foods.iter().enumerate() {
             let on = c.food == Some(k);
@@ -969,6 +1129,8 @@ impl Editor {
                 self.calc_chip(("calc-food", k), f.name.clone(), on, cx, move |c| {
                     c.food = Some(k)
                 })
+                .checked(Role::RadioButton, on)
+                .child(self.dex_art(&dex, Cat::Item, &f.id, 18.))
                 .hint(
                     t,
                     format!("攻撃 +{}%　{} 秒", fmt_num(f.attack), fmt_num(f.seconds)),
@@ -984,7 +1146,12 @@ impl Editor {
         let toggles = row()
             .gap_1()
             .flex_wrap()
-            .child(txt("当て方", 12., t.dim).w(px(96.)).flex_none())
+            .child(
+                txt("当て方", 12., t.dim)
+                    .w(px(138.))
+                    .flex_none()
+                    .whitespace_normal(),
+            )
             .child(self.calc_chip(
                 "calc-weak",
                 format!("弱点部位に当てる ×{}", fmt_num(data.weak_point())),
@@ -1043,31 +1210,21 @@ impl Editor {
                     .child(mono(v, 20., t.fg)),
             );
         }
-        // Where the game's data cannot give the pace, say the figure
-        // is a reference value; without one, say there is none.
-        let pace_note = if w.rate.is_none() {
-            Some("この武器は連射の目安がないため、1 秒あたりは表示しません。")
-        } else if pal_edit::dex::reference::rate_from_site(&w.id) {
-            Some(
-                "この武器の 1 秒あたりは、ゲームのデータから連射の間隔を求められないため、参考値を使っています。",
-            )
-        } else {
-            None
-        };
+        let pace_note = w
+            .rate
+            .is_none()
+            .then_some("この武器は連射の目安がないため、1 秒あたりは表示しません。");
         // Weapons side by side: the same kind or all, in the chosen order.
         let value = |x: &pal_edit::dex::calc::Weapon| match c.compare_order {
             1 => x.rate.map(|r| shot(x.attack, x.element) * r),
             2 => Some(x.attack),
             _ => Some(shot(x.attack, x.element) * f64::from(x.hits.max(1))),
         };
-        let mut same: Vec<_> = data
-            .weapons
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| c.compare_all || x.kind == w.kind)
-            .filter_map(|(i, x)| Some((i, x, value(x)?)))
-            .collect();
-        same.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let same = ranked_weapons(
+            &data.weapons,
+            (!c.compare_all).then_some(w.kind.as_str()),
+            value,
+        );
         let orders: Vec<String> = WEAPON_ORDERS.iter().map(|s| s.to_string()).collect();
         let scopes = vec![kind_label(&w.kind).to_owned(), "すべての武器".to_owned()];
         let compare_tools = col()
@@ -1088,16 +1245,17 @@ impl Editor {
                 cx,
                 |c, k| c.compare_order = k,
             ));
-        let top = same.first().map_or(1., |s| s.2).max(1e-9);
+        let top = same.first().and_then(|s| s.1).unwrap_or(1.).max(1e-9);
         let mut list = col().gap_1().flex_none();
-        for (n, (i, x, v)) in same.iter().take(40).enumerate() {
-            let i = *i;
+        for (n, &(i, v)) in same.iter().enumerate() {
+            let x = &data.weapons[i];
             let on = i == c.weapon;
-            let share = (*v / top).clamp(0., 1.) as f32;
+            let share = (v.unwrap_or_default() / top).clamp(0., 1.) as f32;
+            let label = v.map(index).unwrap_or_else(|| "—".to_owned());
             list = list.child(
                 act(("calc-weapon", n), cx, move |e, _| e.dex_calc_pick(i))
                     .role(Role::Button)
-                    .aria_label(tr(format!("{}　{}", x.name, index(*v))))
+                    .aria_label(tr(format!("{}　{}", x.name, label)))
                     .aria_selected(on)
                     .gap_2()
                     .px_2()
@@ -1122,13 +1280,34 @@ impl Editor {
                                     .w(relative(share)),
                             ),
                     )
-                    .child(mono(index(*v), 12., t.fg).w(px(56.)).text_right()),
+                    .child(mono(label, 12., t.fg).w(px(56.)).text_right()),
             );
         }
-        let formula = format!(
-            "火力指数 ＝ 武器の攻撃力 × プレイヤーの攻撃 ÷ 100 × 弱点部位 × 相性。プレイヤーの攻撃 ＝ (100 ＋ ポイント × {}) × (1 ＋ 料理)。1 発は散弾や矢がすべて当たった場合です。1 秒あたり（目安）は、ゲームの武器データとプレイヤーの動作（射撃の間隔・弾数・リロードや溜めの時間）から求めた倍率をかけた値で、近距離ですべて当たる場合です。",
-            fmt_num(data.power_per_point())
-        );
+        let formula = calc_steps(
+            t,
+            "火力指数",
+            &[
+                (
+                    "プレイヤーの攻撃",
+                    format!(
+                        "（100 ＋ ポイント × {}）×（1 ＋ 料理）",
+                        fmt_num(data.power_per_point())
+                    ),
+                ),
+                (
+                    "1 発",
+                    format!("武器の攻撃力 × {attack} ÷ 100 × 弱点部位 × 相性"),
+                ),
+                (
+                    "1 秒あたり（目安）",
+                    "1 発の指数 × 射撃間隔・弾数・リロードと溜め時間から求めた倍率".into(),
+                ),
+            ],
+        )
+        .child(note(
+            "近距離で散弾や矢がすべて当たる場合の目安です。",
+            t.dim,
+        ));
         col()
             .gap_4()
             .child(head)
@@ -1138,9 +1317,113 @@ impl Editor {
             .child(matchup)
             .child(summary)
             .children(pace_note.map(|s| note(s, t.dim)))
-            .child(bold("武器の比較", 14., t.fg))
+            .child(comparison_heading(t, "武器の比較", same.len()))
             .child(compare_tools)
             .child(list)
-            .child(note(formula, t.dim))
+            .child(formula)
+    }
+}
+
+fn calc_steps(t: Palette, title: &str, terms: &[(&str, String)]) -> Div {
+    let mut group = col()
+        .gap_2()
+        .flex_none()
+        .child(bold(title.to_owned(), 13., t.fg));
+    for (i, (label, value)) in terms.iter().enumerate() {
+        group = group.child(
+            row()
+                .id(("calc-step", i))
+                .role(Role::Group)
+                .aria_label(tr(format!("{label}　{value}")))
+                .gap_2()
+                .child(note(label.to_string(), t.dim).w(px(152.)).flex_none())
+                .child(note(value.clone(), t.fg).flex_1().min_w_0()),
+        );
+    }
+    group
+}
+#[cfg(test)]
+mod calc_filter_tests {
+    use super::CalcState;
+    #[::core::prelude::v1::test]
+    fn move_comparison_keeps_the_last_move_and_counts_only_the_chosen_element() {
+        let mut data = super::Data::default();
+        for n in 1..=61 {
+            data.moves.insert(
+                n.to_string(),
+                pal_edit::dex::calc::Move {
+                    key: n.to_string(),
+                    name: n.to_string(),
+                    element: if n == 1 { 1 } else { 2 },
+                    power: f64::from(n),
+                    cool: 1.,
+                    fruit: true,
+                },
+            );
+        }
+        let pal = super::Species {
+            id: "pal".into(),
+            name: "Pal".into(),
+            elements: vec![],
+            attack: 100.,
+            friend: 0.,
+            learn: vec![],
+        };
+        let mut state = CalcState {
+            all_moves: true,
+            move_order: 2,
+            ..Default::default()
+        };
+        let (scores, _, _) = state.ranked_moves(&data, &pal);
+        assert_eq!(scores.len(), 61);
+        assert_eq!(scores.last().unwrap().key, "1");
+        state.move_element = Some(1);
+        let (scores, _, _) = state.ranked_moves(&data, &pal);
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].key, "1");
+    }
+
+    #[::core::prelude::v1::test]
+    fn weapon_comparison_keeps_the_last_weapon_and_unknown_rates() {
+        let weapons: Vec<_> = (1..=41)
+            .map(|n| super::Weapon {
+                id: n.to_string(),
+                name: n.to_string(),
+                kind: if n == 1 { "bow" } else { "gun" }.into(),
+                attack: f64::from(n),
+                magazine: 1,
+                element: None,
+                rank: 0,
+                rate: (n > 1).then_some(1.),
+                hits: 1,
+            })
+            .collect();
+        let rows = super::ranked_weapons(&weapons, None, |w| Some(w.attack));
+        assert_eq!(rows.len(), 41);
+        assert_eq!(rows.last(), Some(&(0, Some(1.))));
+        let rates = super::ranked_weapons(&weapons, None, |w| w.rate);
+        assert_eq!(rates.last(), Some(&(0, None)));
+        assert_eq!(
+            super::ranked_weapons(&weapons, Some("bow"), |w| w.rate),
+            [(0, None)]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn move_filter_follows_the_list_of_available_moves() {
+        let mut state = CalcState {
+            pal: 2,
+            move_element: Some(3),
+            ..Default::default()
+        };
+        state.pick_pal(2);
+        assert_eq!(state.move_element, Some(3));
+        state.pick_pal(3);
+        assert_eq!(state.move_element, None);
+        for _ in 0..2 {
+            state.move_element = Some(5);
+            state.toggle_fruits();
+            assert_eq!(state.move_element, None);
+        }
     }
 }

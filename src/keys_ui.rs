@@ -17,12 +17,22 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::Location;
 
 thread_local! {
+    static CENTER: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    static JUMP: Cell<Option<(Bounds<Pixels>,bool)>> = const { Cell::new(None) };
+    static WAS_CARD: Cell<Option<bool>> = const { Cell::new(None) };
+    static EDGE: Cell<Option<(Bounds<Pixels>,bool)>> = const { Cell::new(None) };
+    static VIRTUAL: RefCell<Vec<ScrollHandle>> = const { RefCell::new(Vec::new()) };
     static FRAME: Cell<u64> = const { Cell::new(0) };
+    static FOCUS_POWER: Cell<f32> = const {Cell::new(0.)};
     static RING: Cell<u32> = const { Cell::new(0xededed) };
     static FOCUSED: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
     static HANDLES: RefCell<HashMap<u64, (FocusHandle, u64)>> = RefCell::new(HashMap::new());
     static SCROLLS: RefCell<HashMap<u64, (ScrollHandle, u64)>> = RefCell::new(HashMap::new());
     static DRAWN: RefCell<Vec<ScrollHandle>> = const { RefCell::new(Vec::new()) };
+    static CARDS: RefCell<HashMap<u64, (usize, Option<roster_ui::Side>)>> = RefCell::new(HashMap::new());
+    static POPUP_CONTROLS: RefCell<Option<Vec<FocusHandle>>> = const { RefCell::new(None) };
+    static POPUP_BUTTONS: RefCell<HashMap<PopupKind, u64>> = RefCell::new(HashMap::new());
+    static BUILT_KEY: Cell<u64> = const { Cell::new(0) };
     static TARGET: Cell<Option<(u64, Bounds<Pixels>)>> = const { Cell::new(None) };
     static PLACES: RefCell<Vec<(u64, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
     static REGIONS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
@@ -49,12 +59,34 @@ pub(super) const GUTTER: f32 = 10.;
 /// goes and can be dragged. Painted over the areas, under the opening
 /// screen; the wheel and keys scroll as before.
 pub(super) fn scrollbars(t: Palette) -> impl IntoElement {
+    bars(t, false)
+}
+
+/// A modal owns the scrollbars and keyboard scrolling. Background
+/// scrollbars register capture handlers, so occlusion alone is not enough.
+pub(super) fn begin_dialog() {
+    DRAWN.with_borrow_mut(|d| d.clear());
+}
+
+/// Deferred lists are laid out after the regular window canvas, so both
+/// focus following and the visible thumb belong in the deferred layer.
+pub(super) fn popup_bar(t: Palette) -> impl IntoElement {
+    bars(t, true)
+}
+fn bars(t: Palette, popup: bool) -> impl IntoElement {
     canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
+        move |_, window, _| {
+            if popup {
+                follow_focus(window)
+            }
+        },
+        move |bounds, _, window, _| {
             let grabbed = GRAB.with_borrow(|g| g.as_ref().map(|(h, ..)| h.clone()));
             for h in DRAWN.with_borrow(|d| d.clone()) {
                 let b = h.bounds();
+                if popup && !bounds.contains(&b.center()) {
+                    continue;
+                }
                 let max = h.max_offset().y;
                 if max <= px(1.) || b.size.height <= px(40.) {
                     continue;
@@ -75,6 +107,9 @@ pub(super) fn scrollbars(t: Palette) -> impl IntoElement {
                 let mut color: Hsla = rgb(if active { t.dim } else { t.border_hover }).into();
                 color.a = if active { 0.9 } else { 0.7 };
                 window.paint_quad(fill(rect, color).corner_radii(px(3.)));
+                if popup {
+                    continue;
+                }
                 let strip = Bounds::new(
                     point(b.origin.x + b.size.width - px(10.), b.origin.y),
                     size(px(10.), view),
@@ -98,6 +133,9 @@ pub(super) fn scrollbars(t: Palette) -> impl IntoElement {
                     cx.stop_propagation();
                     window.refresh();
                 });
+            }
+            if popup {
+                return;
             }
             window.on_mouse_event(|e: &MouseMoveEvent, phase, window, cx| {
                 if !phase.capture() {
@@ -155,6 +193,10 @@ fn claim<T: Clone>(
 
 /// Called before drawing a frame.
 pub(super) fn begin(window: &Window, cx: &App, t: Palette) {
+    // The next layout supplies the edge row of a virtual list. Keep
+    // the old focus alive until the new controls have been registered.
+    CENTER.set(None);
+    EDGE.set(JUMP.take());
     let frame = FRAME.get() + 1;
     FRAME.set(frame);
     RING.set(t.fg);
@@ -165,9 +207,12 @@ pub(super) fn begin(window: &Window, cx: &App, t: Palette) {
     KEYBOARD.set(window.last_input_was_keyboard());
     FOCUSED.replace(now);
     DRAWN.with_borrow_mut(|d| d.clear());
+    VIRTUAL.with_borrow_mut(|d| d.clear());
     PLACES.with_borrow_mut(|d| d.clear());
+    POPUP_BUTTONS.with_borrow_mut(|m| m.clear());
     REGIONS.with_borrow_mut(|d| d.clear());
     TARGET.set(None);
+    CARDS.with_borrow_mut(|cards| cards.clear());
     HANDLES.with(|m| m.borrow_mut().retain(|_, (_, f)| *f + 1 >= frame));
     SCROLLS.with(|m| m.borrow_mut().retain(|_, (_, f)| *f + 1 >= frame));
 }
@@ -185,6 +230,8 @@ pub(super) fn focusable(
             cx.focus_handle().tab_stop(true).tab_index(0)
         })
     });
+    BUILT_KEY.set(k);
+    record_control(&handle);
     let focused = FOCUSED.with_borrow(|f| f.as_ref() == Some(&handle));
     if focused {
         BUILT.set(BUILT.get() + 1);
@@ -196,6 +243,9 @@ pub(super) fn focusable(
                 if focused {
                     TARGET.set(Some((k, bounds)));
                     LAST_AT.set(Some(bounds));
+                    WAS_CARD.set(
+                        CARDS.with_borrow(|cards| cards.get(&k).map(|(_, side)| side.is_none())),
+                    );
                 }
             },
             |_, _, _, _| {},
@@ -219,9 +269,26 @@ pub(super) fn keyboard_focus_since(mark: u64) -> Option<std::time::Instant> {
         .flatten()
 }
 
-/// Where the focused control is drawn, or was last drawn.
-pub(super) fn focused_bounds() -> Option<Bounds<Pixels>> {
-    TARGET.get().map(|(_, b)| b).or(LAST_AT.get())
+/// Called immediately after building a card's own tab stop.
+pub(super) fn record_card(id: usize, side: Option<roster_ui::Side>) {
+    CARDS.with_borrow_mut(|cards| cards.insert(BUILT_KEY.get(), (id, side)));
+}
+
+/// Read the current focus handle at key-down. Focus can move without a
+/// rebuild. Never fall back to a stale rectangle or a non-card control.
+pub(super) fn focused_card(
+    focus: &FocusHandle,
+) -> Option<(usize, Option<roster_ui::Side>, Bounds<Pixels>)> {
+    let key = HANDLES.with_borrow(|handles| {
+        handles
+            .iter()
+            .find(|(_, (h, _))| h == focus)
+            .map(|(k, _)| *k)
+    })?;
+    let (id, side) = CARDS.with_borrow(|cards| cards.get(&key).copied())?;
+    let bounds =
+        PLACES.with_borrow(|places| places.iter().find(|(k, _)| *k == key).map(|(_, b)| *b))?;
+    Some((id, side, bounds))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,6 +372,14 @@ fn pane_of(r: &Bounds<Pixels>, panes: &[Bounds<Pixels>]) -> Option<usize> {
 }
 
 fn reading(a: &Bounds<Pixels>, b: &Bounds<Pixels>) -> std::cmp::Ordering {
+    let overlap = a.bottom().min(b.bottom()) - a.top().max(b.top());
+    if overlap >= a.size.height.min(b.size.height) * 0.5 {
+        return f32::from(a.left()).total_cmp(&f32::from(b.left()));
+    }
+    by_top(a, b)
+}
+
+fn by_top(a: &Bounds<Pixels>, b: &Bounds<Pixels>) -> std::cmp::Ordering {
     let key = |r: &Bounds<Pixels>| (f32::from(r.top()).round(), f32::from(r.left()).round());
     key(a)
         .partial_cmp(&key(b))
@@ -382,7 +457,7 @@ fn pane_starts() -> Vec<(Option<usize>, Bounds<Pixels>, u64)> {
         Some(i) if !panes.iter().any(|p| inside(p, &panes[*i])) => panes[*i],
         _ => *first,
     };
-    firsts.sort_by(|a, b| reading(&rect(&a.0, &a.1), &rect(&b.0, &b.1)));
+    firsts.sort_by(|a, b| by_top(&rect(&a.0, &a.1), &rect(&b.0, &b.1)));
     firsts
 }
 
@@ -393,12 +468,169 @@ fn pane_starts() -> Vec<(Option<usize>, Bounds<Pixels>, u64)> {
 fn landing(was: Option<Bounds<Pixels>>, new_screen: bool) -> Option<FocusHandle> {
     let firsts = pane_starts();
     let panes: Vec<Bounds<Pixels>> = REGIONS.with_borrow(|r| r.clone());
+    if new_screen
+        && let Some(center) = CENTER.get()
+        && let Some((_, _, k)) = firsts.iter().find(|(_, r, _)| center.contains(&r.center()))
+    {
+        return focus_of(*k);
+    }
+    if let Some(old) = was.filter(|_| !new_screen) {
+        let pane = pane_of(&old, &panes);
+        let areas = areas();
+        let nearest = PLACES.with_borrow(|places| {
+            places
+                .iter()
+                .filter(|(k, r)| {
+                    if let Some(party) = WAS_CARD.get()
+                        && CARDS.with_borrow(|cards| cards.values().any(|v| v.1.is_none() == party))
+                    {
+                        return CARDS.with_borrow(|cards| {
+                            cards.get(k).is_some_and(|v| v.1.is_none() == party)
+                        });
+                    }
+                    pane_of(r, &panes) == pane
+                        && area_of(r, &areas).is_none_or(|i| areas[i].shown.contains(&r.center()))
+                })
+                .min_by_key(|(_, r)| {
+                    let d = r.center() - old.center();
+                    (f32::from(d.x).hypot(f32::from(d.y)) * 10.) as u64
+                })
+                .map(|(k, _)| *k)
+        });
+        if let Some(k) = nearest {
+            return focus_of(k);
+        }
+    }
     let same = was.filter(|_| !new_screen).and_then(|r| {
         let pane = pane_of(&r, &panes)?;
         firsts.iter().find(|(g, _, _)| *g == Some(pane))
     });
     let pick = same.or_else(|| firsts.get(1).or(firsts.first()))?;
     HANDLES.with_borrow(|m| m.get(&pick.2).map(|(h, _)| h.clone()))
+}
+
+fn focus_of(k: u64) -> Option<FocusHandle> {
+    HANDLES.with_borrow(|m| m.get(&k).map(|(h, _)| h.clone()))
+}
+
+pub(super) fn mark_trigger(kind: PopupKind) {
+    POPUP_BUTTONS.with_borrow_mut(|m| {
+        m.insert(kind, BUILT_KEY.get());
+    });
+}
+
+pub(super) fn trigger(kind: PopupKind) -> Option<(FocusHandle, Bounds<Pixels>)> {
+    let k = POPUP_BUTTONS.with_borrow(|m| m.get(&kind).copied())?;
+    let bounds = PLACES.with_borrow(|p| p.iter().find(|(key, _)| *key == k).map(|(_, b)| *b))?;
+    Some((focus_of(k)?, bounds))
+}
+
+pub(crate) fn record_control(handle: &FocusHandle) {
+    POPUP_CONTROLS.with_borrow_mut(|list| {
+        if let Some(list) = list {
+            list.push(handle.clone());
+        }
+    });
+}
+
+pub(super) fn popup_controls<T>(build: impl FnOnce() -> T) -> (T, Vec<FocusHandle>) {
+    begin_dialog();
+    POPUP_CONTROLS.set(Some(Vec::new()));
+    let result = build();
+    (result, POPUP_CONTROLS.take().unwrap_or_default())
+}
+
+pub(super) fn last_built() -> Option<FocusHandle> {
+    focus_of(BUILT_KEY.get())
+}
+
+/// Overlay the focus mark after opaque map tiles have been painted.
+pub(super) fn above_map(el: Stateful<Div>) -> Stateful<Div> {
+    let active = KEYBOARD.get()
+        && last_built().is_some_and(|h| FOCUSED.with_borrow(|f| f.as_ref() == Some(&h)));
+    el.when(active, |d| {
+        let mut d = d;
+        for (w, h, color) in [
+            (21., 5., 0),
+            (5., 21., 0),
+            (19., 2., 0xffffff),
+            (2., 19., 0xffffff),
+        ] {
+            d = d.child(
+                div()
+                    .absolute()
+                    .top(relative(0.5))
+                    .left(relative(0.5))
+                    .ml(px(-w / 2.))
+                    .mt(px(-h / 2.))
+                    .w(px(w))
+                    .h(px(h))
+                    .bg(rgb(color)),
+            );
+        }
+        d.child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_2()
+                .border_color(rgb(RING.get()))
+                .child(
+                    div()
+                        .size_full()
+                        .border_1()
+                        .border_color(rgb(if RING.get() > 0x808080 { 0 } else { 0xffffff })),
+                ),
+        )
+    })
+}
+
+fn edge(places: impl Iterator<Item = (u64, Bounds<Pixels>)>, last: bool) -> Option<u64> {
+    // Reduce in layout order. Vertical overlap is not a total ordering.
+    places
+        .reduce(|a, b| {
+            if reading(&a.1, &b.1).is_lt() == last {
+                b
+            } else {
+                a
+            }
+        })
+        .map(|v| v.0)
+}
+
+pub(crate) fn first_below(input: Bounds<Pixels>) -> Option<FocusHandle> {
+    let areas = areas();
+    let found = PLACES.with_borrow(|p| {
+        edge(
+            p.iter().copied().filter(|(_, r)| {
+                r.top() >= input.bottom() - px(1.)
+                    && r.right() > input.left()
+                    && r.left() < input.right()
+                    && area_of(r, &areas).is_none_or(|i| areas[i].shown.contains(&r.center()))
+            }),
+            false,
+        )
+    });
+    found.and_then(focus_of)
+}
+
+fn virtual_edge(f: &FocusHandle, last: bool) -> bool {
+    let here = HANDLES.with_borrow(|m| m.iter().find(|(_, (h, _))| h == f).map(|(k, _)| *k));
+    let rect = PLACES.with_borrow(|p| p.iter().find(|(k, _)| Some(*k) == here).map(|(_, b)| *b));
+    let Some(rect) = rect else { return false };
+    VIRTUAL.with_borrow(|lists| {
+        lists.iter().any(|h| {
+            let b = h.bounds();
+            if !b.contains(&rect.center()) || h.max_offset().y <= px(0.) {
+                return false;
+            }
+            h.set_offset(point(
+                h.offset().x,
+                if last { -h.max_offset().y } else { px(0.) },
+            ));
+            JUMP.set(Some((b, last)));
+            true
+        })
+    })
 }
 
 /// The control to focus for `step` from `focused`, among the controls drawn
@@ -446,15 +678,12 @@ pub(super) fn step_from(focused: Option<&FocusHandle>, step: Step) -> Option<Foc
         // The first or last of the same list, within the same pane: a
         // control outside any list is not grouped with the whole window.
         let pane = pane_of(&from);
-        same.retain(|(_, r)| pane_of(r) == pane);
+        if group.is_none_or(|i| areas[i].scroll.is_none()) {
+            same.retain(|(_, r)| pane_of(r) == pane);
+        }
         same.push((k, from));
-        same.sort_by(|a, b| reading(&a.1, &b.1));
-        let pick = if step == Step::First {
-            same.first()
-        } else {
-            same.last()
-        };
-        return pick.filter(|(p, _)| *p != k).and_then(|(p, _)| handle(*p));
+        let pick = edge(same.iter().copied(), step == Step::Last)?;
+        return (pick != k).then(|| handle(pick)).flatten();
     }
     // The nearest control in the step's direction: first in the same list,
     // then anywhere in view in the same pane, such as from a header row
@@ -512,6 +741,15 @@ pub(super) fn step_from(focused: Option<&FocusHandle>, step: Step) -> Option<Foc
     handle(nearest(&same).or_else(|| nearest(&wider))?)
 }
 
+pub(super) fn set_focus_light(e: &Editor) {
+    let phase = if KEYBOARD.get() {
+        e.status_phase(SINCE.get(), 0.32)
+    } else {
+        None
+    };
+    FOCUS_POWER.set(phase.map_or(0., lighting::flare));
+}
+
 /// The control's own frame, stronger: its border turns the text colour and
 /// a line of the same colour thickens it inward, following its corners. A
 /// control without a border gets that line alone at its edge. Nothing is
@@ -520,6 +758,7 @@ pub(super) fn step_from(focused: Option<&FocusHandle>, step: Step) -> Option<Foc
 pub(super) fn ring(s: StyleRefinement) -> StyleRefinement {
     let line = RING.get();
     s.border_color(rgb(line)).shadow(vec![
+        lighting::glow(line, 0.22 * FOCUS_POWER.get(), 8., 1.).inset(),
         BoxShadow::new(px(0.), px(0.), rgb(line).into())
             .spread_radius(px(1.5))
             .inset(),
@@ -564,8 +803,16 @@ pub(super) trait Region {
     /// Marks a part of the window, such as a pane or a bar, that the arrow
     /// keys stay inside and F6 moves between.
     fn region(self) -> Self;
+    fn center_region(self) -> Self;
 }
 impl Region for Div {
+    fn center_region(self) -> Self {
+        self.region().child(
+            canvas(|b, _, _| CENTER.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
+    }
     fn region(self) -> Self {
         self.child(
             canvas(
@@ -604,12 +851,16 @@ impl Follow for Stateful<Div> {
 /// and Up and Down past the drawn rows scroll it.
 pub(super) fn follow_list(handle: &UniformListScrollHandle) {
     let base = handle.0.borrow().base_handle.clone();
+    VIRTUAL.with_borrow_mut(|d| d.push(base.clone()));
     DRAWN.with_borrow_mut(|d| d.push(base));
 }
 
 /// Drawn last: once per keyboard focus change, scrolls the innermost area
 /// holding the focused control so the control is fully visible.
 pub(super) fn follow_focus(window: &mut Window) {
+    if EDGE.get().is_some() {
+        window.refresh();
+    }
     let Some((k, r)) = TARGET.take() else {
         return;
     };
@@ -663,10 +914,48 @@ impl Editor {
         if changed {
             self.screen = Some(screen);
             self.new_screen = true;
+            // Creation loads asynchronously. Its launching tab may already
+            // have handed focus to a temporary roster control. Keep Escape
+            // reachable until the new controls report their positions.
+            if matches!(self.panel, Panel::Create(_)) {
+                window.focus(&self.grid_focus, cx);
+            }
+        }
+        if let Some((b, last)) = EDGE.take()
+            && !changed
+        {
+            let pick = PLACES.with_borrow(|p| {
+                edge(
+                    p.iter().copied().filter(|(_, r)| b.contains(&r.center())),
+                    last,
+                )
+            });
+            if let Some(h) = pick.and_then(focus_of) {
+                window.focus(&h, cx);
+                self.last_focus = Some(h);
+                self.new_screen = false;
+                return;
+            }
         }
         let focused = window.focused(cx);
         let gone = focused.as_ref().is_some_and(|f| !f.is_rendered(window));
-        if focused.is_none() || (gone && self.last_focus == focused) {
+        if changed && window.last_input_was_keyboard() {
+            // Wait until the incoming screen has reported its controls.
+            self.last_focus = focused;
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            return;
+        }
+        if self.new_screen
+            && !changed
+            && window.last_input_was_keyboard()
+            && (self.last_focus == focused || focused.is_none())
+            && !self.filter.focus.is_focused(window)
+            && !self.roster_filter.focus.is_focused(window)
+            && let Some(handle) = landing(None, true)
+        {
+            window.focus(&handle, cx);
+            self.new_screen = false;
+        } else if focused.is_none() || (gone && self.last_focus == focused) {
             let landing = (gone && window.last_input_was_keyboard())
                 .then(|| landing(LAST_AT.get(), self.new_screen))
                 .flatten();
@@ -703,6 +992,15 @@ impl Editor {
             _ => return,
         };
         let focused = window.focused(cx);
+        if matches!(step, Step::First | Step::Last)
+            && focused
+                .as_ref()
+                .is_some_and(|f| virtual_edge(f, step == Step::Last))
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(next) = step_from(focused.as_ref(), step) else {
             if matches!(step, Step::Up | Step::Down) && nudge(focused.as_ref(), step == Step::Down)
             {
@@ -727,7 +1025,21 @@ impl Editor {
         if k.keystroke.key != "tab" || m.control || m.alt || m.platform {
             return;
         }
-        if m.shift {
+        if matches!(self.panel, Panel::Roster)
+            && !self.popup.open()
+            && let Some(current) = window.focused(cx)
+            && focused_card(&current).is_some()
+            && let Some(next) = step_from(
+                Some(&current),
+                if m.shift {
+                    Step::PrevArea
+                } else {
+                    Step::NextArea
+                },
+            )
+        {
+            window.focus(&next, cx);
+        } else if m.shift {
             window.focus_prev(cx);
         } else {
             window.focus_next(cx);
@@ -735,4 +1047,13 @@ impl Editor {
         cx.stop_propagation();
         cx.notify();
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_short_footer_label_precedes_the_taller_control_on_its_right() {
+    let b = |x: f32, y: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(30.), px(h)));
+    let row = [(1, b(8., 792., 14.)), (2, b(422., 787., 26.))];
+    assert_eq!(edge(row.into_iter(), false), Some(1));
+    assert_eq!(edge(row.into_iter(), true), Some(2));
 }

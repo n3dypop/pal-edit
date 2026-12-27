@@ -135,6 +135,7 @@ impl Family {
     }
     fn field(self, inv: &Inventory, d: &[u8], catalog: &Catalog, mode: Mode) -> Setting {
         let mut f = Setting {
+            category: None,
             key: format!("capacity/{}", self.tab),
             section: "収納拡張".into(),
             name: self.name.into(),

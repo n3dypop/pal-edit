@@ -10,11 +10,16 @@ const BAGS: [&str; 5] = ["bag", "key", "gear", "loadout", "food"];
 /// A container key and a slot index.
 pub(super) type At = (String, u32);
 
+fn retain_moves(map: &mut HashMap<At, At>, occupied: impl Fn(&At) -> bool) {
+    map.retain(|to, from| to != from && (occupied(to) || occupied(from)));
+}
+
 impl Inventory {
     pub(super) fn swap_field(&self) -> Option<Setting> {
         BAGS.iter()
             .any(|b| self.bags.contains_key(*b))
             .then(|| Setting {
+                category: None,
                 section: "持ち物".into(),
                 key: FIELD.into(),
                 name: "持ち物の入れ替え".into(),
@@ -52,7 +57,10 @@ impl Inventory {
             map.insert(a, from_b);
             map.insert(b, from_a);
         }
-        map.retain(|to, from| to != from);
+        // Empty slots have no identity. Ignore empty-to-empty edges only
+        // after composing the entire chain of swaps.
+        let occupied = |at: &At| self.bags[&at.0].slots.contains_key(&at.1);
+        retain_moves(&mut map, occupied);
         Ok(map)
     }
 
@@ -69,7 +77,9 @@ impl Inventory {
         stays: bool,
     ) -> bool {
         if super::super::egg::reserved(&slot.id) {
-            return !stays || bag.target.kind == Kind::Drop;
+            return !stays
+                || bag.target.kind == Kind::Drop
+                || d[slot.suffix.start - 32..slot.suffix.start - 16] != ZERO;
         }
         bag.target.kind == Kind::Drop
             || catalog.get(&slot.id.to_ascii_lowercase()).is_none_or(|i| {
@@ -125,6 +135,7 @@ impl Inventory {
                 source.target.label,
                 from + 1
             );
+            ensure!(self.can_add(bag, *index), "{title} は使えない枠です");
             // A quest reward stays in its own container, where it was held.
             if super::super::egg::reserved(&slot.id) {
                 continue;
@@ -184,7 +195,7 @@ impl Inventory {
         let mut data = index.to_le_bytes().to_vec();
         data.extend(s.count.to_le_bytes());
         data.extend(fname(&s.id)?);
-        data.extend(ZERO);
+        data.extend_from_slice(&d[s.suffix.start - 32..s.suffix.start - 16]);
         data.extend(s.dynamic);
         // The last eight bytes are the item's own state, such as food's
         // spoilage timer; the rest is the slot's restriction.
@@ -229,5 +240,20 @@ impl Inventory {
             wear: None,
         });
         Ok(Some(s.id.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composed_swaps_ignore_only_empty_and_unchanged_edges() {
+        let a = |index| ("bag".to_string(), index);
+        let mut moves = HashMap::from([(a(0), a(8)), (a(8), a(9)), (a(9), a(0)), (a(1), a(1))]);
+        retain_moves(&mut moves, |at| at.1 < 2);
+        assert_eq!(moves, HashMap::from([(a(0), a(8)), (a(9), a(0))]));
+        retain_moves(&mut moves, |_| false);
+        assert!(moves.is_empty());
     }
 }

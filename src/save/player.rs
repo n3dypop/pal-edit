@@ -72,12 +72,29 @@ fn migrate_xp(new: &[i64], old: &[i64], level: i64, exp: i64) -> i64 {
     }
     let (lo, hi) = (at(old, l), at(old, l + 1));
     let share = if hi > lo {
-        ((exp - lo) as f64 / (hi - lo) as f64).clamp(0., 0.999_999)
+        (exp.saturating_sub(lo) as f64 / hi.abs_diff(lo) as f64).clamp(0., 0.999_999)
     } else {
         0.
     };
     let (nlo, nhi) = (at(new, l), at(new, l + 1));
-    (nlo + ((nhi - nlo) as f64 * share) as i64).max(nlo)
+    nlo.saturating_add((nhi.saturating_sub(nlo) as f64 * share) as i64)
+        .max(nlo)
+}
+
+// Preserve finite saved colours outside the character creator's range.
+// Reject values that cannot be represented by the editor in thousandths.
+fn saved_color(value: f32) -> Result<i64> {
+    let scaled = (value * 1000.).round();
+    ensure!(
+        scaled.is_finite() && (i64::MIN as f32..i64::MAX as f32).contains(&scaled),
+        "外見の色が範囲外です"
+    );
+    Ok(scaled as i64)
+}
+
+fn yaw_degrees(z: f64, w: f64) -> i64 {
+    let degrees = (2. * z * w).atan2(w * w - z * z).to_degrees().round() as i64;
+    if degrees == 180 { -180 } else { degrees }
 }
 
 /// An effect rate without trailing zeros.
@@ -154,6 +171,25 @@ fn get_number(d: &[u8], f: &Fields, key: &str, ty: &str, default: i64) -> Result
         .unwrap_or(default))
 }
 
+// Stat ranks are in Level.sav. The balances and their byte offsets
+// belong exclusively to the selected player's SaveData.
+fn remaining_relics(held: i32, cost: i64) -> Option<i32> {
+    let cost = i32::try_from(cost).ok()?;
+    (0..=held).contains(&cost).then(|| held - cost)
+}
+
+// Both the next price and a multi-rank purchase start after the
+// combined rank. Only the ordinary rank is writable.
+fn paid_steps(steps: &[tables::RankStep], extra: i64) -> &[tables::RankStep] {
+    &steps[(extra.max(0) as usize).min(steps.len())..]
+}
+
+struct RelicAccount<'a> {
+    data: &'a [u8],
+    fields: &'a Fields,
+    patch: &'a mut Patches,
+}
+
 struct Form<'a> {
     mode: Mode,
     rules: &'a Rules,
@@ -172,6 +208,7 @@ impl Form<'_> {
         control: Control,
     ) -> Result<String> {
         let mut field = Setting {
+            category: None,
             section: section.into(),
             key: key.into(),
             name: name.into(),
@@ -239,8 +276,27 @@ impl Form<'_> {
         p: &mut Patches,
         level: i64,
         level_changed: bool,
+        account: &mut RelicAccount<'_>,
     ) -> Result<()> {
         let mut allocated = 0;
+        let mut negative = false;
+        let mut extra_ranks = HashMap::new();
+        if let Some(tag) = f.optional("GotExStatusPointList", ARRAY)? {
+            let (count, mut entries) = tag
+                .reader(d)
+                .struct_array("GotExStatusPointList", "StructProperty:PalGotStatusPoint")?;
+            for _ in 0..count {
+                let item = entries.fields()?;
+                let name = item.get("StatusName", "NameProperty")?.text(d)?;
+                if tables::RELIC_SKILLS.contains(&name.as_str()) {
+                    extra_ranks.insert(
+                        name,
+                        i64::from(item.integer(d, "StatusPoint")? as i32).max(0),
+                    );
+                }
+            }
+            entries.done()?;
+        }
         let mut points = HashMap::<String, i64>::new();
         // The sums as loaded: a modded save past the limit may step back
         // towards it one point at a time.
@@ -248,16 +304,17 @@ impl Form<'_> {
         let mut modified = false;
         let base = ["最大HP", "最大SP", "攻撃力", "所持重量", "作業速度"];
         // The statues the player holds, spent by raising a skill rank.
-        let record = f
+        let record = account
+            .fields
             .optional(
                 "RecordData",
                 "StructProperty:PalLoggedinPlayerSaveDataRecordData",
             )?
-            .map(|t| t.fields(d))
+            .map(|t| t.fields(account.data))
             .transpose()?;
         let relics = match &record {
             Some(r) => super::exploration::rows(
-                d,
+                account.data,
                 r,
                 "RelicPossessNumMap",
                 super::exploration::Kind::EnumInt,
@@ -281,6 +338,7 @@ impl Form<'_> {
                 ensure!(seen.insert(name.clone()), "ステータス名が重複しています");
                 let old = i64::from(item.integer(d, "StatusPoint")? as i32);
                 let key = format!("{list}/{name}");
+                let extra_rank = extra_ranks.get(&name).copied().unwrap_or(0);
                 if key == EXTRA_BONUS_RANK {
                     self.n(
                         "スキル",
@@ -318,19 +376,18 @@ impl Form<'_> {
                     let relic = format!("EPalRelicType::{}", tables::RELICS[kind]);
                     let held = relics.iter().find(|e| e.id == relic);
                     let have = held.map_or(0, |e| i64::from(e.value.max(0)));
-                    let top = steps.len() as i64;
-                    let rank = old.clamp(0, top) as usize;
-                    // Raising a rank spends its statues; the game lowers
-                    // ranks only by a reset, which this does not do.
-                    let mut max = rank as i64;
+                    let purchasable = paid_steps(steps, extra_rank);
+                    let top = purchasable.len() as i64;
+                    let mut max = old.clamp(0, top);
                     let mut spent = 0;
-                    for s in &steps[rank..] {
-                        spent += i64::from(s.relics);
+                    for step in &purchasable[max as usize..] {
+                        spent += i64::from(step.relics);
                         if spent > have {
                             break;
                         }
                         max += 1;
                     }
+                    let rank = (old.max(0) + extra_rank).min(steps.len() as i64) as usize;
                     let effect = match rank.checked_sub(1).and_then(|i| steps[i].rate) {
                         Some(r) => format!("効果 +{}%", trim_rate(r)),
                         None if rank > 0 => format!("ランク {rank}"),
@@ -350,10 +407,15 @@ impl Form<'_> {
                     if self.cheat() {
                         ("スキル", name.clone(), top, detail)
                     } else {
-                        ("スキル", name.clone(), max.max(old), detail)
+                        ("スキル", name.clone(), max.min(top).max(old), detail)
                     }
                 } else {
                     continue;
+                };
+                let min = if section == "スキル" && !self.cheat() {
+                    old.max(0)
+                } else {
+                    0
                 };
                 let n = self.n(
                     section,
@@ -361,7 +423,11 @@ impl Form<'_> {
                     &label,
                     &format!("{detail}　上限 {max}"),
                     old,
-                    number(0, max, 1),
+                    if min == max && min == old {
+                        Control::ReadOnly
+                    } else {
+                        number(min, max, 1)
+                    },
                 )?;
                 if old != n {
                     set_number(p, &item, "StatusPoint", INT, n)?;
@@ -373,10 +439,10 @@ impl Form<'_> {
                 {
                     ensure!(
                         n > old,
-                        "{name} のランクは通常モードでは下げられません（ゲームではリセットで戻します）"
+                        "{name} のランクは Standard mode では下げられません（ゲームではリセットで戻します）"
                     );
                     let steps = &self.rules.ranks[kind];
-                    let cost: i64 = steps
+                    let cost: i64 = paid_steps(steps, extra_rank)
                         .get(old.max(0) as usize..n as usize)
                         .context("スキルのランクが表の範囲外です")?
                         .iter()
@@ -387,9 +453,11 @@ impl Form<'_> {
                         .iter()
                         .find(|e| e.id == relic)
                         .with_context(|| format!("{name} を上げる像を持っていません"))?;
-                    let left = i64::from(held.value) - cost;
-                    ensure!(left >= 0, "{name} を上げるには像が {cost} 個必要です");
-                    p.replace(held.span.clone(), (left as i32).to_le_bytes().to_vec());
+                    let left = remaining_relics(held.value, cost)
+                        .with_context(|| format!("{name} を上げるには像が {cost} 個必要です"))?;
+                    account
+                        .patch
+                        .replace(held.span.clone(), left.to_le_bytes().to_vec());
                     // The capture power keeps an older count beside the map.
                     if kind == 0
                         && let Some(mirror) = record
@@ -399,14 +467,17 @@ impl Form<'_> {
                             .flatten()
                     {
                         ensure!(
-                            i32::from_le_bytes(mirror.value(d)?) == held.value,
+                            i32::from_le_bytes(mirror.value(account.data)?) == held.value,
                             "所持レリックの旧記録と一致しません"
                         );
-                        p.replace(mirror.body.clone(), (left as i32).to_le_bytes().to_vec());
+                        account
+                            .patch
+                            .replace(mirror.body.clone(), left.to_le_bytes().to_vec());
                     }
                 }
                 if base.contains(&name.as_str()) {
                     let sum = points.entry(name.clone()).or_default();
+                    negative |= old < 0 || n < 0;
                     *sum += n;
                     let was = loaded.entry(name.clone()).or_default();
                     *was += old;
@@ -438,7 +509,7 @@ impl Form<'_> {
                         "能力値",
                         &format!("{list}/{name}"),
                         name,
-                        "セーブに項目がありません。ゲームが次の読込で 0 として補います",
+                        "セーブに項目がありません。ゲームが次の読み込みで 0 として補います",
                         0,
                         Control::ReadOnly,
                     )?;
@@ -462,6 +533,10 @@ impl Form<'_> {
             number(0, 65535, 1),
         )?;
         if modified || level_changed || self.changes.contains_key("UnusedStatusPoint") {
+            ensure!(
+                !negative,
+                "負の能力値ポイントがあるためレベルと割り振りを変更できません"
+            );
             let left = level - 1 - allocated;
             let now = if !self.changes.contains_key("UnusedStatusPoint") {
                 if self.cheat() { left.max(0) } else { left }
@@ -481,13 +556,19 @@ impl Form<'_> {
         Ok(())
     }
 
-    fn character(&mut self, d: &[u8], f: &Fields, p: &mut Patches) -> Result<Identity> {
+    fn character(
+        &mut self,
+        d: &[u8],
+        f: &Fields,
+        p: &mut Patches,
+        account: &mut RelicAccount<'_>,
+    ) -> Result<Identity> {
         let name = f.get("NickName", "StrProperty")?.text(d)?;
         let new_name = self.input(
             MAIN,
             "NickName",
             "プレイヤー名",
-            "ギルドの登録名・ホストの表示名も同期",
+            "ギルドに登録されたプレイヤー名とホストの表示名も更新",
             &name,
             Control::Text(24),
         )?;
@@ -507,9 +588,10 @@ impl Form<'_> {
         // by the old one; the game moves it over on the next load, keeping
         // the share of the way to the next level, and marks it moved.
         let legacy = get_number(d, f, MIGRATED, "ByteProperty:None", 0)? < 1;
-        let old_xp = match (&self.rules.xp_v1, legacy) {
-            (Some(v1), true) => migrate_xp(xp, v1, old, saved_xp),
-            _ => saved_xp,
+        let old_xp = if legacy {
+            migrate_xp(xp, &self.rules.xp_v1, old, saved_xp)
+        } else {
+            saved_xp
         }
         // The level rules: experience short of it is raised on load
         // (0x14300DD90), and the level is never lowered.
@@ -518,7 +600,7 @@ impl Form<'_> {
             MAIN,
             "Level",
             "レベル",
-            "変更時は必要経験値と未使用ポイントを自動調整",
+            "必要経験値と未使用ポイントを自動調整。レベルや最大HPを下げても現在HPは変わりません",
             old,
             number(1, 80, 1),
         )?;
@@ -562,7 +644,19 @@ impl Form<'_> {
                     title,
                     "保存単位は 1,000 で 1。通常は現在値まで",
                     old,
-                    number(0, 1_000_000_000, 1000),
+                    if !self.cheat() && old <= 0 {
+                        Control::ReadOnly
+                    } else {
+                        number(
+                            0,
+                            if self.cheat() {
+                                1_000_000_000
+                            } else {
+                                old.min(1_000_000_000)
+                            },
+                            1000,
+                        )
+                    },
                 )?;
                 if n != old {
                     ensure!(
@@ -611,7 +705,7 @@ impl Form<'_> {
                 set_number(p, f, key, ty, n)?;
             }
         }
-        self.stats(d, f, p, level, level != old)?;
+        self.stats(d, f, p, level, level != old, account)?;
         if let Some(location) = f.optional("LastJumpedLocation", "StructProperty:Vector")? {
             ensure!(location.body.len() == 24, "移動先の座標形式が不明です");
             for i in 0..3 {
@@ -736,13 +830,21 @@ pub(super) fn recorded(
 }
 
 const TECH_LIST: &str = "UnlockedRecipeTechnologyNames";
+// IsTowerBossUltraRequirementSatisfied queries TowerBossDefeatCount
+// using the short names of EPalBossType and difficulty 3 (Ultra).
+// recorded() already rejects negative counts and omits zero victories.
+fn ultra_victory(boss: &str, wins: &HashSet<String>) -> bool {
+    wins.contains(&format!("{boss}_Ultra").to_ascii_lowercase())
+}
+
+// EPalBossType numeric values, shared by technologies and expeditions.
 pub(super) fn tower(id: u8) -> Option<&'static str> {
     match id {
         1 => Some("GrassBoss"),
-        2 => Some("ForestBoss"),
-        3 => Some("ElectricBoss"),
-        4 => Some("DesertBoss"),
-        5 => Some("SnowBoss"),
+        2 => Some("ElectricBoss"),
+        3 => Some("ForestBoss"),
+        4 => Some("SnowBoss"),
+        5 => Some("DesertBoss"),
         6 => Some("SakurajimaBoss"),
         7 => Some("VikingBoss"),
         8 => Some("SorajimaBoss"),
@@ -754,7 +856,7 @@ pub(super) fn tower(id: u8) -> Option<&'static str> {
 
 /// Technologies the world settings turn off (DenyTechnologyList in
 /// WorldOption.sav), lowercase. Empty when the world keeps no such file.
-fn denied_technologies(w: &World, updates: &Updates) -> HashSet<String> {
+fn denied_technologies(w: &World, updates: &Updates) -> Result<HashSet<String>> {
     let read = || -> Result<HashSet<String>> {
         if !w
             .files
@@ -772,13 +874,14 @@ fn denied_technologies(w: &World, updates: &Updates) -> HashSet<String> {
             .fields(&d)?;
         Ok(NameList::read(&d, &settings, "DenyTechnologyList")?.keys)
     };
-    read().unwrap_or_default()
+    read().context("WorldOption.sav の禁止テクノロジー一覧を確認できません")
 }
 
 impl Form<'_> {
     #[allow(clippy::too_many_arguments)]
     fn technology(
         &mut self,
+        game: &Game,
         d: &[u8],
         f: &Fields,
         p: &mut Patches,
@@ -806,6 +909,13 @@ impl Form<'_> {
         }
         let rules = self.rules;
         let technologies = &rules.technologies;
+        let previous = |key: &str| {
+            technologies
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(key))
+                .map_or("前提技術", |t| t.name.as_str())
+        };
+        let boss_name = |id: &str| tables::boss_name(&rules.text, id);
         let complete = technologies
             .iter()
             .all(|t| old.keys.contains(&t.id.to_ascii_lowercase()));
@@ -813,7 +923,7 @@ impl Form<'_> {
             TECH,
             "tech/all",
             "全テクノロジーを一括解放",
-            "個別の指定とは併用不可。通常は全ての前提条件が必要",
+            "個別の指定とは併用不可。通常はすべての前提条件が必要",
             u8::from(complete),
             if complete {
                 Control::ReadOnly
@@ -830,24 +940,30 @@ impl Form<'_> {
             let id = t.id.to_ascii_lowercase();
             let now = old.keys.contains(&id);
             let mut detail = format!(
-                "Lv.{}　{} {} pt　{}",
+                "Lv.{}　{} {} pt",
                 t.level,
                 if t.ancient { "古代" } else { "通常" },
-                t.cost,
-                t.id
+                t.cost
             );
             if let Some(prev) = &t.previous {
-                detail.push_str(&format!("　前提 {prev}"));
+                detail.push_str(&format!("　前提 {}", previous(prev)));
             }
             if let Some(k) = t.id.strip_prefix("SkillUnlock_") {
-                detail.push_str(&format!("　{k} の捕獲"));
+                detail.push_str(&format!(
+                    "　{} の捕獲",
+                    game.assets
+                        .character(k, None)
+                        .as_deref()
+                        .unwrap_or("対象パル")
+                ));
             }
             if let Some(b) = tower(t.boss) {
-                detail.push_str(&format!("　討伐 {b}"));
+                let difficulty = if t.ultra { "【覇】" } else { "" };
+                detail.push_str(&format!("　討伐 {}{difficulty}", boss_name(b)));
             }
             let mut blocked = false;
             if denied.contains(&id) {
-                detail.push_str("　ワールド設定により無効（DenyTechnologyList）");
+                detail.push_str("　ワールド設定により無効");
                 blocked = true;
             }
             if let Some(r) = &t.research {
@@ -858,11 +974,11 @@ impl Form<'_> {
                         } else {
                             "前提を含め未完了"
                         };
-                        detail.push_str(&format!("　研究 {title}（{r}）{status}"));
+                        detail.push_str(&format!("　研究 {title}　{status}"));
                         blocked |= !*done;
                     }
                     None => {
-                        detail.push_str(&format!("　研究 {r} を確認できません"));
+                        detail.push_str("　前提研究を確認できません");
                         blocked = true;
                     }
                 }
@@ -916,6 +1032,7 @@ impl Form<'_> {
                 .fields(d)?;
             let captured = recorded(d, &rec, "PalCaptureCount", false)?;
             let cleared = recorded(d, &rec, "TowerBossDefeatFlag", true)?;
+            let victories = recorded(d, &rec, "TowerBossDefeatCount", false)?;
             for t in technologies {
                 let id = t.id.to_ascii_lowercase();
                 if !desired.contains(&id) {
@@ -926,8 +1043,9 @@ impl Form<'_> {
                     let prev = key.to_ascii_lowercase();
                     ensure!(
                         !added && !old.keys.contains(&prev) || desired.contains(&prev),
-                        "{} の前提技術 {key} が必要です",
-                        t.name
+                        "{} の前提技術「{}」が必要です",
+                        t.name,
+                        previous(key)
                     );
                 }
                 if !added {
@@ -948,10 +1066,19 @@ impl Form<'_> {
                 }
                 if t.boss > 0 {
                     let boss = tower(t.boss).context("討伐条件が不明です")?;
+                    if t.ultra {
+                        ensure!(
+                            ultra_victory(boss, &victories),
+                            "{} は {}【覇】の討伐記録を確認できません",
+                            t.name,
+                            boss_name(boss)
+                        );
+                    }
                     ensure!(
                         cleared.contains(&format!("boss_battle_name_{boss}").to_ascii_lowercase()),
-                        "{} は {boss} の討伐が必要です",
-                        t.name
+                        "{} は {} の討伐が必要です",
+                        t.name,
+                        boss_name(boss)
                     );
                 }
             }
@@ -1009,6 +1136,10 @@ impl Form<'_> {
                 10,
             ),
         )?;
+        if !self.changes.contains_key("buff/food") && !self.changes.contains_key("buff/time") {
+            return Ok(());
+        }
+        food_buffs::time_without_food(&chosen, self.changes.get("buff/time"))?;
         let seconds = if chosen == food_buffs::NONE {
             0
         } else if chosen != food && !self.changes.contains_key("buff/time") {
@@ -1035,13 +1166,20 @@ impl Form<'_> {
         self.expect_value("buff/time", seconds)?;
         Ok(())
     }
-    fn position(&mut self, d: &[u8], f: &Fields, p: &mut Patches) -> Result<()> {
+    fn position(&mut self, g: &Game, d: &[u8], f: &Fields, p: &mut Patches) -> Result<()> {
         let Some(t) = f.optional("LastTransform", "StructProperty:Transform")? else {
             return Ok(());
         };
         let transform = t.fields(d)?;
         if let Some(t) = transform.optional("Translation", "StructProperty:Vector")? {
             let raw = t.value::<24>(d)?;
+            let xy = [0, 1]
+                .map(|i| f64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()).round());
+            let bounds = g.assets.sheets().ok().and_then(|sheets| {
+                sheets
+                    .into_iter()
+                    .find(|s| (0..2).all(|i| (s.min[i]..=s.max[i]).contains(&xy[i])))
+            });
             for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                 let old = f64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into()?);
                 ensure!(old.is_finite(), "座標が不正です");
@@ -1051,7 +1189,17 @@ impl Form<'_> {
                     &format!("プレイヤー座標 {axis}"),
                     "Extended mode 専用。内部座標・整数表示。地形や衝突は未検証",
                     old.round() as i64,
-                    number(-2_000_000, 2_000_000, 100),
+                    if self.cheat() {
+                        if i == 2 {
+                            number(-2_000_000, 2_000_000, 100)
+                        } else if let Some(ref b) = bounds {
+                            number(b.min[i].ceil() as i64, b.max[i].floor() as i64, 100)
+                        } else {
+                            Control::ReadOnly
+                        }
+                    } else {
+                        Control::ReadOnly
+                    },
                 )?;
                 if self.changes.contains_key(&format!("position/{i}")) {
                     ensure!(
@@ -1068,7 +1216,7 @@ impl Form<'_> {
             let [x, y, z, w] =
                 (*raw.as_chunks::<8>().0.first_chunk::<4>().unwrap()).map(f64::from_le_bytes);
             if x == 0.0 && y == 0.0 && (z * z + w * w - 1.).abs() < 1e-5 {
-                let angle = (2. * z * w).atan2(w * w - z * z).to_degrees().round() as i64;
+                let angle = yaw_degrees(z, w);
                 let n = self.n(
                     "位置",
                     "yaw",
@@ -1118,10 +1266,20 @@ impl Form<'_> {
             let n = self.n(
                 "スキン",
                 &format!("skin/{id}"),
-                &id,
+                &self
+                    .rules
+                    .text
+                    .get(&format!("skin_name_{id}").to_ascii_lowercase())
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("スキン {}", seen.len())),
                 "セーブ内の登録数のみ。Extended mode 専用",
                 old,
-                number(0, 1, 1),
+                if self.cheat() {
+                    number(0, 1, 1)
+                } else {
+                    Control::ReadOnly
+                },
             )?;
             if n != old {
                 ensure!(self.cheat(), "スキンの登録変更は Extended mode 専用です");
@@ -1193,7 +1351,8 @@ impl Form<'_> {
             let mut c = [0; 3];
             for (i, v) in c.iter_mut().enumerate() {
                 let pos = t.body.start + 4 * i;
-                *v = (f32::from_le_bytes(d[pos..pos + 4].try_into()?) * 1000.).round() as i64;
+                let value = f32::from_le_bytes(d[pos..pos + 4].try_into()?);
+                *v = saved_color(value)?;
             }
             Ok(Some((t, c)))
         };
@@ -1228,7 +1387,7 @@ impl Form<'_> {
                 }) && COLORS.iter().all(|(k, _, _)| {
                     match (info.get(k).and_then(tables::linear), colors.get(k)) {
                         (Some(c), Some(now)) => {
-                            milli(c).iter().zip(now).all(|(a, b)| (a - b).abs() <= 1)
+                            milli(c).iter().zip(now).all(|(a, b)| a.abs_diff(*b) <= 1)
                         }
                         _ => true,
                     }
@@ -1246,7 +1405,10 @@ impl Form<'_> {
         let mut chosen = None;
         if !look_rows.is_empty() {
             let current = detect(&now_names, &now_volumes, &now_colors);
-            let mut options = vec![(String::new(), "プリセット以外".to_owned())];
+            let mut options = Vec::new();
+            if current.is_empty() {
+                options.push((String::new(), "プリセット以外".to_owned()));
+            }
             for (n, (row, info)) in look_rows.iter().enumerate() {
                 let part = |k: &str| info.get(k).and_then(|v| v.text()).unwrap_or("").to_owned();
                 options.push((
@@ -1354,13 +1516,16 @@ impl Form<'_> {
             let swatch_of = |c: [i64; 3]| {
                 swatches
                     .iter()
-                    .position(|s| s.iter().zip(&c).all(|(a, b)| (a - b).abs() <= 1))
+                    .position(|s| s.iter().zip(&c).all(|(a, b)| a.abs_diff(*b) <= 1))
                     .map(|i| swatch_value(i, swatches[i]))
                     .unwrap_or_default()
             };
             if !swatches.is_empty() {
                 let current = swatch_of(old);
-                let mut options = vec![(String::new(), "色見本以外".to_owned())];
+                let mut options = Vec::new();
+                if current.is_empty() {
+                    options.push((String::new(), "色見本以外".to_owned()));
+                }
                 for (i, c) in swatches.iter().enumerate() {
                     options.push((swatch_value(i, *c), format!("色見本 {}", i + 1)));
                 }
@@ -1523,6 +1688,7 @@ impl Form<'_> {
         d: &[u8],
         profile: &Profile,
         p: &mut Patches,
+        account: &mut RelicAccount<'_>,
     ) -> Result<(Identity, Fields)> {
         let root = gvas::open(d, "/Script/Pal.PalWorldSaveGame")?;
         let top = root.get("worldSaveData", "StructProperty:PalWorldSaveData")?;
@@ -1548,7 +1714,7 @@ impl Form<'_> {
             )?;
             let fields = param.fields(d)?;
             ensure!(fields.flag("IsPlayer")?, "プレイヤーの情報ではありません");
-            identity = Some(self.character(d, &fields, p)?);
+            identity = Some(self.character(d, &fields, p, account)?);
             p.resize(param, p.delta)?;
             p.resize(raw, p.delta)?;
             p.length(raw.body.start, raw.body.len() - 4, p.delta)?;
@@ -1572,10 +1738,29 @@ impl Form<'_> {
             .players()
             .nth(player)
             .context("プレイヤーのファイルがありません")?;
+        let player_bytes = w.setting_read(updates, path)?;
+        let verified = Profile::read(&player_bytes)?;
+        ensure!(
+            profile.user == verified.user && profile.instance == verified.instance,
+            "プレイヤーの照合に失敗しました"
+        );
+        let top = gvas::open(&player_bytes, "/Script/Pal.PalWorldPlayerSaveGame")?;
+        let save = top.get("SaveData", "StructProperty:PalWorldPlayerSaveData")?;
+        let fields = save.fields(&player_bytes)?;
+        let mut patch = Patches::default();
         let level = Path::new(files::LEVEL);
         let d = w.setting_read(updates, level)?;
         let mut edits = Patches::default();
-        let (identity, world) = self.level(&d, profile, &mut edits)?;
+        let (identity, world) = self.level(
+            &d,
+            profile,
+            &mut edits,
+            &mut RelicAccount {
+                data: &player_bytes,
+                fields: &fields,
+                patch: &mut patch,
+            },
+        )?;
         let research = w
             .technology_research(g, player, &d, &world)
             .unwrap_or_default();
@@ -1585,30 +1770,45 @@ impl Form<'_> {
                 w.setting_write(updates, level, &new)?;
             }
             // A single-player host has the well-known UID {0,0,0,1}.
-            if profile.user[..12] == [0; 12]
-                && profile.user[12..] == 1u32.to_le_bytes()
+            if super::host_uid(&profile.user)
                 && (identity.name != identity.new_name || identity.level != identity.old_level)
             {
                 sync_host(w, updates, &identity)?;
             }
         }
         drop(d);
-        let d = w.setting_read(updates, path)?;
-        let verified = Profile::read(&d)?;
-        ensure!(
-            profile.user == verified.user && profile.instance == verified.instance,
-            "プレイヤーの照合に失敗しました"
-        );
-        let top = gvas::open(&d, "/Script/Pal.PalWorldPlayerSaveGame")?;
-        let save = top.get("SaveData", "StructProperty:PalWorldPlayerSaveData")?;
-        let fields = save.fields(&d)?;
-        let mut patch = Patches::default();
-        let denied = denied_technologies(w, updates);
-        self.technology(&d, &fields, &mut patch, identity.level, &research, &denied)?;
+        let d = player_bytes;
+        match denied_technologies(w, updates) {
+            Ok(denied) => self.technology(
+                g,
+                &d,
+                &fields,
+                &mut patch,
+                identity.level,
+                &research,
+                &denied,
+            )?,
+            Err(error) => {
+                if self.changes.keys().any(|k| {
+                    k.starts_with("tech/")
+                        || matches!(k.as_str(), "TechnologyPoint" | "bossTechnologyPoint")
+                }) {
+                    return Err(error);
+                }
+                self.input(
+                    TECH,
+                    "tech/error",
+                    "テクノロジー",
+                    &format!("{error:#}"),
+                    "保護",
+                    Control::ReadOnly,
+                )?;
+            }
+        }
         self.quests(&d, &fields, &mut patch, w, player)?;
         self.appearance(&d, &fields, &mut patch)?;
         self.skin_counts(w, &d, &fields, &mut patch)?;
-        self.position(&d, &fields, &mut patch)?;
+        self.position(g, &d, &fields, &mut patch)?;
         if !self.changes.is_empty() {
             patch.resize(save, patch.delta)?;
             let after = patch.finish(&d)?;
@@ -1622,6 +1822,10 @@ impl Form<'_> {
 
 fn sync_host(w: &World, updates: &mut Updates, names: &Identity) -> Result<()> {
     let path = Path::new("LevelMeta.sav");
+    ensure!(
+        w.files.as_ref().is_some_and(|f| f.contains(path)),
+        "LevelMeta.sav を Level.sav と同じフォルダに置いてください"
+    );
     let d = w.setting_read(updates, path)?;
     let top = gvas::open(&d, "/Script/Pal.PalWorldBaseInfoSaveGame")?;
     let tag = top.get("SaveData", "StructProperty:PalWorldBaseInfoSaveData")?;
@@ -1699,11 +1903,12 @@ fn inspect_form(
         .collect();
     if !lost.is_empty() {
         form.fields.push(Setting {
+            category: None,
             section: "診断".into(),
             key: "diagnosis/containers".into(),
             name: "Level.sav にない収納先".into(),
             detail: format!(
-                "{}。ゲームは次の読込で空の収納先を作り直し、中身は戻りません",
+                "{}。ゲームは次の読み込みで空の収納先を作り直し、中身は戻りません",
                 lost.join("・")
             ),
             value: lost.len().to_string(),
@@ -1756,4 +1961,75 @@ pub(super) fn apply(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tower_tests {
+    #[test]
+    fn yaw_and_experience_boundaries() {
+        assert_eq!(yaw_degrees(1., 0.), -180);
+        for angle in [179.4_f64, 179.5, 180., -180.] {
+            let (z, w) = (angle.to_radians() / 2.).sin_cos();
+            assert!((-180..180).contains(&yaw_degrees(z, w)));
+        }
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            assert!(saved_color(invalid).is_err());
+        }
+        assert_eq!(saved_color(2.5).unwrap(), 2500);
+        assert_eq!(
+            migrate_xp(&[0, 0, 50, 200], &[0, 0, 100, 400], 2, i64::MIN),
+            50
+        );
+        assert_eq!(yaw_degrees(-1., 0.), -180);
+        assert_eq!(yaw_degrees(0., 1.), 0);
+        assert_eq!(migrate_xp(&[0, 10, 20], &[0, 10, 40], 1, i64::MIN), 10);
+    }
+    use super::*;
+    #[test]
+    fn extra_ranks_skip_paid_steps_for_both_limits_and_costs() {
+        let steps = [1, 3, 5, 8].map(|relics| tables::RankStep { relics, rate: None });
+        let prices = paid_steps(&steps, 1);
+        assert_eq!(prices.len(), 3);
+        assert_eq!(prices[0].relics, 3);
+        assert_eq!(prices[..2].iter().map(|s| s.relics).sum::<u32>(), 8);
+        assert!(paid_steps(&steps, 4).is_empty());
+        assert!(paid_steps(&steps, 100).is_empty());
+        assert_eq!(paid_steps(&steps, 0)[0].relics, 1);
+    }
+
+    #[test]
+    fn relic_balance_does_not_wrap_or_create_items() {
+        assert_eq!(remaining_relics(200, 9), Some(191));
+        assert_eq!(remaining_relics(9, 9), Some(0));
+        for cost in [-1, 10, i64::MAX] {
+            assert_eq!(remaining_relics(9, cost), None);
+        }
+    }
+    #[test]
+    fn tower_numbers_follow_the_game_enum() {
+        assert_eq!(
+            [2, 3, 4, 5].map(tower),
+            [
+                Some("ElectricBoss"),
+                Some("ForestBoss"),
+                Some("SnowBoss"),
+                Some("DesertBoss")
+            ]
+        );
+        assert_eq!(tower(0), None);
+        assert_eq!(tower(255), None);
+    }
+    #[test]
+    fn ultra_requires_a_win_for_this_tower_and_difficulty() {
+        let mut wins = HashSet::from([
+            "kingwhaleboss_normal".into(),
+            "kingwhaleboss_hard".into(),
+            "worldtreeboss_ultra".into(),
+        ]);
+        assert!(!ultra_victory("KingWhaleBoss", &wins));
+        assert!(ultra_victory("WorldTreeBoss", &wins));
+        assert!(!ultra_victory("WorldTree", &wins));
+        wins.insert("kingwhaleboss_ultra".into());
+        assert!(ultra_victory("KingWhaleBoss", &wins));
+    }
 }

@@ -3,36 +3,26 @@
 use super::*;
 
 pub(super) struct SkillList {
-    generation: Arc<()>,
-    instance: String,
-    selected: usize,
-    player: usize,
-    mode: Mode,
+    source: PalTarget,
     stats: Stats,
 }
 
 impl SkillList {
     pub(super) fn new(s: &Session, mode: Mode) -> Arc<Self> {
         Arc::new(Self {
-            generation: s.generation.clone(),
-            instance: s.pal().selection_id(),
-            selected: s.selected,
-            player: s.player,
-            mode,
+            source: PalTarget::new(s, s.selected, mode),
             stats: s.current().clone(),
         })
     }
 
-    fn current(&self, s: &Session, mode: Mode) -> bool {
-        self.selected == s.selected
-            && self.mode == mode
-            && self.player == s.player
-            && Arc::ptr_eq(&self.generation, &s.generation)
-            && self.instance == s.pal().selection_id()
+    pub(super) fn current(&self, s: &Session, mode: Mode) -> bool {
+        s.selection() == Some(self.source.id)
+            && self.source.current(s, mode)
             && s.current() == &self.stats
     }
 }
 
+#[derive(Clone)]
 pub(super) struct SkillDrag {
     pub(super) list: Arc<SkillList>,
     pub(super) field: Field,
@@ -89,6 +79,67 @@ impl Render for Preview {
 }
 
 impl Editor {
+    /// Clicking the same grip twice cancels. A destination in the same
+    /// list uses the drag path, including its checks and undo boundary.
+    pub(super) fn skill_grip(
+        &self,
+        drag: SkillDrag,
+        skill: &str,
+        t: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let picked = self
+            .interaction
+            .picked_skill
+            .as_ref()
+            .filter(|p| p.field == drag.field);
+        let (icon, label) = match picked {
+            Some(p) if p.index == drag.index => (Icon::Close, "キャンセル"),
+            Some(p) if p.index < drag.index => (Icon::ArrowDown, "移動先"),
+            Some(_) => (Icon::ArrowUp, "移動先"),
+            None => (Icon::Grip, "クリックで移動元と移動先を選択"),
+        };
+        let selected = picked.is_some_and(|p| p.index == drag.index);
+        let hint = format!(
+            "{}　{} · {}",
+            pal_edit::i18n::text(label),
+            drag.index + 1,
+            skill
+        );
+        act(
+            ("skill-pick", drag.field as usize * 4096 + drag.index),
+            cx,
+            move |e, _| {
+                if !e
+                    .data
+                    .as_ref()
+                    .is_some_and(|s| drag.list.current(s, e.mode))
+                {
+                    return;
+                }
+                if let Some(from) = e
+                    .interaction
+                    .picked_skill
+                    .take()
+                    .filter(|p| p.field == drag.field)
+                {
+                    if from.index != drag.index {
+                        e.drop_skill(&from, drag.field, Some(drag.index));
+                    }
+                } else {
+                    e.interaction.picked_skill = Some(drag.clone());
+                }
+            },
+        )
+        .size(px(24.))
+        .aria_selected(selected)
+        .aria_label(hint.clone())
+        .when(selected, |d| d.bg(rgb(t.fg)))
+        .when(!selected, |d| d.hover(move |d| d.bg(rgb(t.hover))))
+        .child(icon.view(16., if selected { t.surface } else { t.dim }))
+        .hint(t, hint)
+    }
+
     pub(super) fn skill_source(&self, body: Div, drag: SkillDrag) -> Stateful<Div> {
         let theme = self.colors;
         let kind = drag.field;
@@ -97,9 +148,11 @@ impl Editor {
             .game
             .as_ref()
             .map_or_else(|| id.clone(), |g| g.name(id, kind == Field::Passive));
+        let active = self.interaction.drag.clone();
         body.id(("skill-source", kind as usize * 4096 + drag.index))
             .cursor_move()
-            .on_drag(drag, move |_, origin, _, cx| {
+            .on_drag(drag, move |d, origin, _, cx| {
+                active.replace(Some(interaction::DragSource::Skill(d.list.clone())));
                 cx.new(|_| Preview {
                     name: name.clone(),
                     origin,
@@ -122,9 +175,16 @@ impl Editor {
                 .is_some_and(|d| d.accepts(field, to))
         })
         .drag_over::<SkillDrag>(move |style, _, _, _| {
-            style.bg(rgb(t.drop_bg)).border_color(rgb(t.border_hover))
+            style
+                .bg(rgb(t.drop_bg))
+                .border_color(rgb(t.border_hover))
+                .shadow(vec![
+                    lighting::glow(t.fg, 0.14, 7., 0.).inset(),
+                    BoxShadow::new(px(0.), px(-1.5), rgb(t.fg).into()).inset(),
+                ])
         })
         .on_drop(cx.listener(move |e, drag: &SkillDrag, _, cx| {
+            e.interaction.drag.take();
             e.drop_skill(drag, field, to);
             cx.notify();
         }))
@@ -187,6 +247,9 @@ impl Editor {
         let value = values.remove(from);
         values.insert(to, value);
         self.change(next);
+        if !self.warning && from != to {
+            self.notice = format!("{}  {} → {}", tr("位置"), from + 1, to + 1);
+        }
     }
 
     pub(super) fn scroll_skills(

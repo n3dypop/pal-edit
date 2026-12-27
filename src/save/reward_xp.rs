@@ -22,6 +22,7 @@ const INDICES: [&str; 8] = [
 pub(super) struct Experience {
     pub received: usize,
     pub unknown: bool,
+    pub missing: Vec<&'static str>,
     pub steps: Vec<usize>,
     // Entry position and row count for the first unclaimed stage in each series.
     pub next: Vec<(usize, usize)>,
@@ -260,6 +261,11 @@ impl Document<'_> {
         }
         let xp = &mut self.experience;
         let mut grants = || -> Result<String> {
+            ensure!(
+                xp.missing.is_empty(),
+                "本体の表を確認できません　{}",
+                xp.missing.join("、")
+            );
             ensure!(!xp.unknown, "本体の報酬表にないNPC受領履歴があります");
             ensure!(valid, "ボーナス経験値表の参照位置が負数です");
             ensure!(
@@ -290,8 +296,7 @@ impl Document<'_> {
                         entry.detail
                     );
                 } else {
-                    entry.control = Control::ReadOnly;
-                    entry.detail = format!("経験値表の残りが不足　{}", entry.detail);
+                    display::restrict(entry, "経験値表の残りが不足");
                 }
             }
             Ok(format!(
@@ -308,8 +313,7 @@ impl Document<'_> {
                     if matches!(s.section.as_str(), reward::SECTION | display::SECTION)
                         && !matches!(s.control, Control::ReadOnly)
                     {
-                        s.control = Control::ReadOnly;
-                        s.detail = format!("{e:#}　{}", s.detail);
+                        display::restrict(s, &format!("{e:#}"));
                     }
                 }
                 format!("受け取り不可　{e:#}")

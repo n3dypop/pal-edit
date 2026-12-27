@@ -1,4 +1,6 @@
 use super::*;
+use anyhow::bail;
+use std::collections::HashMap;
 
 const VALUES: &[(&str, &str, Kind, &str)] = &[
     ("TowerBossDefeatFlag", "塔ボス討伐", Kind::Flag, ACH),
@@ -128,9 +130,30 @@ pub(super) fn labels(g: &Game, stem: &str, header: usize) -> Option<BTreeMap<Str
     Some(result)
 }
 
+// Capture events count the first positive capture of a tribe with a
+// positive index on its canonical row. Human captures use a separate
+// branch. WorldTreeDragon is explicitly skipped even with a valid index.
+fn capture_total<'a>(
+    records: impl Iterator<Item = (&'a str, i64)>,
+    index: &HashMap<String, bool>,
+) -> Option<i32> {
+    let mut total = 0;
+    for (id, count) in records {
+        if count <= 0 || matches!(id, "human" | "worldtreedragon") {
+            continue;
+        }
+        if *index.get(id)? {
+            total += 1;
+        }
+    }
+    Some(total)
+}
+
 impl Document<'_> {
     pub(super) fn records(&mut self, f: &Fields) -> Result<()> {
         let d = self.data;
+        let mut tribe_index = HashMap::new();
+        let mut before = None;
         for (key, title) in [
             ("PredatorDefeatCount", "捕食者討伐数"),
             ("TribeCaptureCount", "捕獲した種類数"),
@@ -143,11 +166,36 @@ impl Document<'_> {
         ] {
             if let Some(t) = f.optional(key, "IntProperty")? {
                 let val = i32::from_le_bytes(t.value(d)?);
-                let mut max = COUNT;
-                if key == "TribeCaptureCount" {
-                    max = rows(d, f, "PalCaptureCount", Kind::Int)?.len() as i64;
-                }
-                if let Some(v) = self.add(ACH, key, title, key, val, number(0, max))? {
+                let control = if key == "TribeCaptureCount" {
+                    if let Ok(table) = self.game.assets.data_table("DT_PalMonsterParameter") {
+                        for (id, row) in table.rows {
+                            if let Some(index) = row.get("ZukanIndex").and_then(|v| v.number()) {
+                                tribe_index.insert(id.to_ascii_lowercase(), index > 0.);
+                            }
+                        }
+                    }
+                    let captures = rows(d, f, "PalCaptureCount", Kind::Int)?;
+                    if !captures.is_empty() && !tribe_index.is_empty() {
+                        let normalized: Vec<_> = captures
+                            .iter()
+                            .map(|r| (r.id.to_ascii_lowercase(), r.value))
+                            .collect();
+                        before = capture_total(
+                            normalized
+                                .iter()
+                                .map(|(id, n)| (id.as_str(), i64::from(*n))),
+                            &tribe_index,
+                        );
+                    }
+                    // Unknown or missing rows must never authorize a guessed total.
+                    match before {
+                        Some(n) if n != val => number(n.into(), n.into()),
+                        _ => Control::ReadOnly,
+                    }
+                } else {
+                    number(0, COUNT.max(i64::from(val)))
+                };
+                if let Some(v) = self.add(ACH, key, title, key, val, control)? {
                     self.patch
                         .replace(t.body.clone(), v.parse::<i32>()?.to_le_bytes().to_vec());
                 }
@@ -157,15 +205,45 @@ impl Document<'_> {
         self.flag(f, ACH, "bIsGameCleared", "ゲームクリア", true)?;
         let mut values = BTreeMap::new();
         let mut original = BTreeMap::new();
+        let texts = self
+            .game
+            .assets
+            .texts("DT_UI_Common_Text")
+            .unwrap_or_default();
+        let bosses = self.game.assets.boss_species().unwrap_or_default();
         for &(key, label, kind, section) in VALUES {
             for r in rows(d, f, key, kind)? {
                 let id = format!("{key}/{}", r.id);
+                let tower = if key == "TowerBossDefeatCount" {
+                    tower_win(&r.id)
+                } else {
+                    None
+                };
                 let name = match key {
                     "PalCaptureCount"
                     | "PalCaptureBonusCount"
                     | "PalButcherCount"
                     | "PaldeckUnlockFlag" => self.game.assets.character(&r.id, None),
                     "CraftItemCount" => self.game.assets.item(&r.id),
+                    "NormalBossDefeatFlag" => bosses
+                        .get(&r.id.to_ascii_lowercase())
+                        .and_then(|id| self.game.assets.character(id, None))
+                        .or_else(|| {
+                            Some(format!(
+                                "地点 {}",
+                                values.keys().filter(|(k, _)| *k == key).count() + 1
+                            ))
+                        }),
+                    "TowerBossDefeatFlag" => texts.get(&r.id.to_ascii_lowercase()).cloned(),
+                    "TowerBossDefeatCount" => tower.map(|(boss, level)| {
+                        let name = crate::save::player::tables::boss_name(&texts, boss);
+                        let level = match level {
+                            Difficulty::Normal => "通常",
+                            Difficulty::Ultra => "覇",
+                            Difficulty::Hard => "高難易度",
+                        };
+                        format!("{name}（{level}）")
+                    }),
                     "RelicPossessNumMap" => {
                         let kind = r.id.trim_start_matches("EPalRelicType::");
                         crate::save::player::tables::RELICS
@@ -195,21 +273,29 @@ impl Document<'_> {
                         | "TowerBossDefeatFlag"
                         | "PaldeckUnlockFlag"
                 );
-                let detail = if protected {
+                let unknown_tower = key == "TowerBossDefeatCount" && tower.is_none();
+                // Normal and Ultra victories are used as unlock conditions.
+                let standard_tower = self.mode == Mode::Normal
+                    && matches!(tower, Some((_, Difficulty::Normal | Difficulty::Ultra)));
+                let detail = if standard_tower {
+                    "討伐済みかどうかを変えるには Extended mode が必要です".to_owned()
+                } else if protected {
                     format!("{}　NPCの進行・贈り物の二重受領を防ぐため保護", r.id)
                 } else if restricted {
                     format!("{}　Extended mode 専用", r.id)
                 } else {
-                    r.id.clone()
+                    String::new()
                 };
                 let max = match key {
                     "PalCaptureBonusCount" => 12,
                     "RelicPossessNumMap" => 9999,
                     "SpecificBossDefeatFlag" => 1,
-                    _ => COUNT,
+                    _ => COUNT.max(i64::from(r.value)),
                 };
-                let ctl = if protected {
+                let ctl = if protected || unknown_tower || standard_tower && r.value <= 0 {
                     Control::ReadOnly
+                } else if standard_tower {
+                    number(1, max)
                 } else if kind.is_bool() {
                     Control::Toggle
                 } else {
@@ -245,6 +331,30 @@ impl Document<'_> {
             }
         }
         let get = |k: &'static str, id: &str| values.get(&(k, id.to_lowercase())).copied();
+        if original
+            .keys()
+            .any(|(key, _)| matches!(*key, "PalCaptureCount" | "PalCaptureBonusCount"))
+            && let Some(tag) = f.optional("TribeCaptureCount", "IntProperty")?
+        {
+            let saved = i32::from_le_bytes(tag.value(d)?);
+            let after = capture_total(
+                values.iter().filter_map(|((k, id), n)| {
+                    (*k == "PalCaptureCount").then_some((id.as_str(), *n))
+                }),
+                &tribe_index,
+            );
+            let (Some(old), Some(new)) = (before, after) else {
+                bail!("捕獲した種類数を確認できません");
+            };
+            ensure!(
+                saved == old,
+                "個別の捕獲記録と捕獲した種類数が一致しません　{saved} / {old}"
+            );
+            if old != new {
+                self.patch
+                    .replace(tag.body.clone(), new.to_le_bytes().to_vec());
+            }
+        }
         if self.mode == Mode::Normal {
             for &(key, ref id) in original.keys() {
                 if matches!(key, "PalCaptureBonusCount" | "PalCaptureCount") {
@@ -299,7 +409,7 @@ impl Document<'_> {
                 MAP,
                 &format!("{key}/{id}"),
                 format!("エリア発見・{label}"),
-                id.clone(),
+                String::new(),
                 entry.value,
                 Control::Toggle,
             )?
@@ -386,12 +496,24 @@ impl Document<'_> {
                 let el = r.fields()?;
                 let kind = el.get("Type", "EnumProperty:EPalRelicType")?.text(d)?;
                 let name = kind.trim_start_matches("EPalRelicType::");
+                let title = crate::save::player::tables::RELICS
+                    .iter()
+                    .position(|s| *s == name)
+                    .map(|i| {
+                        let item = crate::save::player::tables::relic_item(i);
+                        let label = crate::save::player::tables::RELIC_SKILLS[i];
+                        self.game
+                            .assets
+                            .item(&item)
+                            .map_or_else(|| label.to_owned(), |v| format!("{v}（{label}）"))
+                    })
+                    .unwrap_or_else(|| name.to_string());
                 for entry in rows(d, &el, "Flags", Kind::Flag)? {
                     let detail = format!("{}　Extended mode 専用", entry.id);
                     if let Some(v) = self.add(
                         STATS,
                         &format!("relic/{kind}/{}", entry.id),
-                        format!("レリック取得・{name}"),
+                        format!("レリック取得・{title}"),
                         detail,
                         entry.value,
                         self.gated(true, Control::Toggle),
@@ -416,6 +538,36 @@ impl Document<'_> {
 // Cross-check tower records before committing. Do not manufacture
 // previously unknown towers, or clear history used by a later mission.
 pub(super) type RecordValues = BTreeMap<(&'static str, String), i64>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Difficulty {
+    Normal,
+    Hard,
+    Ultra,
+}
+
+fn tower_win(id: &str) -> Option<(&str, Difficulty)> {
+    let (stem, suffix) = id.rsplit_once('_')?;
+    let difficulty = if suffix.eq_ignore_ascii_case("normal") {
+        Difficulty::Normal
+    } else if suffix.eq_ignore_ascii_case("hard") {
+        Difficulty::Hard
+    } else if suffix.eq_ignore_ascii_case("ultra") {
+        Difficulty::Ultra
+    } else {
+        return None;
+    };
+    (!stem.is_empty()).then_some((stem, difficulty))
+}
+
+fn check_tower_wins(normal: i64, hard: i64, ultra: i64) -> Result<()> {
+    ensure!(
+        normal > 0 || (hard == 0 && ultra == 0),
+        "高難易度の勝利記録には通常の塔の討伐が必要です"
+    );
+    Ok(())
+}
+
 impl Document<'_> {
     fn tower_progress(
         &mut self,
@@ -429,9 +581,7 @@ impl Document<'_> {
         for (key, id) in changed.keys() {
             let stem = match *key {
                 FLAG => id.strip_prefix("boss_battle_name_"),
-                WINS => id
-                    .strip_suffix("_normal")
-                    .or_else(|| id.strip_suffix("_hard")),
+                WINS => tower_win(id).map(|(stem, _)| stem),
                 _ => continue,
             }
             .context("塔の討伐記録の形式を確認できません")?;
@@ -446,6 +596,7 @@ impl Document<'_> {
             let flag = (FLAG, format!("boss_battle_name_{stem}"));
             let normal = (WINS, format!("{stem}_normal"));
             let hard = (WINS, format!("{stem}_hard"));
+            let ultra = (WINS, format!("{stem}_ultra"));
             let cleared = *values
                 .get(&flag)
                 .context("塔の討伐フラグが見つかりません")?
@@ -454,6 +605,7 @@ impl Document<'_> {
                 .get(&normal)
                 .context("通常の塔の討伐記録がありません")?;
             let h = values.get(&hard).copied().unwrap_or(0);
+            let u = values.get(&ultra).copied().unwrap_or(0);
             let explicit = changed.contains_key(&flag);
             if explicit && cleared != (n > 0) {
                 ensure!(
@@ -478,8 +630,8 @@ impl Document<'_> {
                     .context("塔の参照がありません")?;
                 self.patch.replace(e.span.clone(), vec![u8::from(n > 0)]);
             }
+            check_tower_wins(n, h, u)?;
             if n == 0 {
-                ensure!(h == 0, "高難易度の勝利記録には通常の塔の討伐が必要です");
                 ensure!(
                     !super::super::player::tower_in_use(self.data, stem)?,
                     "この討伐記録は進行済みのメイン・加入クエストと関連しています"
@@ -487,5 +639,57 @@ impl Document<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn tower_ids_share_one_case_insensitive_difficulty_parser() {
+        assert_eq!(
+            tower_win("KingWhaleBoss_UlTrA"),
+            Some(("KingWhaleBoss", Difficulty::Ultra))
+        );
+        assert_eq!(
+            tower_win("tower_name_hard"),
+            Some(("tower_name", Difficulty::Hard))
+        );
+        assert_eq!(tower_win("boss_NORMAL"), Some(("boss", Difficulty::Normal)));
+        assert_eq!(tower_win("tower_other"), None);
+        assert_eq!(tower_win("_Ultra"), None);
+    }
+
+    #[test]
+    fn neither_hard_nor_ultra_can_survive_a_normal_reset() {
+        assert!(check_tower_wins(1, 0, 2).is_ok());
+        assert!(check_tower_wins(1, 1, 0).is_ok());
+        assert!(check_tower_wins(0, 0, 1).is_err());
+        assert!(check_tower_wins(0, 1, 0).is_err());
+        assert!(check_tower_wins(0, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn counts_first_captures_by_canonical_index_not_bonus_or_dex_flags() {
+        let index = HashMap::from([
+            ("a".into(), true),
+            ("a_ice".into(), true),
+            ("variant".into(), false),
+            ("worldtreedragon".into(), true),
+        ]);
+        let rows = [
+            ("a", 7),
+            ("a_ice", 1),
+            ("variant", 2),
+            ("human", 1),
+            ("worldtreedragon", 2),
+        ];
+        assert_eq!(capture_total(rows.into_iter(), &index), Some(2));
+        assert_eq!(
+            capture_total([("a", 0), ("a_ice", 1)].into_iter(), &index),
+            Some(1)
+        );
+        assert_eq!(capture_total([("unknown", 1)].into_iter(), &index), None);
     }
 }

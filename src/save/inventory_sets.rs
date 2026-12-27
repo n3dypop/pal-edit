@@ -2,7 +2,7 @@
 //! The preview owns the verified output so a changed JSON file cannot alter
 //! the operation between review and confirmation.
 use super::*;
-use crate::gate::SUPPORTED_GAME;
+use crate::gate::accepts;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
@@ -36,6 +36,10 @@ pub fn check_stacks(stacks: &[Stack]) -> Result<()> {
     let mut seen = HashSet::new();
     for s in stacks {
         ensure!(
+            s.count > 0 && !s.id.trim().is_empty(),
+            "セットに品目名のない枠または数量 0 の枠があります"
+        );
+        ensure!(
             (1..=SLOTS).contains(&s.slot) && seen.insert(s.slot),
             "セットの枠番号が不正または重複しています"
         );
@@ -66,7 +70,7 @@ impl Set {
         ensure!(data.len() as u64 <= BYTES, "所持品セットが大きすぎます");
         let set: Self = serde_json::from_slice(&data).context("所持品セットの形式が不正です")?;
         ensure!(
-            set.schema == 1 && set.game == SUPPORTED_GAME,
+            set.schema == 1 && accepts(&set.game),
             "セットの形式またはゲーム版が一致しません"
         );
         check_stacks(&set.stacks)?;
@@ -78,6 +82,7 @@ pub struct ItemSetPlan {
     pub title: String,
     pub changes: Changes,
     pub rows: Vec<(u32, String, String, bool)>,
+    pub icons: std::collections::HashMap<u32, (Option<String>, String)>,
     pub shared: bool,
     updated: World,
 }
@@ -158,7 +163,7 @@ impl<'a> Stock<'a> {
         for row in stacks {
             let item = catalog
                 .get(&row.id.to_ascii_lowercase())
-                .with_context(|| format!("セットの{}番に未知の品があります", row.slot))?;
+                .with_context(|| format!("セット内の {} 番の枠に未知の品があります", row.slot))?;
             ensure!(
                 item.id == row.id
                     && self.bag.allowed(item, mode)
@@ -232,28 +237,6 @@ impl World {
         Ok((d, inv))
     }
 
-    /// Save only verified, ordinary stacks from one player or guild container.
-    /// Returns the number saved and the number of occupied slots left out.
-    pub fn save_item_set(
-        &self,
-        player: usize,
-        g: &Game,
-        mode: Mode,
-        key: &str,
-        path: &Path,
-    ) -> Result<(usize, usize)> {
-        let (stacks, omitted) = self.item_set_stacks(player, g, mode, key)?;
-        let n = stacks.len();
-        let data = serde_json::to_vec_pretty(&Set {
-            schema: 1,
-            game: SUPPORTED_GAME.into(),
-            stacks,
-        })?;
-        ensure!(data.len() as u64 <= BYTES, "所持品セットが大きすぎます");
-        crate::write_json(path, &data)?;
-        Ok((n, omitted))
-    }
-
     /// The verified, ordinary stacks of one container, as a set keeps
     /// them, and the number of occupied slots left out.
     pub fn item_set_stacks(
@@ -281,22 +264,7 @@ impl World {
         Ok((stacks, omitted))
     }
 
-    /// Resolve the target from the active player. Never trust a container
-    /// address supplied by the preset or update a second container.
-    pub fn preview_item_set(
-        &self,
-        player: usize,
-        g: &Game,
-        mode: Mode,
-        key: &str,
-        path: &Path,
-        positioned: bool,
-    ) -> Result<Option<ItemSetPlan>> {
-        let set = Set::read(path)?;
-        self.preview_item_stacks(player, g, mode, key, &set.stacks, positioned)
-    }
-
-    /// The same check for stacks kept by the editor.
+    /// Resolve the target from the active player and verify the preset.
     pub fn preview_item_stacks(
         &self,
         player: usize,
@@ -313,6 +281,7 @@ impl World {
         let stock = Stock::inspect(&inv, bag, &d, &catalog, mode);
         let mut local = Changes::new();
         let mut rows = Vec::new();
+        let mut icons = std::collections::HashMap::new();
         for (i, (item, count)) in stock.assignments(stacks, &catalog, mode, positioned)? {
             let old = stock.editable.get(&i).copied();
             if old.is_some_and(|(v, n)| v.id == item.id && n == count) {
@@ -320,8 +289,9 @@ impl World {
             }
             let changed = old.is_none_or(|(v, _)| v.id != item.id);
             let reduction = old.is_some_and(|(_, n)| changed || count < n);
-            let label = |v: &Item, n: u32| format!("{}　{} 個　({})", v.label, n, v.id);
+            let label = |v: &Item, n: u32| format!("{}　{} 個", v.label, n);
             let before = old.map_or_else(|| "空き枠".to_string(), |(v, n)| label(v, n));
+            icons.insert(i + 1, (old.map(|(v, _)| v.id.clone()), item.id.clone()));
             rows.push((i + 1, before, label(item, count), reduction));
             if changed {
                 local.insert(format!("{key}/{i}/item"), item.id.clone());
@@ -363,8 +333,30 @@ impl World {
             title,
             changes,
             rows,
+            icons,
             shared,
             updated,
         }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sets_require_nonempty_positive_stacks() {
+    for (id, count, valid) in [
+        ("", 1, false),
+        ("   ", 1, false),
+        ("Wood", 0, false),
+        ("Wood", 1, true),
+    ] {
+        assert_eq!(
+            check_stacks(&[Stack {
+                slot: 1,
+                id: id.to_owned(),
+                count
+            }])
+            .is_ok(),
+            valid
+        );
     }
 }

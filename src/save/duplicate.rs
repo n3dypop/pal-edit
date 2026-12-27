@@ -57,12 +57,7 @@ pub(super) fn guilds(d: &[u8], world: &Fields) -> Result<Vec<Group>> {
 }
 
 impl Routes {
-    pub fn read(
-        d: &[u8],
-        world: &Fields,
-        caps: HashMap<Guid, u32>,
-        slots: HashMap<(Guid, u32), Guid>,
-    ) -> Result<Self> {
+    pub fn read(d: &[u8], world: &Fields) -> Result<Self> {
         let mut members = HashMap::new();
         for group in guilds(d, world)? {
             for i in 0..group.count {
@@ -78,8 +73,7 @@ impl Routes {
         Ok(Self {
             members,
             permissions: super::guild_transfer::access(d, world).unwrap_or_default(),
-            caps,
-            slots,
+            ..Self::default()
         })
     }
     pub fn same_members(&self, other: &Self) -> bool {
@@ -457,6 +451,33 @@ impl World {
     }
 }
 
+pub(super) fn slot_row(index: u32, uid: Guid, iid: Guid, version: &[u8]) -> Vec<u8> {
+    let mut data = tag_bytes("SlotIndex", "IntProperty", &index.to_le_bytes());
+    let mut raw = 38u32.to_le_bytes().to_vec();
+    raw.extend(uid);
+    raw.extend(iid);
+    raw.extend([0; 6]);
+    data.extend(tag_bytes("RawData", RAW, &raw));
+    data.extend(version);
+    data.extend(b"\x05\0\0\0None\0");
+    data
+}
+
+pub(super) fn initial_slots(mut entries: Vec<(u32, Guid, Guid)>, version: &[u8]) -> Vec<u8> {
+    entries.sort_by_key(|v| v.0);
+    let mut payload = (entries.len() as u32).to_le_bytes().to_vec();
+    let mut body = Vec::new();
+    for (slot, owner, instance) in entries {
+        body.extend(slot_row(slot, owner, instance, version));
+    }
+    payload.extend(tag_bytes(
+        "Slots",
+        "StructProperty:PalCharacterSlotSaveData",
+        &body,
+    ));
+    tag_bytes("Slots", "ArrayProperty:StructProperty", &payload)
+}
+
 fn write_slots(
     d: &[u8],
     world: &Fields,
@@ -469,6 +490,7 @@ fn write_slots(
     // Reuse the version descriptor from this save, never another slot's flags.
     let mut version = None;
     let mut targets = Vec::new();
+    let mut missing = vec![];
     for _ in 0..n {
         let id = r.fields()?.guid(d, "ID")?;
         let mut fields = r.fields()?;
@@ -476,6 +498,9 @@ fn write_slots(
             continue;
         }
         let Some(tag) = fields.map.remove("Slots") else {
+            if let Some(entries) = boxes.remove(&id) {
+                missing.push((fields.terminator, entries));
+            }
             continue;
         };
         if version.is_some() && !boxes.contains_key(&id) {
@@ -505,19 +530,15 @@ fn write_slots(
     r.done()?;
     ensure!(boxes.is_empty(), "ボックスが見つかりません");
     let version = version.context("スロットのバージョン情報がありません")?;
+    for (pos, entries) in missing {
+        batch.replace(pos..pos, initial_slots(entries, version));
+    }
     for (outer, inner, indices, mut entries) in targets {
         let before = batch.delta;
         entries.sort_by_key(|v| v.0);
         batch.length(outer.body.start, indices.len(), entries.len() as isize)?;
         for (index, uid, iid) in entries {
-            let mut data = tag_bytes("SlotIndex", "IntProperty", &index.to_le_bytes());
-            let mut raw = 38u32.to_le_bytes().to_vec();
-            raw.extend(uid);
-            raw.extend(iid);
-            raw.extend([0; 6]);
-            data.extend(tag_bytes("RawData", RAW, &raw));
-            data.extend(version);
-            data.extend(b"\x05\0\0\0None\0");
+            let data = slot_row(index, uid, iid, version);
             let pos = indices
                 .iter()
                 .find(|(i, _)| *i > index)

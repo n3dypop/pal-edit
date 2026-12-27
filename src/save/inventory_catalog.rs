@@ -19,6 +19,7 @@ pub(super) struct Item {
     pub class: Class,
     pub category: u8,
     pub subtype: u8,
+    sort_id: i32,
     pub max: u32,
     pub durability: u32,
     pub extra_slots: Option<f32>,
@@ -30,6 +31,10 @@ pub(super) struct Item {
 pub(super) type Catalog = BTreeMap<String, Item>;
 
 impl Item {
+    pub(super) fn order(&self) -> (u8, u8, i32) {
+        (self.category, self.subtype, self.sort_id)
+    }
+
     pub fn enabled(&self, mode: Mode) -> bool {
         !super::super::egg::reserved(&self.id)
             && !self.redirected
@@ -65,6 +70,37 @@ fn key(names: &[String], data: &[u8]) -> Result<String> {
     })
 }
 
+fn arena_reward(g: &Game, id: &str) -> bool {
+    // Only the verified exception in this build. Test and redirected
+    // items must not become available just because a table mentions them.
+    id == "Blueprint_Launcher_Meteor_5"
+        && g.assets
+            .data_table("DT_ArenaSoloRewardTable")
+            .is_ok_and(|table| {
+                table
+                    .row("Platinum")
+                    .is_some_and(|row| has_first_clear_reward(row, id))
+            })
+}
+
+fn has_first_clear_reward(row: &crate::assets::datatable::Value, id: &str) -> bool {
+    row.get("FirstClearReward").is_some_and(|list| {
+        list.list().iter().any(|reward| {
+            reward
+                .get("ItemName")
+                .and_then(|name| name.get("Key"))
+                .and_then(|key| key.text())
+                == Some(id)
+                && ["Rate", "Min", "Max"].iter().all(|key| {
+                    reward
+                        .get(key)
+                        .and_then(|v| v.number())
+                        .is_some_and(|v| v > 0.)
+                })
+        })
+    })
+}
+
 pub(super) fn read(g: &Game) -> Result<Catalog> {
     let (names, b) = g.assets.table("DT_ItemDataTable")?;
     ensure!(
@@ -87,16 +123,13 @@ pub(super) fn read(g: &Game) -> Result<Catalog> {
     // Old IDs the game rewrites to their successor when it loads a save.
     let redirected: std::collections::HashSet<String> = g
         .assets
-        .decode_table("DT_PalStaticItemIdRedirectData")
-        .map(|t| {
-            t.rows
-                .iter()
-                .flat_map(|(_, r)| r.get("SourceItemIds").map(|v| v.list()).unwrap_or_default())
-                .filter_map(|v| v.get("Key").and_then(|k| k.text()))
-                .map(str::to_ascii_lowercase)
-                .collect()
-        })
-        .unwrap_or_default();
+        .data_table("DT_PalStaticItemIdRedirectData")?
+        .rows
+        .iter()
+        .flat_map(|(_, r)| r.get("SourceItemIds").map(|v| v.list()).unwrap_or_default())
+        .filter_map(|v| v.get("Key").and_then(|k| k.text()))
+        .map(str::to_ascii_lowercase)
+        .collect();
     let mut out = Catalog::new();
     for (i, &start) in starts.iter().enumerate() {
         let row = &body[start..starts.get(i + 1).copied().unwrap_or(body.len())];
@@ -146,7 +179,7 @@ pub(super) fn read(g: &Game) -> Result<Catalog> {
         );
         let label = g.assets.item(&id).unwrap_or_else(|| id.clone());
         let old = redirected.contains(&id.to_ascii_lowercase());
-        let legal = data[15] == [1]
+        let legal = (data[15] == [1] || arena_reward(g, &id))
             && id.strip_prefix("SkillCard_").is_none_or(|suffix| {
                 g.learn
                     .obtainable_fruits
@@ -163,6 +196,9 @@ pub(super) fn read(g: &Game) -> Result<Catalog> {
                     class,
                     category,
                     subtype,
+                    sort_id: data[10]
+                        .first_chunk::<4>()
+                        .map_or(0, |v| i32::from_le_bytes(*v)),
                     max,
                     durability,
                     extra_slots: data[52].first_chunk::<4>().map(|b| f32::from_le_bytes(*b)),
@@ -175,4 +211,31 @@ pub(super) fn read(g: &Game) -> Result<Catalog> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod reward_tests {
+    use super::*;
+    use crate::assets::datatable::Value::*;
+    #[test]
+    fn first_clear_reward_needs_a_positive_rate_and_quantity() {
+        let row = |rate, min| {
+            Fields(vec![(
+                "FirstClearReward".into(),
+                List(vec![Fields(vec![
+                    (
+                        "ItemName".into(),
+                        Fields(vec![("Key".into(), Text("recipe".into()))]),
+                    ),
+                    ("Rate".into(), Int(rate)),
+                    ("Min".into(), Int(min)),
+                    ("Max".into(), Int(1)),
+                ])]),
+            )])
+        };
+        assert!(has_first_clear_reward(&row(1, 1), "recipe"));
+        assert!(!has_first_clear_reward(&row(0, 1), "recipe"));
+        assert!(!has_first_clear_reward(&row(1, 0), "recipe"));
+        assert!(!has_first_clear_reward(&row(1, 1), "test"));
+    }
 }

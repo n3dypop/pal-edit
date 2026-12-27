@@ -162,7 +162,8 @@ fn flow_links(names: &[String], d: &[u8], quest: &str, first: bool) -> bool {
 }
 
 pub(super) fn areas(g: &Game) -> Result<Vec<Area>> {
-    let groups = requests(g).context("パルの提示条件と報酬が本体の 2 つの表で一致しません")?;
+    let groups =
+        requests(g).context("パルの提示条件と報酬を照合できません　DT_PalDisplayNPCData")?;
     let root = "/Game/Pal/Blueprint/FlowGraph/NPCTalkFlow";
     let (keys, _) = g
         .assets

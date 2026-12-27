@@ -58,7 +58,7 @@ impl Editor {
             }
             Ok(ShopPage{sellers,active,pictures})
         },|e,page|{
-            e.panel=Panel::Shops(Box::new(page));
+            e.filter.clear();e.panel=Panel::Shops(Box::new(page));
             e.notice="本体の販売候補を表示しています。入荷状況や購入済みの数はゲーム内で確認してください".into();
         });
     }
@@ -76,10 +76,29 @@ impl Editor {
             .min_h_0()
             .scroll_y("shop-list")
             .gap_1();
-        for (index, seller) in page.sellers.iter().enumerate() {
+        let query = roster_ui::fold(self.filter.text.trim());
+        let hit = |name: &str, id: &str| {
+            query.is_empty()
+                || roster_ui::fold(name).contains(&query)
+                || roster_ui::fold(id).contains(&query)
+        };
+        let hits = page
+            .sellers
+            .iter()
+            .enumerate()
+            .filter(|(_, seller)| {
+                seller.stock.products.iter().any(|p| hit(&p.name, &p.id)) || query.is_empty()
+            })
+            .collect::<Vec<_>>();
+        let active_seller = hits
+            .iter()
+            .find(|(i, _)| *i == page.active)
+            .or_else(|| hits.first())
+            .copied();
+        for &(index, seller) in &hits {
             let i = seller.pal;
             let p = &s.world.pals[i];
-            let active = index == page.active;
+            let active = Some(index) == active_seller.map(|(i, _)| i);
             list = list.child(
                 act(("seller", index), cx, move |e, _| {
                     if let Panel::Shops(page) = &mut e.panel {
@@ -132,10 +151,16 @@ impl Editor {
                 row()
                     .gap_2()
                     .child(bold("商人", 16., t.fg))
-                    .child(t.badge(format!("{} 体", page.sellers.len()), t.dim)),
+                    .child(t.badge(format!("{} 体", hits.len()), t.dim)),
             )
+            .child(self.filter.view(window, t, false, "名前・ID で検索", cx))
             .child(list);
-        let seller = &page.sellers[page.active];
+        let Some((_, seller)) = active_seller else {
+            return row()
+                .flex_1()
+                .child(left.h_full())
+                .child(note("該当する個体がありません", t.dim));
+        };
         let i = seller.pal;
         let p = &s.world.pals[i];
         let stock = &seller.stock;
@@ -191,6 +216,8 @@ impl Editor {
             ));
         let mut cards = col()
             .id(("shop-grid", i))
+            .role(Role::List)
+            .aria_label(tr(label))
             .flex_1()
             .min_h_0()
             .scroll_y(("shop-grid", i))
@@ -201,7 +228,12 @@ impl Editor {
         } else {
             3
         };
-        for chunk in stock.products.chunks(columns) {
+        let products = stock
+            .products
+            .iter()
+            .filter(|p| hit(&p.name, &p.id))
+            .collect::<Vec<_>>();
+        for chunk in products.chunks(columns) {
             let mut line = row().flex_none().gap_2();
             for item in chunk {
                 let pal = matches!(stock.kind, Kind::Pals { .. });
@@ -224,7 +256,11 @@ impl Editor {
                             .when(pal, |p| p.rounded_full()),
                     );
                 } else {
-                    art = art.child(txt("—", 16., t.dim));
+                    art = art.child(if let Some(pic) = self.unknown_pic(30.) {
+                        pic.into_any_element()
+                    } else {
+                        txt("?", 16., t.dim).into_any_element()
+                    });
                 }
                 // The amount sits on the picture, as in the game guide.
                 let art = div()
@@ -253,7 +289,15 @@ impl Editor {
                         },
                         Some(cost),
                     ) => format!("{cost} {currency}"),
-                    _ => item.id.clone(),
+                    (Kind::Items { currency: None }, Some(cost)) => format!("{cost} 金貨"),
+                    (
+                        Kind::Pals {
+                            min_level,
+                            max_level,
+                        },
+                        _,
+                    ) => format!("Lv.{min_level}〜{max_level}"),
+                    _ => "価格不明".into(),
                 };
                 let speech = if item.amount > 1 {
                     format!("{} {} 個　{subtitle}", item.name, item.amount)
@@ -280,7 +324,7 @@ impl Editor {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(note(name, t.fg).text_size(px(13.)))
+                                .child(note(name, t.fg).text_size(font_px(13.)))
                                 .child(txt(subtitle, 11., t.dim).truncate()),
                         ),
                 );
@@ -309,7 +353,7 @@ impl Editor {
                             .gap_2()
                             .flex_none()
                             .child(bold(label, 16., t.fg))
-                            .child(t.badge(format!("{} 件", stock.products.len()), t.dim))
+                            .child(t.badge(format!("{} 件", products.len()), t.dim))
                             .child(gap())
                             .child(txt(unit, 13., t.dim)),
                     )

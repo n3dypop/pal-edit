@@ -2,11 +2,8 @@
 //! materials to a product, bars and work levels. Every graphic carries the
 //! line's full text as its accessible name, and colour is never the only cue.
 use super::*;
-use pal_edit::dex::{Cue, Ink, Line, Point, Tile, Visual, fmt_num};
+use pal_edit::dex::{Cue, Ink, Line, Point, Tile, Visual};
 use skill_ui::SkillHint;
-
-/// Tiles inside a line are numbered from here, apart from line tiles.
-const SUB: usize = 1 << 24;
 
 /// Where a click on a linked graphic leads.
 #[derive(Clone, Copy, PartialEq)]
@@ -51,7 +48,7 @@ impl Editor {
         if let Some(p) = self.dex_pics.get(key) {
             return Some(p.clone());
         }
-        if !self.dex_pending.contains(key) {
+        if !self.dex_pending.contains(key) && !self.dex_missing.contains(key) {
             self.dex_wanted.borrow_mut().insert(key.to_owned());
         }
         None
@@ -68,6 +65,7 @@ impl Editor {
             return;
         }
         self.dex_pending.extend(wanted.iter().cloned());
+        let generation = self.dex_generation;
         cx.spawn(async move |this, cx| {
             // Small batches, so the first icons appear while the rest decode.
             for chunk in wanted.chunks(12) {
@@ -78,9 +76,13 @@ impl Editor {
                     .spawn(async move { decode_pics(&g, &asked) })
                     .await;
                 let alive = settle(&this, cx, |e, cx| {
+                    if e.dex_generation != generation {
+                        return false;
+                    }
                     let found: std::collections::HashSet<&String> =
                         done.iter().map(|(k, _)| k).collect();
                     for k in &chunk {
+                        e.dex_pending.remove(k);
                         if !found.contains(k) {
                             e.dex_missing.insert(k.clone());
                         }
@@ -89,9 +91,10 @@ impl Editor {
                         e.dex_pics.insert(k, image_source(pixels));
                     }
                     cx.notify();
+                    true
                 })
                 .await;
-                if alive.is_none() {
+                if alive != Some(true) {
                     break;
                 }
             }
@@ -107,6 +110,8 @@ impl Editor {
         match icon {
             Some(DexIcon::Pal(id)) => format!("pal:{id}"),
             Some(DexIcon::Item(id)) => format!("item:{id}"),
+            None if cat == Cat::Item => format!("item:{id}"),
+            None if cat == Cat::Build => format!("build:{id}"),
             Some(DexIcon::Build(id)) => format!("build:{id}"),
             Some(DexIcon::Art(id)) => format!("art:{id}"),
             _ => String::new(),
@@ -146,7 +151,7 @@ impl Editor {
                         if *passive {
                             let rank = lines
                                 .clone()
-                                .find(|l| l.label == "ランク")?
+                                .find(|l| l.role == pal_edit::dex::LineRole::Rank)?
                                 .value
                                 .trim()
                                 .parse::<i8>()
@@ -212,12 +217,18 @@ impl Editor {
                         .object_fit(ObjectFit::Contain)
                         .size(px(size - 4.)),
                 ),
-            None if matches!(cat, Cat::Pal | Cat::Other | Cat::Item) && {
+            None if matches!(
+                cat,
+                Cat::Pal | Cat::Other | Cat::Item | Cat::Build | Cat::Tech | Cat::Topic
+            ) && {
                 let key = Self::dex_key(dex, cat, id);
                 key.is_empty() || self.dex_missing.contains(&key)
             } =>
             {
                 // The game has no art for it: its own "?" picture.
+                if t.fg == Palette::light().fg {
+                    return frame.child(bold("?", size * 0.55, t.fg));
+                }
                 match self.unknown_pic(size * 0.72) {
                     Some(pic) => frame.child(pic),
                     None => frame.child(Icon::Account.view((size * 0.42).clamp(14., 20.), t.dim)),
@@ -225,13 +236,14 @@ impl Editor {
             }
             None => {
                 let glyph = match cat {
-                    Cat::Pal | Cat::Other => Icon::Account,
-                    Cat::Item => Icon::Archive,
-                    Cat::Tech => Icon::LightningBolt,
-                    Cat::Research => Icon::Target,
-                    Cat::Build => Icon::Tools,
+                    Cat::Pal | Cat::Other => Icon::Pal,
+                    Cat::Item => Icon::Bag,
+                    Cat::Tech => Icon::Technology,
+                    Cat::Research => Icon::Research,
+                    Cat::Build => Icon::Build,
                     Cat::Topic => Icon::InfoCircle,
-                    Cat::Active | Cat::Passive => Icon::Star,
+                    Cat::Active => Icon::Skill,
+                    Cat::Passive => Icon::Passive,
                 };
                 frame.child(glyph.view((size * 0.42).clamp(14., 20.), t.dim))
             }
@@ -255,50 +267,26 @@ impl Editor {
         &self,
         dex: &Dex,
         tile: &Tile,
-        n: usize,
+        pos: (usize, usize),
         nav: Nav,
         s: Scale,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.colors;
-        // An entry the game gives no name still has its ID to be heard by.
-        let mut speech = if tile.name.is_empty() {
-            tile.id.clone()
-        } else {
-            tile.name.clone()
-        };
-        if let Some(b) = &tile.badge {
-            speech.push_str(&format!("、{b}"));
-        }
-        if let Some(r) = tile.rate {
-            speech.push_str(&format!("、確率 {}%", fmt_num(r)));
-        }
-        let mut art = div()
-            .relative()
-            .child(self.dex_art(dex, tile.cat, &tile.id, s.icon));
-        if let Some(b) = &tile.badge {
-            art = art.child(
-                div()
-                    .absolute()
-                    .bottom(px(-3.))
-                    .right(px(-6.))
-                    .px(px(5.))
-                    .rounded(px(8.))
-                    .bg(rgb(t.fg))
-                    .border_1()
-                    .border_color(rgb(t.surface))
-                    .child(txt(b.clone(), s.text - 0.5, t.surface).font_family("Geist Mono")),
-            );
-        }
+        let speech = format!("{}　{}", tile.context, tile.caption());
         let mut body = col()
             .items_center()
             .gap(px(3.))
             .w(px(s.tile))
-            .child(art)
+            .child(self.dex_art(dex, tile.cat, &tile.id, s.icon))
+            .when_some(tile.badge.clone(), |d, label| {
+                d.child(note(label, t.dim).max_w(px(s.tile)).text_center())
+            })
             .child(
                 txt(tile.name.clone(), s.text, t.fg)
-                    .max_w(px(s.tile))
-                    .truncate(),
+                    .w_full()
+                    .whitespace_normal()
+                    .text_center(),
             );
         if let Some(r) = tile.rate {
             body = body.child(
@@ -306,11 +294,21 @@ impl Editor {
                     .gap_1()
                     .w(px(s.tile - 8.))
                     .child(meter(t, r / 100., 4.).flex_1())
-                    .child(txt(format!("{}%", fmt_num(r)), s.text - 1., t.dim)),
+                    .child(txt(pal_edit::dex::percent(r), s.text - 1., t.dim)),
             );
         }
         let (cat, id) = (tile.cat, tile.id.clone());
-        act(("dex-tile", n), cx, Self::dex_open(nav, cat, id))
+        let name = SharedString::from(format!("dex-tile-{}-{}", pos.0, pos.1));
+        if dex.resolve(cat, &id).is_none() {
+            return div()
+                .id(name)
+                .role(Role::Image)
+                .aria_label(tr(speech.clone()))
+                .hint(t, speech)
+                .p_1()
+                .child(body);
+        }
+        act(name, cx, Self::dex_open(nav, cat, id))
             .p_1()
             .rounded(px(8.))
             .hover(move |d| d.bg(rgb(t.hover)))
@@ -326,6 +324,7 @@ impl Editor {
         &self,
         dex: &Dex,
         id: &str,
+        relation: Option<&'static str>,
         male: Option<bool>,
         mark: Option<(Icon, &'static str)>,
         strong: bool,
@@ -359,8 +358,6 @@ impl Editor {
                 .top(px(-2.))
                 .right(px(-4.))
                 .size(px(18.))
-                .rounded_full()
-                .bg(rgb(t.surface))
                 .flex()
                 .items_center()
                 .justify_center();
@@ -376,12 +373,10 @@ impl Editor {
                     .bottom(px(-2.))
                     .right(px(-4.))
                     .size(px(18.))
-                    .rounded_full()
-                    .bg(rgb(t.fg))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon.view(12., t.surface)),
+                    .child(icon.view(15., t.fg)),
             );
         }
         let id = id.to_owned();
@@ -390,8 +385,10 @@ impl Editor {
             .rounded(px(8.))
             .hover(move |d| d.bg(rgb(t.hover)))
             .role(Role::Link)
-            .aria_label(tr(speech.clone()))
-            .hint(t, speech)
+            .hint(t, speech.clone())
+            .when_some(relation, |d, role| {
+                d.aria_label(format!("{}　{}", tr(role), tr(speech)))
+            })
             .child(
                 col()
                     .items_center()
@@ -434,11 +431,23 @@ impl Editor {
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.surface))
-            .child(self.dex_pal(dex, a, a_male, None, false, n * 3, nav, size, cx))
+            .child(self.dex_pal(
+                dex,
+                a,
+                Some("親 1"),
+                a_male,
+                None,
+                false,
+                n * 3,
+                nav,
+                size,
+                cx,
+            ))
             .child(Icon::Plus.view(16., t.dim))
             .child(self.dex_pal(
                 dex,
                 b,
+                Some("親 2"),
                 a_male.map(|m| !m),
                 None,
                 false,
@@ -448,7 +457,18 @@ impl Editor {
                 cx,
             ))
             .child(flow(t, special.then_some("特殊")))
-            .child(self.dex_pal(dex, child, None, None, true, n * 3 + 2, nav, size, cx))
+            .child(self.dex_pal(
+                dex,
+                child,
+                Some("子"),
+                None,
+                None,
+                true,
+                n * 3 + 2,
+                nav,
+                size,
+                cx,
+            ))
     }
 
     /// Inputs, an arrow with an optional note, and the output.
@@ -467,14 +487,14 @@ impl Editor {
         let t = self.colors;
         let mut from = row().gap_1().flex_wrap().min_w_0();
         for (k, i) in inputs.iter().enumerate() {
-            from = from.child(self.dex_tile(dex, i, SUB + n * 8 + k, nav, s, cx));
+            from = from.child(self.dex_tile(dex, i, (n, k), nav, s, cx));
         }
         row()
             .gap_2()
             .min_w_0()
             .child(from)
             .child(flow(t, note))
-            .child(self.dex_tile(dex, output, SUB + n * 8 + 7, nav, s, cx))
+            .child(self.dex_tile(dex, output, (n, inputs.len()), nav, s, cx))
     }
 
     /// One line in its graphic form, or `None` for plain text.
@@ -495,6 +515,7 @@ impl Editor {
         };
         let labelled = |d: AnyElement| -> Div {
             row()
+                .items_start()
                 .gap_3()
                 .py(px(3.))
                 .border_b_1()
@@ -505,11 +526,13 @@ impl Editor {
         Some(match l.vis.as_ref()? {
             // Coloured text is drawn by the plain line path.
             Visual::Ink(_) => return None,
-            Visual::Tile(tile) => self.dex_tile(dex, tile, n, nav, s, cx).into_any_element(),
+            Visual::Tile(tile) => self
+                .dex_tile(dex, tile, (n, 0), nav, s, cx)
+                .into_any_element(),
             Visual::Set(tiles) => {
                 let mut wrap = row().gap_1().flex_wrap();
                 for (k, i) in tiles.iter().enumerate() {
-                    wrap = wrap.child(self.dex_tile(dex, i, SUB + n * 8 + k, nav, s, cx));
+                    wrap = wrap.child(self.dex_tile(dex, i, (n, k), nav, s, cx));
                 }
                 labelled(wrap.into_any_element()).into_any_element()
             }
@@ -568,7 +591,7 @@ impl Editor {
                 r = r.gap_2().py(px(3.)).border_b_1().border_color(rgb(t.line));
                 let glyph = match self.mark_pic(PalIcon::Work(*index), 18.) {
                     Some(pic) => div().child(pic).flex_none(),
-                    None => div().child(Icon::Tools.view(18., t.dim)).flex_none(),
+                    None => div().child(Icon::Research.view(18., t.dim)).flex_none(),
                 };
                 // A field of research: its label, then the work's glyph and
                 // name as the value.
@@ -582,7 +605,7 @@ impl Editor {
                 }
                 r = r.child(match self.mark_pic(PalIcon::Work(*index), 18.) {
                     Some(pic) => div().child(pic).flex_none(),
-                    None => div().child(Icon::Tools.view(18., t.dim)).flex_none(),
+                    None => div().child(Icon::Research.view(18., t.dim)).flex_none(),
                 });
                 r = r.child(note(l.label.clone(), t.fg).w(px(s.label - 30.)).flex_none());
                 if *level > 0 {
@@ -608,7 +631,10 @@ impl Editor {
                 r.into_any_element()
             }
             Visual::Sex(male) => {
+                // Genderless: 0% each side over an empty track.
+                let none = *male < 0.;
                 let male = male.clamp(0., 100.);
+                let female = if none { 0. } else { 100. - male };
                 let sign = |m: bool| -> AnyElement {
                     let key = if m { PalIcon::Male } else { PalIcon::Female };
                     match self.mark_pic(key, 16.) {
@@ -647,11 +673,17 @@ impl Editor {
                                             .flex_1()
                                             .rounded_r(px(4.))
                                             .when(male <= 0., |d| d.rounded_l(px(4.)))
-                                            .bg(rgb(t.ring)),
+                                            .map(|d| {
+                                                if none {
+                                                    d.border_1().border_color(rgb(t.ring))
+                                                } else {
+                                                    d.bg(rgb(t.ring))
+                                                }
+                                            }),
                                     )
                                 }),
                         )
-                        .child(mono(format!("{}%", 100. - male), 11.5, t.fg))
+                        .child(mono(format!("{female}%"), 11.5, t.fg))
                         .child(sign(false))
                         .into_any_element(),
                 )
@@ -692,9 +724,20 @@ impl Editor {
                     let side = (30. * scale).clamp(12., 72.);
                     let (cat, id) = (tile.cat, tile.id.clone());
                     let speech = format!("{}　{caption}", tile.name);
+                    if dex.resolve(cat, &id).is_none() {
+                        wrap = wrap.child(
+                            col()
+                                .id(SharedString::from(format!("dex-size-{n}-{k}")))
+                                .role(Role::Image)
+                                .aria_label(tr(speech))
+                                .child(self.dex_art(dex, cat, &id, side))
+                                .child(txt(caption.clone(), s.text - 0.5, t.dim)),
+                        );
+                        continue;
+                    }
                     wrap = wrap.child(
                         act(
-                            ("dex-size", SUB + n * 8 + k),
+                            SharedString::from(format!("dex-size-{n}-{k}")),
                             cx,
                             Self::dex_open(nav, cat, id),
                         )
@@ -716,19 +759,24 @@ impl Editor {
                 labelled(wrap.into_any_element()).into_any_element()
             }
             Visual::Habitat { day, night } => {
-                let body = match self.habitat(day, night) {
-                    Some((h, photo)) => col()
-                        .gap_1()
-                        .child(super::habitat_ui::habitat_maps(t, &h, photo))
-                        .child(note(
-                            format!("{}　{}", if h.tree { "世界樹" } else { "地上" }, l.value),
-                            t.dim,
-                        )),
-                    None if self.sheets.is_none() => {
-                        col().child(note("地図を読み込んでいます…".to_owned(), t.dim))
-                    }
-                    None => col().child(note(l.value.clone(), t.fg)),
-                };
+                let maps = self.habitats(day, night);
+                let mut body = col().gap_2().flex_none();
+                let mut speech = speech;
+                for (h, photo) in &maps {
+                    let label = if h.tree { "世界樹" } else { "地上" };
+                    speech.push_str(&format!("　{label}"));
+                    body = body
+                        .child(bold(label, 12., t.fg))
+                        .child(super::habitat_ui::habitat_maps(t, h, photo.clone()));
+                }
+                body = body.child(note(
+                    if self.sheets.is_none() {
+                        "地図を読み込んでいます…".to_owned()
+                    } else {
+                        l.value.clone()
+                    },
+                    t.dim,
+                ));
                 labelled(
                     body.id(("dex-habitat", n))
                         .role(Role::Image)
@@ -752,7 +800,7 @@ impl Editor {
             Visual::Waits { pals, elements } => {
                 let mut wrap = row().gap_1().flex_wrap().items_center();
                 for (k, i) in pals.iter().enumerate() {
-                    wrap = wrap.child(self.dex_tile(dex, i, SUB + n * 8 + k, nav, s, cx));
+                    wrap = wrap.child(self.dex_tile(dex, i, (n, k), nav, s, cx));
                 }
                 for (e, name) in elements {
                     let glyph = self
@@ -795,6 +843,7 @@ impl Editor {
                 let mut list = col()
                     .gap(px(2.))
                     .id(("dex-points", n))
+                    .role(Role::Group)
                     .aria_label(tr(speech));
                 for p in points {
                     list = list.child(point_row(t, p));
@@ -852,7 +901,7 @@ impl Editor {
             Visual::Card { tiles, points } => {
                 let mut wrap = row().gap_1().flex_wrap();
                 for (k, i) in tiles.iter().enumerate() {
-                    wrap = wrap.child(self.dex_tile(dex, i, SUB + n * 8 + k, nav, s, cx));
+                    wrap = wrap.child(self.dex_tile(dex, i, (n, k), nav, s, cx));
                 }
                 let mut chips = row()
                     .id(("dex-card", n))
@@ -994,7 +1043,14 @@ impl Editor {
                         ),
                     );
                 }
-                chart.into_any_element()
+                col()
+                    .gap_1()
+                    .child(note(
+                        "矢印の先に有効。属性を選ぶと詳細へ移動します。",
+                        t.dim,
+                    ))
+                    .child(chart)
+                    .into_any_element()
             }
             Visual::Gauges(list) => {
                 let mut bars = row()
@@ -1008,6 +1064,17 @@ impl Editor {
                 }
                 labelled(bars.into_any_element()).into_any_element()
             }
+            Visual::Food(amount) => labelled(
+                self.food_pips(*amount)
+                    .id(("dex-food", n))
+                    .aria_numeric_value(f64::from(*amount))
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(10.)
+                    .role(Role::Meter)
+                    .aria_label(tr(speech))
+                    .into_any_element(),
+            )
+            .into_any_element(),
             Visual::Partner(species) => {
                 let badge = self.partner_badge(species)?;
                 labelled(
@@ -1071,11 +1138,17 @@ impl Editor {
             } => {
                 // Wild levels run to about 60; a longer range still fits.
                 let scale = max.max(60.);
-                let mut marks = row().gap_1().w(px(46.)).flex_none();
+                let width = ((max - min) / scale).clamp(0.03, 1.);
+                let start = (min / scale).clamp(0., 1. - width);
+                // The game's time of day marks (the Paldex map's): day,
+                // night, or both for a spawner of any hour.
+                let mut marks = row().gap_1().w(px(54.)).flex_none();
                 marks = match time {
-                    1 => marks.child(Icon::Sun.view(16., t.fg)),
-                    2 => marks.child(Icon::ThemeDark.view(16., t.fg)),
-                    _ => marks.child(Icon::ThemeSystem.view(16., t.dim)),
+                    1 => marks.child(Icon::TimeDay.view(16., t.fg)),
+                    2 => marks.child(Icon::TimeNight.view(16., t.fg)),
+                    _ => marks
+                        .child(Icon::TimeDay.view(13., t.dim))
+                        .child(Icon::TimeNight.view(13., t.dim)),
                 };
                 if *alpha {
                     marks = marks.child(Icon::Crown.view(16., t.gold));
@@ -1094,10 +1167,8 @@ impl Editor {
                             .h_full()
                             .rounded(px(4.))
                             .bg(rgb(t.fg))
-                            .left(relative((min / scale).clamp(0., 1.) as f32))
-                            .w(relative(
-                                (((max - min) / scale).max(0.03)).clamp(0., 1.) as f32
-                            )),
+                            .left(relative(start as f32))
+                            .w(relative(width as f32)),
                     );
                 row()
                     .id(("dex-spawn", n))
@@ -1168,7 +1239,7 @@ impl Editor {
             .flex_1()
             .min_w_0();
             r = match &l.link {
-                Some((cat, id)) => r.child(
+                Some((cat, id)) if dex.resolve(*cat, id).is_some() => r.child(
                     act(("dex-link", *n), cx, Self::dex_open(nav, *cat, id.clone()))
                         .flex_1()
                         .min_w_0()
@@ -1180,7 +1251,20 @@ impl Editor {
                         .child(value)
                         .child(symbol(NEXT, 12., t.dim)),
                 ),
-                None => r.child(value),
+                _ => r.child(
+                    div()
+                        .id(("dex-words", *n))
+                        .role(Role::Label)
+                        .flex_1()
+                        .min_w_0()
+                        // AccessKit takes the accessible name of static text from its value.
+                        .aria_value(tr(if l.label.is_empty() {
+                            l.value.clone()
+                        } else {
+                            format!("{}　{}", l.label, l.value)
+                        }))
+                        .child(value),
+                ),
             };
             out = out.child(r);
         }
@@ -1262,6 +1346,7 @@ fn decode_pics(g: &Game, keys: &[String]) -> Vec<(String, image::RgbaImage)> {
         .collect();
     if !items.is_empty()
         && let Ok(found) = Atlas::item_icons(g, items.iter().copied())
+            .or_else(|_| Atlas::item_icons(g, items.iter().copied()))
     {
         for (id, pixels) in found {
             out.push((format!("item:{id}"), pixels));
@@ -1273,6 +1358,7 @@ fn decode_pics(g: &Game, keys: &[String]) -> Vec<(String, image::RgbaImage)> {
         .collect();
     if !builds.is_empty()
         && let Ok(found) = Atlas::build_icons(g, builds.iter().copied())
+            .or_else(|_| Atlas::build_icons(g, builds.iter().copied()))
     {
         for (id, pixels) in found {
             out.push((format!("build:{id}"), pixels));
@@ -1281,6 +1367,7 @@ fn decode_pics(g: &Game, keys: &[String]) -> Vec<(String, image::RgbaImage)> {
     let arts: Vec<&str> = keys.iter().filter_map(|k| k.strip_prefix("art:")).collect();
     if !arts.is_empty()
         && let Ok(found) = Atlas::art_icons(g, arts.iter().copied())
+            .or_else(|_| Atlas::art_icons(g, arts.iter().copied()))
     {
         for (id, pixels) in found {
             out.push((format!("art:{id}"), pixels));
@@ -1288,7 +1375,10 @@ fn decode_pics(g: &Game, keys: &[String]) -> Vec<(String, image::RgbaImage)> {
     }
     for k in keys {
         if let Some(id) = k.strip_prefix("pal:")
-            && let Ok(p) = g.assets.portrait(id, None)
+            && let Ok(p) = g
+                .assets
+                .portrait(id, None)
+                .or_else(|_| g.assets.portrait(id, None))
         {
             out.push((k.clone(), pal_edit::assets::icon_art::fit(&p, 128)));
         }
@@ -1326,10 +1416,10 @@ fn inked_note(t: Palette, text: &str, inks: &[(std::ops::Range<usize>, Ink)]) ->
         })
         .collect::<Vec<_>>();
     div()
-        .text_size(px(13.))
+        .text_size(font_px(13.))
         .line_height(px(21.))
         .text_color(rgb(t.fg))
-        .child(StyledText::new(shown).with_highlights(marks))
+        .child(crate::typography::Label::new(shown).with_highlights(marks))
         .flex_none()
 }
 
@@ -1348,13 +1438,13 @@ pub(super) fn cue_icon(c: Cue) -> Icon {
     match c {
         Cue::Iv => Icon::RankUp,
         Cue::Hp => Icon::StatHp,
-        Cue::Passive => Icon::Star,
+        Cue::Passive => Icon::Passive,
         Cue::Skill => Icon::Skill,
         Cue::Egg => Icon::Egg,
         Cue::Mutation => Icon::ComponentVariant,
         Cue::Alpha => Icon::Crown,
         Cue::Parents => Icon::ArrowLeftArrowRight,
-        Cue::Random => Icon::Adjust,
+        Cue::Random => Icon::Random,
         Cue::Info => Icon::InfoCircle,
         Cue::Time => Icon::Recent,
         Cue::Level => Icon::ArrowUp,
@@ -1372,7 +1462,7 @@ pub(super) fn cue_icon(c: Cue) -> Icon {
         Cue::Warn => Icon::Warning,
         Cue::Check => Icon::CircleCheckFilled,
         Cue::Cross => Icon::CircleCross,
-        Cue::Boost => Icon::LightningBolt,
+        Cue::Boost => Icon::Boost,
         Cue::Shown => Icon::Eye,
         Cue::Alarm => Icon::CampAlarm,
         Cue::Money => Icon::Card,
@@ -1453,12 +1543,8 @@ fn gauge(t: Palette, name: &str, share: f64, tick: Option<f64>) -> Div {
                         .truncate(),
                 )
                 .child(
-                    mono(
-                        format!("{}%", fmt_num((share * 1000.).round() / 10.)),
-                        12.,
-                        t.fg,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    mono(pal_edit::dex::percent(share * 100.), 12., t.fg)
+                        .font_weight(FontWeight::SEMIBOLD),
                 ),
         )
         .child(
@@ -1492,7 +1578,7 @@ fn gauge(t: Palette, name: &str, share: f64, tick: Option<f64>) -> Div {
         )
         .when_some(tick, |d, v| {
             d.child(row().gap_1().child(Icon::Eye.view(11., t.blue)).child(mono(
-                format!("{}%", fmt_num((v * 1000.).round() / 10.)),
+                pal_edit::dex::percent(v * 100.),
                 10.,
                 t.dim,
             )))
@@ -1502,45 +1588,28 @@ fn gauge(t: Palette, name: &str, share: f64, tick: Option<f64>) -> Div {
 /// Shares of one draw as one bar cut in parts, each part as wide as its
 /// share (never too narrow for its words): its name over its share.
 fn split_bar(t: Palette, parts: &[(String, f64)]) -> Div {
-    let mut bar = row()
-        .max_w(px(420.))
-        .h(px(38.))
-        .rounded(px(6.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(t.border));
-    let top = parts.iter().map(|p| p.1).fold(0., f64::max);
-    for (k, (name, share)) in parts.iter().enumerate() {
-        // The likeliest part is shaded deeper, its share also in words.
-        let likeliest = *share >= top && top > 0.;
+    let mut bar = row().w_full().h(px(9.)).rounded(px(4.)).overflow_hidden();
+    let mut legend = row().gap_2().flex_wrap();
+    for (i, (name, share)) in parts.iter().enumerate() {
+        let color = [t.fg, t.dim, t.border, t.hover, t.soft][i % 5];
         bar = bar.child(
-            col()
+            div()
                 .h_full()
+                .flex_none()
                 .w(relative(share.clamp(0., 1.) as f32))
-                .min_w(px(46.))
-                .justify_center()
-                .items_center()
-                .when(k > 0, |d| d.border_l_1().border_color(rgb(t.border)))
-                .bg(rgb(if likeliest { t.hover } else { t.surface }))
+                .bg(rgb(color)),
+        );
+        legend = legend.child(
+            row()
+                .gap_1()
+                .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(color)))
                 .child(txt(name.clone(), 11., t.dim))
-                .child(
-                    mono(
-                        format!("{}%", fmt_num((share * 1000.).round() / 10.)),
-                        12.,
-                        t.fg,
-                    )
-                    .font_weight(if likeliest {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    }),
-                ),
+                .child(mono(pal_edit::dex::percent(*share * 100.), 12., t.fg)),
         );
     }
-    bar
+    col().gap_1().max_w(px(420.)).child(bar).child(legend)
 }
 
-/// A partner skill's mark as a chip: its glyph and its words.
 pub(super) fn trait_chip(t: Palette, m: pal_edit::dex::Trait) -> Div {
     row()
         .flex_none()

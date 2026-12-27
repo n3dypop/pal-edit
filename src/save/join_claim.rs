@@ -68,7 +68,7 @@ impl Review<'_> {
         let members = Members::find(self.world, self.player, pair);
         ensure!(
             members.people.is_empty() && members.pals.is_empty(),
-            "本人か相棒がすでに存在します"
+            "NPC か相棒がすでに存在します"
         );
         ensure!(self.available >= 2, "加入先のボックスに空きが 2 枠必要です");
         Ok(())
@@ -80,7 +80,7 @@ impl Form<'_> {
         let allowed = review.claimable(self.rules, q);
         let mut title = q.title.clone();
         let mut detail = String::from(
-            "Extended mode 専用。本人と相棒をLv.1 で生成し、会話と完了を記録。初期HP・個体値と会話回数は推定",
+            "Extended mode 専用。NPC と相棒をLv.1 で生成し、会話と完了を記録。初期HP・個体値と会話回数は推定",
         );
         if let Err(reason) = &allowed {
             detail = format!("{reason}　{detail}");
@@ -117,7 +117,35 @@ impl Form<'_> {
     }
 }
 
+fn pay(w: &World, player: usize, g: &Game, q: &Quest, updates: &mut Updates) -> Result<()> {
+    let pair = q.pair.as_ref().context("本体の加入報酬がありません")?;
+    let join = q.npc.join.as_ref().context("本体の加入会話が不明です")?;
+    if let Some((item, count, _)) = &join.delivery {
+        inventory::consume(w, player, g, item, *count, updates)?;
+    }
+    if let Some(xp) = pair.experience {
+        quest_xp::grant(w, player, g, i64::from(xp), updates)?;
+    }
+    Ok(())
+}
+
 impl World {
+    // The grant itself re-opens the player form. Run preflight only at
+    // the public settings boundary to avoid recursive form generation.
+    pub(in crate::save) fn check_join_reward(
+        &self,
+        player: usize,
+        g: &Game,
+        quest: &str,
+    ) -> Result<()> {
+        let quests = tables::quest_keys(g)?;
+        let q = quests
+            .iter()
+            .find(|q| q.id == quest)
+            .context("加入依頼がありません")?;
+        pay(self, player, g, q, &mut Updates::new())
+    }
+
     pub fn claim_pair(&self, g: &Game, player: usize, mode: Mode, quest: &str) -> Result<Self> {
         ensure!(
             mode == Mode::Cheat,
@@ -155,7 +183,7 @@ impl World {
         let top = gvas::open(&d, "/Script/Pal.PalWorldPlayerSaveGame")?;
         let save = top.get("SaveData", "StructProperty:PalWorldPlayerSaveData")?;
         let fields = save.fields(&d)?;
-        let journal = Journal::read(&d, &fields)?;
+        let journal = Journal::read(&d, &fields)?.with_titles(&rules.quests);
         let available = w
             .targets(g, player)
             .into_iter()
@@ -175,12 +203,7 @@ impl World {
         journal.complete(&d, &fields, &mut patch, &q.id)?;
         patch.resize(save, patch.delta)?;
         w.setting_write(&mut updates, path, &patch.finish(&d)?)?;
-        if let Some((item, count, _)) = &join.delivery {
-            inventory::consume(w, player, g, item, *count, &mut updates)?;
-        }
-        if let Some(xp) = pair.experience {
-            quest_xp::grant(w, player, g, i64::from(xp), &mut updates)?;
-        }
+        pay(w, player, g, q, &mut updates)?;
         let paid = w.rebuild(updates, None)?;
         let next = paid.receive_pair(g, player, &pair.npc, &pair.companion)?;
         let d = next.setting_read(&Updates::new(), path)?;

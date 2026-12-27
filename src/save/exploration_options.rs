@@ -208,11 +208,16 @@ impl Document<'_> {
             Some(t) => t.text(d)?.strip_prefix(DIFFICULTY).map(str::to_owned),
             None => None,
         };
+        let hardcore = f.flag("bHardcore")? || current.as_deref() == Some(FIXED);
         let wanted = self
             .changes
             .get(&format!("{schema}/Difficulty"))
             .filter(|v| current.as_deref() != Some(v.as_str()))
             .cloned();
+        ensure!(
+            !hardcore || wanted.is_none(),
+            "ハードコアの難易度は変更できません"
+        );
         let preset = wanted
             .as_deref()
             .and_then(|w| DIFFICULTIES.iter().find(|(k, _)| *k == w))
@@ -226,6 +231,31 @@ impl Document<'_> {
         // default (zero, off, the first choice).
         let preset_value = |k: &str| preset.and_then(|r| r.get(k).cloned());
         let mut by_hand = false;
+        // An explicit override can equal the old value and still differ
+        // from the value the preset would have put there.
+        let changes = self.changes;
+        let override_value = |k: &str, manual: Option<String>| {
+            manual.or_else(|| {
+                preset_value(k).and_then(|_| changes.get(&format!("{schema}/{k}")).cloned())
+            })
+        };
+        if let Some(t) = f.optional("bPalLost", "BoolProperty")? {
+            self.add(
+                WORLD,
+                "bPalLost",
+                "パルの永久喪失",
+                "難易度のプリセットに連動します",
+                u8::from(t.flag),
+                Control::ReadOnly,
+            )?;
+            if let Some(v) = preset_value("bPalLost") {
+                let flag = v == Value::Bool(true);
+                if t.flag != flag {
+                    let offset = t.size_offset + 8;
+                    self.patch.replace(offset..offset + 1, vec![u8::from(flag)]);
+                }
+            }
+        }
         for &(k, name, min, max) in RATES {
             let Some(t) = f.optional(k, "FloatProperty")? else {
                 continue;
@@ -244,7 +274,7 @@ impl Document<'_> {
                 val,
                 Control::Number { min, max, step: 10 },
             )?;
-            let next = match (manual, preset_value(k)) {
+            let next = match (override_value(k, manual), preset_value(k)) {
                 (Some(v), _) => {
                     by_hand |= covered(k);
                     Some(v.parse::<i64>()? as f32 / 100.)
@@ -268,7 +298,7 @@ impl Document<'_> {
                 u8::from(t.flag),
                 Control::Toggle,
             )?;
-            let next = match (manual, preset_value(k)) {
+            let next = match (override_value(k, manual), preset_value(k)) {
                 (Some(v), _) => {
                     by_hand |= covered(k);
                     Some(v == "1")
@@ -332,8 +362,13 @@ impl Document<'_> {
                 number(min, max)
             };
             let detail = format!("{k}　保存値 {x}");
-            let manual = self.add(WORLD, k, named(k, name), detail, now, control)?;
-            let next = match (manual, preset_value(k)) {
+            let value = if k == "PalEggDefaultHatchingTime" {
+                x.to_string()
+            } else {
+                now.to_string()
+            };
+            let manual = self.add(WORLD, k, named(k, name), detail, value, control)?;
+            let next = match (override_value(k, manual), preset_value(k)) {
                 (Some(v), _) => {
                     by_hand |= covered(k);
                     Some(v.parse::<f32>()?)
@@ -363,9 +398,24 @@ impl Document<'_> {
                 continue;
             };
             let val = i32::from_le_bytes(t.value(d)?);
-            let manual = self.add(WORLD, k, named(k, name), k, val, number(min, max))?;
             let protected = matches!(k, "BaseCampWorkerMaxNum" | "BaseCampMaxNumInGuild");
-            let next = match (manual, preset_value(k)) {
+            let min = if protected {
+                min.max(i64::from(val))
+            } else {
+                min
+            };
+            let control = if min > max {
+                Control::ReadOnly
+            } else {
+                number(min, max)
+            };
+            let detail = if protected {
+                "登録済みの拠点・作業枠を保護するため上限を下げられません"
+            } else {
+                k
+            };
+            let manual = self.add(WORLD, k, named(k, name), detail, val, control)?;
+            let next = match (override_value(k, manual), preset_value(k)) {
                 (Some(v), _) => {
                     by_hand |= covered(k);
                     Some(v.parse::<i32>()?)
@@ -412,7 +462,7 @@ impl Document<'_> {
                         id,
                         Control::Choice(choices.into()),
                     )?;
-                    let next = match (manual, preset_value(key)) {
+                    let next = match (override_value(key, manual), preset_value(key)) {
                         (Some(v), _) => {
                             by_hand = true;
                             Some(v)
@@ -470,16 +520,20 @@ impl Document<'_> {
                 WORLD,
                 "Difficulty",
                 named("Difficulty", "難易度"),
-                "プリセットを選ぶとその値をまとめて設定。値を手で変えるとカスタムになります",
+                if hardcore { "ハードコアの難易度は変更できません" } else {
+                    "画面にあるプリセット対象の値をまとめて設定します。個別に変更するとカスタムになります。拠点の上限は下げません。"
+                },
                 &now,
-                Control::Choice(choices.into()),
+                if hardcore { Control::ReadOnly } else { Control::Choice(choices.into()) },
             )?;
+            let by_hand = by_hand && !hardcore;
             let next = match chosen {
                 Some(v) if by_hand && v != "Custom" => Some("Custom".to_owned()),
                 Some(v) => Some(v),
                 None if by_hand && now != "Custom" => Some("Custom".to_owned()),
                 None => None,
             };
+            self.difficulty = next.clone();
             if let Some(v) = next.filter(|v| *v != now) {
                 self.text(t, &format!("{DIFFICULTY}{v}"))?;
             }

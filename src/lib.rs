@@ -11,6 +11,7 @@ pub mod learn;
 pub mod prepare;
 pub mod preset;
 pub mod save;
+pub mod studio;
 pub mod world_rules;
 
 fn write_json(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {

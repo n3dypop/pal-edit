@@ -10,7 +10,9 @@ use super::*;
 pub(crate) struct Fix {
     pal: usize,
     /// The world and the pal's stats the fix was worked out from.
-    world: usize,
+    generation: Arc<()>,
+    player: usize,
+    mode: Mode,
     before: Stats,
     stats: Stats,
     removed: Vec<String>,
@@ -25,6 +27,10 @@ impl Editor {
         let (Some(game), Some(s)) = (&self.game, &self.data) else {
             return;
         };
+        self.labels = match pal_edit::labels::Book::load() {
+            Ok(book) => book,
+            Err(err) => return self.warn(format!("削除保護とタグの設定を読めません　{err:#}")),
+        };
         let mut fixes = vec![];
         for &i in s.issues.keys() {
             let pal = &s.world.pals[i];
@@ -33,14 +39,19 @@ impl Editor {
             }
             let base = &s.world.pals[s.world.origin(i)];
             let (stats, removed) = game.repair(base, s.stats(i));
-            let left = match game.validate_change(&s.world, i, &stats, self.mode) {
+            let mut left = match game.validate_change(&s.world, i, &stats, self.mode) {
                 Ok(report) => report.issues,
                 Err(e) => vec![e.to_string()],
             };
+            if self.labels.labels(pal).is_some_and(|v| v.protected) {
+                left.insert(0, "削除保護中".to_owned());
+            }
             let keep = left.is_empty() && !removed.is_empty();
             fixes.push(Fix {
                 pal: i,
-                world: Arc::as_ptr(&s.world) as usize,
+                generation: s.generation.clone(),
+                player: s.player,
+                mode: self.mode,
                 before: s.stats(i).clone(),
                 stats,
                 removed,
@@ -57,25 +68,43 @@ impl Editor {
 
     /// Whether the list still describes the opened world: a pal added,
     /// removed or edited since it was worked out makes it stale.
-    fn resolve_fresh(fixes: &[Fix], s: &Session) -> bool {
+    fn resolve_fresh(fixes: &[Fix], s: &Session, mode: Mode) -> bool {
         fixes.iter().all(|f| {
-            f.world == Arc::as_ptr(&s.world) as usize
+            Arc::ptr_eq(&f.generation, &s.generation)
+                && f.mode == mode
+                && f.player == s.player
                 && f.pal < s.world.pals.len()
                 && *s.stats(f.pal) == f.before
         })
     }
 
     fn apply_resolve(&mut self) {
+        if !self.resolve.iter().flatten().any(|f| f.keep) {
+            return;
+        }
         let Some(fixes) = self.resolve.take() else {
             return;
         };
         let Some(s) = self.data.as_mut() else { return };
-        if !Self::resolve_fresh(&fixes, s) {
+        let Some(g) = &self.game else { return };
+        if !Self::resolve_fresh(&fixes, s, self.mode)
+            || !pal_edit::labels::Book::load().is_ok_and(|book| book == self.labels)
+            || fixes.iter().filter(|f| f.keep).any(|f| {
+                let p = &s.world.pals[f.pal];
+                !s.world.may_edit(s.player, p)
+                    || (cheat_only(p) && self.mode == Mode::Normal)
+                    || !g
+                        .validate_change(&s.world, f.pal, &f.stats, self.mode)
+                        .is_ok_and(|report| report.issues.is_empty())
+            })
+        {
             return self.warn(
                 "一覧を作った後に個体が変わりました。もう一度「要確認を一括で解消」を開いてください"
                     .into(),
             );
         }
+        self.timeline
+            .fields(s, fixes.iter().filter(|f| f.keep).map(|f| f.pal));
         let mut n = 0;
         for f in fixes.into_iter().filter(|f| f.keep) {
             if f.stats == s.world.pals[f.pal].stats && f.pal < s.world.original_count() {
@@ -86,6 +115,10 @@ impl Editor {
             s.issues.remove(&f.pal);
             n += 1;
         }
+        if let Some(i) = s.selection() {
+            self.report = g.audit(&s.world.pals[i], s.stats(i));
+        }
+        self.preset_view = None;
         self.warning = false;
         self.notice =
             format!("{n} 体の要確認を解消しました　・　「変更」で確認し、保存してください");
@@ -94,7 +127,7 @@ impl Editor {
     /// The list of fixes, over the review.
     pub(super) fn resolve_view(&self, s: &Session, cx: &mut Context<Self>) -> Option<Div> {
         let fixes = self.resolve.as_ref()?;
-        if !Self::resolve_fresh(fixes, s) {
+        if !Self::resolve_fresh(fixes, s, self.mode) {
             return None;
         }
         let t = self.colors;
@@ -206,19 +239,20 @@ impl Editor {
                         .child(t.button("resolve-cancel", "やめる", t.fg, cx, |e, _| {
                             e.resolve = None
                         }))
-                        .child(
-                            t.button(
-                                "resolve-apply",
+                        .when(chosen==0, |d|d.child(txt("適用する個体を選択してください",12.,t.dim).id("resolve-empty").role(Role::Group).aria_label(tr("適用する個体を選択してください"))))
+                    .when(chosen>0,|d| d.child(
+                        t.button(
+                            "resolve-apply",
                                 format!("{chosen} 体に適用"),
                                 if chosen > 0 { t.fg } else { t.disabled },
                                 cx,
                                 |e, _| e.apply_resolve(),
                             )
                             .bg(rgb(t.soft)),
-                        ),
-                )
-                .child(note(
-                    "取得経路を確認できない技・パッシブを外し、配合で引き継げる数を超えた技を減らします。チェックを外した個体は変更しません。適用後も「変更」で取り消せます。",
+                    )),
+            )
+            .child(note(
+                    "取得経路を確認できない技・パッシブを外し、配合で引き継げる数を超えた技を減らします。チェックを外した個体は変更しません。「変更」で個体を戻すと、一括解消より前の未保存の編集も取り消されます。",
                     t.dim,
                 ))
                 .child(rows),

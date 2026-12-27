@@ -32,7 +32,7 @@ pub enum Update<'a> {
     Protect(bool),
 }
 
-fn path() -> Result<PathBuf> {
+pub fn path() -> Result<PathBuf> {
     let root = crate::home::dir().context("エディタのデータの保存先がありません")?;
     Ok(root.join("labels.json"))
 }
@@ -75,6 +75,43 @@ impl Book {
             "タグの形式が不正です"
         );
         Ok(value)
+    }
+
+    /// Quarantine a confirmed unreadable book. Never replace readable
+    /// labels or a book changed by another editor while asking the user.
+    pub fn recover() -> Result<PathBuf> {
+        let file = path()?;
+        let dir = file.parent().context("設定フォルダが不明です")?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("labels.lock"))?;
+        lock.try_lock()
+            .context("別のウィンドウでタグを更新中です")?;
+        Self::quarantine(&file, dir)
+    }
+
+    fn quarantine(file: &Path, dir: &Path) -> Result<PathBuf> {
+        ensure!(
+            Self::read(file).is_err(),
+            "保護設定が更新されました。「タグ・削除保護」を開き直してください"
+        );
+        let mut original = fs::File::open(file)?;
+        ensure!(original.metadata()?.is_file(), "タグの保存先が不正です");
+        let mut backup = tempfile::Builder::new()
+            .prefix("labels.unreadable-")
+            .suffix(".json")
+            .tempfile_in(dir)?;
+        std::io::copy(&mut original, &mut backup)?;
+        drop(original);
+        backup.as_file().sync_all()?;
+        let (_, saved) = backup.keep()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&serde_json::to_vec(&Self::default())?)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(file)?;
+        Ok(saved)
     }
 
     pub fn labels(&self, pal: &Pal) -> Option<&Labels> {
@@ -163,4 +200,18 @@ impl Book {
         *self = next;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recover_labels_only_when_broken() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("labels.json");
+    assert!(Book::quarantine(&file, dir.path()).is_err());
+    fs::write(&file, b"broken")?;
+    let saved = Book::quarantine(&file, dir.path())?;
+    assert_eq!(fs::read(saved)?, b"broken");
+    assert!(Book::read(&file)?.pals.is_empty());
+    assert!(Book::quarantine(&file, dir.path()).is_err());
+    Ok(())
 }

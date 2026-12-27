@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use image::RgbaImage;
 
 const MAX_EDITS: usize = 64;
+/// At least four encoded bytes per point, including separators.
+pub const MAX_POINTS: usize = 32768 / 4;
 
 pub struct Mask {
     side: usize,
@@ -106,9 +108,9 @@ impl Mask {
         );
         let mut result = Vec::new();
         let mut cost = 0;
-        for command in value[5..].split('/') {
+        for (index, command) in value[5..].split('/').enumerate() {
             ensure!(
-                result.len() < MAX_EDITS,
+                index < MAX_EDITS,
                 "霧の範囲は各地図で一度に {MAX_EDITS} 件までです"
             );
             if let Some((opacity, rest)) = command.split_once(",b,") {
@@ -132,7 +134,7 @@ impl Mask {
                     };
                     let point = [x?, y?];
                     ensure!(
-                        point.iter().all(|&v| v < self.side) && path.len() < 1024,
+                        point.iter().all(|&v| v < self.side) && path.len() < MAX_POINTS,
                         "ブラシの座標または点数が範囲外です"
                     );
                     cost += path.last().map_or(1, |prev| length(*prev, point));
@@ -140,11 +142,21 @@ impl Mask {
                     path.push(point);
                 }
                 ensure!(!path.is_empty(), "ブラシの座標が空です");
-                result.push(Edit::Brush {
-                    path,
-                    radius,
-                    alpha,
-                });
+                // Keep a long drag as a single undo command. The final
+                // point of each piece begins the next to preserve the line.
+                let mut start = 0;
+                loop {
+                    let end = (start + 1024).min(path.len());
+                    result.push(Edit::Brush {
+                        path: path[start..end].to_vec(),
+                        radius,
+                        alpha,
+                    });
+                    if end == path.len() {
+                        break;
+                    }
+                    start = end - 1;
+                }
                 continue;
             }
             let mut parts = command.split(',');
@@ -208,8 +220,8 @@ impl Mask {
             "先に全域の変更を戻してください"
         );
         ensure!(
-            (1..=1024).contains(&path.len()) && current.len() <= 32768,
-            "1 回の描画は 1〜1024 点です"
+            (1..=MAX_POINTS).contains(&path.len()) && current.len() <= 32768,
+            "描画が長すぎます。一度反映してください"
         );
         let base = if current == self.state {
             "area"
@@ -221,6 +233,10 @@ impl Mask {
         for [x, y] in path {
             write!(&mut next, ",{x},{y}")?;
         }
+        ensure!(
+            next.len() <= 32768,
+            "描画が長すぎます。一度反映してください"
+        );
         self.check(&next)?;
         Ok(next)
     }
@@ -281,4 +297,30 @@ impl Mask {
         let size = self.side as u32;
         Ok(RgbaImage::from_raw(size, size, pixels).unwrap())
     }
+}
+
+#[test]
+fn long_strokes_reach_the_end_and_undo_together() {
+    let mask = Mask::read(512, &vec![255; 512 * 512 * 4]).unwrap();
+    let path = (0..1500)
+        .map(|i| {
+            [
+                if (i / 500) % 2 == 0 {
+                    i % 500
+                } else {
+                    499 - i % 500
+                },
+                i / 500 * 4,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let next = mask.stroke(mask.state(), &path, 1, true).unwrap();
+    let bytes = mask.render(&next).unwrap();
+    assert_eq!(bytes[(512 * 8 + 499) * 4 + 3], 0);
+    assert_eq!(mask.undo(&next), Some(mask.state()));
+    assert_eq!(bytes[512 * 11 * 4 + 3], 255);
+    assert!(
+        mask.stroke(mask.state(), &vec![[0, 0]; MAX_POINTS + 1], 1, true)
+            .is_err()
+    );
 }

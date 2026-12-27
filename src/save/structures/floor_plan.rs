@@ -1,6 +1,35 @@
 //! Read-only map geometry, detached from GVAS offsets and raw save buffers.
 //! Coordinates use UE world centimetres. Yaw is in radians from +X toward +Y.
 use super::*;
+use std::collections::BTreeSet;
+
+// Keep whole centimetres for ordinary floors. Distinct support surfaces
+// falling in the same display centimetre need their actual coordinates.
+pub(super) fn levels(heights: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut values = heights.filter(|h| h.is_finite()).collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    values.dedup_by(|a, b| cm(*a) == cm(*b) && (*a - *b).abs() < 0.01);
+    for group in values.chunk_by_mut(|a, b| cm(*a) == cm(*b)) {
+        if let [only] = group {
+            *only = only.round();
+        }
+    }
+    values
+}
+pub(super) fn display_height(values: &[f64], height: f64) -> f64 {
+    values
+        .iter()
+        .find(|&&z| (height - z).abs() < 0.01)
+        .copied()
+        .unwrap_or_else(|| height.round())
+}
+#[test]
+fn nearby_supports_do_not_merge_on_the_map() {
+    let v = levels([0.1, 0.2, 0.205, 10.22, 10.225].into_iter());
+    assert_eq!(v, [0.1, 0.2, 10.]);
+    assert_eq!(display_height(&v, 0.204), 0.2);
+    assert_eq!(display_height(&v, 10.22), 10.);
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FloorTile {
@@ -53,6 +82,7 @@ struct Selection {
 /// numbers are the 1-based IDs from structures/move/{no}/{axis}.
 #[derive(Default)]
 pub struct FloorPlan {
+    identities: HashMap<usize, (Guid, Guid)>,
     camps: HashMap<Guid, Camp>,
     selections: HashMap<usize, Selection>,
 }
@@ -124,10 +154,59 @@ impl Camp {
 }
 
 impl FloorPlan {
+    /// The expedition record uses the concrete model's GUID, not the
+    /// map object's GUID used for journal entries. Reject ambiguous links.
+    pub fn expedition_number(&self, site: u128) -> Option<usize> {
+        if site == 0 {
+            return None;
+        }
+        let needle = site.to_be_bytes();
+        let mut found = self
+            .identities
+            .iter()
+            .filter_map(|(&n, (_, concrete))| (*concrete == needle).then_some(n));
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+
+    /// Match a journal row to the same object after a removal renumbers
+    /// the save's array. The edit itself still uses the checked row key.
+    pub fn report_key(&self, key: &str) -> Option<String> {
+        let (kind, rest) = key.strip_prefix("structures/")?.split_once('/')?;
+        if !matches!(
+            kind,
+            "move"
+                | "hp"
+                | "switch"
+                | "lock"
+                | "production"
+                | "energy"
+                | "field_job"
+                | "water"
+                | "growth"
+                | "sign"
+                | "build"
+                | "dismantle"
+                | "swap"
+        ) {
+            return None;
+        }
+        let (no, field) = rest.split_once('/').unwrap_or((rest, ""));
+        let (guid, _) = self.identities.get(&no.parse::<usize>().ok()?)?;
+        Some(format!(
+            "structures/{kind}/@{:032x}/{field}",
+            u128::from_le_bytes(*guid)
+        ))
+    }
+
     pub(in crate::save::structures) fn capture<'a>(
+        identities: HashMap<usize, (Guid, Guid)>,
         targets: impl Iterator<Item = &'a Target>,
     ) -> Self {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            identities,
+            ..Self::default()
+        };
         for t in targets {
             plan.camps.entry(t.base).or_insert_with(|| Camp::capture(t));
             plan.selections.insert(
@@ -158,9 +237,32 @@ impl FloorPlan {
             .collect()
     }
 
+    pub fn levels(&self, no: usize) -> Vec<f64> {
+        let Some(t) = self.selections.get(&no) else {
+            return Vec::new();
+        };
+        levels(
+            self.camps[&t.base]
+                .tiles
+                .iter()
+                .map(|tile| tile.xyz[2] + t.lift),
+        )
+    }
+
     /// An absent selection or unsupported height has no preview. Applying a
     /// change independently revalidates links, ownership and final occupancy.
     pub fn floor(&self, no: usize, z: i64) -> Option<Floor> {
+        let target = self.selections.get(&no)?;
+        let height = if cm(target.source.xyz[2]) == z {
+            display_height(&self.levels(no), target.source.xyz[2])
+        } else {
+            z as f64
+        };
+        self.floor_at(no, height)
+    }
+
+    pub fn floor_at(&self, no: usize, z: f64) -> Option<Floor> {
+        let plane = self.plane(no, z).ok()?;
         let t = self.selections.get(&no)?;
         let camp = &self.camps[&t.base];
         let tiles = camp
@@ -169,7 +271,7 @@ impl FloorPlan {
             .copied()
             .filter_map(|mut tile| {
                 tile.xyz[2] += t.lift;
-                (cm(tile.xyz[2]) == z).then_some(tile)
+                ((tile.xyz[2] - plane - t.lift).abs() < 0.01).then_some(tile)
             })
             .collect::<Vec<_>>();
         let floor_z = tiles.first()?.xyz[2];
@@ -221,15 +323,17 @@ impl FloorPlan {
         objects
     }
 
-    fn plane(&self, no: usize, z: i64) -> Result<f64> {
+    fn plane(&self, no: usize, z: f64) -> Result<f64> {
         let t = self
             .selections
             .get(&no)
             .context("移設できる設備を選択してください")?;
-        let mut tiles = self.camps[&t.base]
-            .tiles
-            .iter()
-            .filter(|tile| cm(tile.xyz[2] + t.lift) == z);
+        let heights = self.levels(no);
+        let exact = heights.iter().filter(|&&n| cm(n) == cm(z)).count() > 1;
+        let mut tiles = self.camps[&t.base].tiles.iter().filter(|tile| {
+            let h = tile.xyz[2] + t.lift;
+            cm(h) == cm(z) && (!exact || (h - z).abs() < 0.01)
+        });
         let plane = tiles.next().context("接地できる階層を選んでください")?.xyz[2];
         ensure!(
             tiles.all(|tile| (tile.xyz[2] - plane).abs() < 0.01),
@@ -246,10 +350,18 @@ impl FloorPlan {
         ids: &BTreeSet<usize>,
         dest: [i64; 3],
     ) -> Result<Vec<FloorObject>> {
+        self.translated_at(anchor, ids, dest.map(|x| x as f64))
+    }
+    pub fn translated_at(
+        &self,
+        anchor: usize,
+        ids: &BTreeSet<usize>,
+        dest: [f64; 3],
+    ) -> Result<Vec<FloorObject>> {
         ensure!(ids.contains(&anchor), "基準の設備を選択してください");
         let plane = self.plane(anchor, dest[2])?;
         let base = &self.selections[&anchor];
-        let [dx, dy] = [0, 1].map(|i| dest[i] as f64 - base.source.xyz[i].round());
+        let [dx, dy] = [0, 1].map(|i| dest[i] - base.source.xyz[i].round());
         let mut moved = self.layer(anchor);
         moved.retain(|o| ids.contains(&o.no));
         ensure!(
@@ -267,7 +379,15 @@ impl FloorPlan {
     /// Build a set of existing move fields. The normal write path re-reads
     /// ownership, support sockets, clearance and references on the full batch.
     pub fn shift(&self, anchor: usize, ids: &BTreeSet<usize>, dest: [i64; 3]) -> Result<Changes> {
-        let moved = self.translated(anchor, ids, dest)?;
+        self.shift_at(anchor, ids, dest.map(|x| x as f64))
+    }
+    pub fn shift_at(
+        &self,
+        anchor: usize,
+        ids: &BTreeSet<usize>,
+        dest: [f64; 3],
+    ) -> Result<Changes> {
+        let moved = self.translated_at(anchor, ids, dest)?;
         self.move_fields(anchor, &moved)
     }
 
@@ -283,13 +403,19 @@ impl FloorPlan {
             );
             for other in &moved[..i] {
                 ensure!(
-                    (x - other.xyz[0]).hypot(y - other.xyz[1]) > object.radius + other.radius,
+                    translated_pair(
+                        self.selections[&object.no].source.xyz,
+                        object.xyz,
+                        self.selections[&other.no].source.xyz,
+                        other.xyz
+                    ) || (x - other.xyz[0]).hypot(y - other.xyz[1]) > object.radius + other.radius,
                     "設備 #{no} と #{} の間隔が狭すぎます",
                     other.no
                 );
             }
             let t = &self.selections[&no];
-            let z = cm(z);
+            let levels = self.levels(no);
+            let z = display_height(&levels, z);
             ensure!(
                 (self.plane(no, z)? + t.lift - object.xyz[2]).abs() < 0.01,
                 "設備 #{no} の接地面が一致しません"
@@ -307,7 +433,7 @@ impl FloorPlan {
                     changes.insert(format!("{prefix}/{}", AXES[i]), value);
                 }
             }
-            if z != cm(source[2]) {
+            if z != display_height(&levels, source[2]) {
                 changes.insert(format!("{prefix}/z"), z.to_string());
             }
         }
@@ -317,4 +443,31 @@ impl FloorPlan {
         );
         Ok(changes)
     }
+}
+
+#[test]
+fn journal_follows_models_not_positions() {
+    let mut a = FloorPlan::default();
+    a.identities.insert(1, ([1; 16], 123u128.to_be_bytes()));
+    a.identities.insert(2, ([2; 16], [0; 16]));
+    let mut b = FloorPlan::default();
+    b.identities.insert(1, ([2; 16], [0; 16]));
+    assert_eq!(a.expedition_number(123), Some(1));
+    assert_eq!(a.expedition_number(0), None);
+    assert_eq!(a.expedition_number(u128::from_be_bytes([1; 16])), None);
+    a.identities.insert(3, ([3; 16], 123u128.to_be_bytes()));
+    assert_eq!(a.expedition_number(123), None);
+    assert_eq!(
+        a.report_key("structures/move/2/z"),
+        b.report_key("structures/move/1/z")
+    );
+    assert_ne!(
+        a.report_key("structures/move/1/z"),
+        b.report_key("structures/move/1/z")
+    );
+    assert_ne!(
+        a.report_key("structures/move/2/z"),
+        b.report_key("structures/move/1/x")
+    );
+    assert!(a.report_key("structures/lottery/1/2/3").is_none());
 }

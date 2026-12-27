@@ -174,6 +174,21 @@ fn tower_labels(game: &Game) -> Result<HashMap<String, String>> {
     read_labels(t, "DT_TowerBossBase_Text")
 }
 
+pub(in crate::save) fn boss_name(text: &HashMap<String, String>, id: &str) -> String {
+    let key = id.to_ascii_lowercase();
+    let name = |stem: &str| {
+        text.get(&format!("boss_battle_name_{stem}"))
+            .filter(|s| !s.is_empty() && !s.starts_with('？'))
+    };
+    name(&key)
+        .or_else(|| {
+            key.strip_suffix("boss")
+                .and_then(|k| name(&format!("{k}room")))
+        })
+        .cloned()
+        .unwrap_or_else(|| "塔のボス".to_owned())
+}
+
 pub(in crate::save) struct Technology {
     pub id: String,
     pub name: String,
@@ -183,6 +198,7 @@ pub(in crate::save) struct Technology {
     pub ancient: bool,
     pub previous: Option<String>,
     pub boss: u8,
+    pub ultra: bool,
     pub research: Option<String>,
 }
 
@@ -264,6 +280,7 @@ fn technologies(g: &Game) -> Result<Vec<Technology>> {
             ancient,
             previous,
             boss: tower.max(late),
+            ultra: late != 0,
             research,
         });
     }
@@ -481,25 +498,11 @@ pub(in crate::save) struct Quest {
 }
 
 fn objective(game: &Game, text: &str) -> String {
-    let mut result = String::new();
-    let mut rest = text;
-    while let Some((before, tail)) = rest.split_once('<') {
-        result.push_str(before);
-        let Some((tag, after)) = tail.split_once('>') else {
-            break;
-        };
-        if let Some((kind, id)) = tag.split_once(" id=|") {
-            let id = id.split('|').next().unwrap_or_default();
-            let name = match kind {
-                "characterName" => game.assets.character(id, None),
-                "itemName" => game.assets.item(id),
-                _ => None,
-            };
-            result.push_str(name.as_deref().unwrap_or(id));
-        }
-        rest = after;
-    }
-    result.push_str(rest);
+    let result = crate::assets::resolve_name(text, |kind, id| match kind {
+        "characterName" => game.assets.character(id, None),
+        "itemName" => game.assets.item(id),
+        _ => None,
+    });
     result.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -694,6 +697,17 @@ fn fixed_reward(mut t: Table) -> Result<(i64, Vec<(String, u32)>)> {
 #[derive(Default)]
 pub(crate) struct QuestCache(std::sync::OnceLock<Vec<Quest>>);
 
+pub(crate) fn join_characters(game: &Game) -> Vec<(String, String)> {
+    quest_keys(game)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|q| {
+            q.pair
+                .map(|p| (p.npc.to_ascii_lowercase(), p.companion.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
 pub(in crate::save) fn quest_keys(game: &Game) -> Result<Vec<Quest>> {
     if let Some(quests) = game.quests.0.get() {
         return Ok(quests.clone());
@@ -761,6 +775,22 @@ pub(in crate::save) fn quest_keys(game: &Game) -> Result<Vec<Quest>> {
         match super::quests::fixed::order_dialogue(game, quest) {
             Ok(order) => quest.npc.order = order,
             Err(_) => quest.npc.protected = true,
+        }
+    }
+    for (n, quest) in quests.iter_mut().enumerate() {
+        if quest.title.is_empty() || quest.title == quest.id {
+            quest.title = if let Some(code) = quest.id.strip_prefix("Sub_PalDisplay_") {
+                format!("パルを見せる依頼 {}", code.replace('_', ""))
+            } else if quest.id.starts_with("Hidden_") {
+                format!("隠し依頼 {}", n + 1)
+            } else {
+                format!("依頼 {}", n + 1)
+            };
+        }
+        for label in quest.blocks.iter_mut().flatten() {
+            if label.starts_with("BP_") || label.is_empty() {
+                "ゲーム内で確認".clone_into(label);
+            }
         }
     }
     let _ = game.quests.0.set(quests.clone());
@@ -938,7 +968,8 @@ pub(in crate::save) struct Rules {
     pub xp: Vec<i64>,
     /// The table before the change, for players the game has not moved
     /// to the current one yet.
-    pub xp_v1: Option<Vec<i64>>,
+    pub xp_v1: Vec<i64>,
+    pub text: HashMap<String, String>,
     pub ranks: [Vec<RankStep>; 13],
     pub quests: Vec<Quest>,
     pub meshes: [Vec<String>; 4],
@@ -960,7 +991,9 @@ impl Rules {
         Ok(Self {
             technologies: technologies(game)?,
             xp: experience(game)?,
-            xp_v1: experience_from(game, "DT_PalExpTable_V1").ok(),
+            xp_v1: experience_from(game, "DT_PalExpTable_V1")
+                .context("旧経験値表 DT_PalExpTable_V1 を確認できません")?,
+            text: game.assets.texts("DT_UI_Common_Text").unwrap_or_default(),
             ranks: ranks(game)?,
             quests: quest_keys(game)?,
             meshes: [

@@ -1,4 +1,5 @@
 use super::{Game, Mode, Report};
+use crate::gate::limits;
 use crate::save::{FEMALE, MALE, Pal, Stats, World};
 use anyhow::{Context, Result, ensure};
 use rand::{Rng, seq::SliceRandom};
@@ -43,8 +44,8 @@ impl Variation {
             .into();
         }
         if self.iv {
-            for n in next.iv.iter_mut().flatten().filter(|n| **n < 100) {
-                *n = (*n + rng.random_range(1..100)) % 100;
+            for n in next.iv.iter_mut().flatten().filter(|n| **n < limits::IV) {
+                *n = (*n + rng.random_range(1..limits::IV)) % limits::IV;
             }
         }
         next
@@ -62,12 +63,18 @@ pub struct CopyRequest<'a> {
 
 impl Game {
     fn validate_copy(&self, base: &Pal, stats: &Stats, mode: Mode) -> Result<Report> {
-        let report = self.validate(base, stats, mode)?;
+        let mut report = self.validate(base, stats, mode)?;
         ensure!(
-            stats.iv.iter().flatten().all(|&n| n <= 100)
-                && stats.level.is_none_or(|n| (1..=80).contains(&n))
-                && stats.passives.len() <= 4
-                && stats.equipped.len() <= 3,
+            ![&stats.passives, &stats.learned, &stats.equipped]
+                .iter()
+                .any(|ids| super::duplicates(ids)),
+            "同じスキルを重複して指定できません"
+        );
+        ensure!(
+            stats.iv.iter().flatten().all(|&n| n <= limits::IV)
+                && stats.level.is_none_or(|n| (1..=limits::LEVEL).contains(&n))
+                && stats.passives.len() <= limits::PASSIVES
+                && stats.equipped.len() <= limits::EQUIPPED,
             "複製元の個体値・レベル・スキル数を確認してください"
         );
         ensure!(
@@ -75,6 +82,7 @@ impl Game {
             "Standard mode では複製できません　{}",
             report.issues.join(" ／ ")
         );
+        self.note_experience(stats, &mut report);
         Ok(report)
     }
     pub(crate) fn validate_import(&self, p: &Pal, mode: Mode) -> Result<()> {
@@ -115,7 +123,12 @@ impl Game {
         );
         let base = &w.pals[w.origin(source)];
         let generated = self.generate(base, stats, mode, count, variation)?;
-        w.stage_copies(source, player, generated)
+        let range = w.stage_copies(source, player, generated)?;
+        let (originals, added) = w.pals.split_at_mut(range.start);
+        for copy in added {
+            self.limit_copy_hp(&originals[source], copy);
+        }
+        Ok(range)
     }
     pub(crate) fn generate(
         &self,

@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub enum Value {
     Bool(bool),
     Int(i64),
+    /// Unsigned values outside the signed range.
+    UInt(u64),
     Float(f64),
     Text(String),
     List(Vec<Value>),
@@ -33,6 +35,7 @@ impl Serialize for Value {
         match self {
             Value::Bool(b) => s.serialize_bool(*b),
             Value::Int(n) => s.serialize_i64(*n),
+            Value::UInt(n) => s.serialize_u64(*n),
             Value::Float(f) => s.serialize_f64(*f),
             Value::Text(t) => s.serialize_str(t),
             Value::Default => s.serialize_unit(),
@@ -74,7 +77,7 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Value::Int(v))
             }
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
-                i64::try_from(v).map(Value::Int).map_err(E::custom)
+                Ok(Value::unsigned(v))
             }
             fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
                 Ok(Value::Float(v))
@@ -118,6 +121,10 @@ impl<'de> Deserialize<'de> for Value {
 }
 
 impl Value {
+    pub(crate) fn unsigned(n: u64) -> Self {
+        i64::try_from(n).map_or(Self::UInt(n), Self::Int)
+    }
+
     pub fn get(&self, name: &str) -> Option<&Value> {
         match self {
             Value::Fields(f) => f.iter().find(|(n, _)| &**n == name).map(|(_, v)| v),
@@ -128,6 +135,7 @@ impl Value {
     pub fn number(&self) -> Option<f64> {
         match self {
             Value::Int(n) => Some(*n as f64),
+            Value::UInt(n) => Some(*n as f64),
             Value::Float(n) => Some(*n),
             Value::Bool(b) => Some(f64::from(u8::from(*b))),
             Value::Default => Some(0.),
@@ -155,6 +163,7 @@ impl Value {
         match self {
             Value::Bool(b) => if *b { "true" } else { "false" }.into(),
             Value::Int(n) => n.to_string(),
+            Value::UInt(n) => n.to_string(),
             Value::Float(n) => {
                 let s = format!("{n:.4}");
                 s.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -329,7 +338,8 @@ impl Decoder<'_> {
                 Kind::UInt16 => Value::Int(i64::from(u16::from_le_bytes(r.take(2)?.try_into()?))),
                 Kind::Int => Value::Int(i64::from(r.u32()? as i32)),
                 Kind::UInt32 => Value::Int(i64::from(r.u32()?)),
-                Kind::Int64 | Kind::UInt64 => Value::Int(r.u64()? as i64),
+                Kind::Int64 => Value::Int(r.u64()? as i64),
+                Kind::UInt64 => Value::unsigned(r.u64()?),
                 Kind::Float => Value::Float(f64::from(f32::from_le_bytes(r.take(4)?.try_into()?))),
                 Kind::Double | Kind::Real => {
                     Value::Float(f64::from_le_bytes(r.take(8)?.try_into()?))
@@ -442,6 +452,18 @@ impl Decoder<'_> {
 
     /// Fragment header, optional zero mask, then the present values.
     pub fn unversioned(&self, r: &mut Reader, def: &StructDef, depth: usize) -> Result<Value> {
+        self.decode_fields(r, def, depth, false)
+    }
+
+    /// Numbers explicitly zeroed by a settings blueprint override native
+    /// constructor defaults. Unserialized properties still inherit them.
+    pub(super) fn decode_fields(
+        &self,
+        r: &mut Reader,
+        def: &StructDef,
+        depth: usize,
+        settings: bool,
+    ) -> Result<Value> {
         let total = def.schema_len();
         let mut fragments = vec![];
         loop {
@@ -492,7 +514,22 @@ impl Decoder<'_> {
                     set
                 };
                 values[index] = Some(if zero {
-                    Value::Default
+                    match &def.fields[field].ty {
+                        Type::Plain(Kind::Float | Kind::Double | Kind::Real) if settings => {
+                            Value::Float(0.)
+                        }
+                        Type::Plain(
+                            Kind::Byte
+                            | Kind::Int8
+                            | Kind::Int16
+                            | Kind::Int
+                            | Kind::Int64
+                            | Kind::UInt16
+                            | Kind::UInt32
+                            | Kind::UInt64,
+                        ) if settings => Value::Int(0),
+                        _ => Value::Default,
+                    }
                 } else {
                     self.value(r, &def.fields[field].ty, depth)
                         .with_context(|| format!("{}.{}", def.name, def.fields[field].name))?
@@ -539,5 +576,35 @@ pub(super) fn row_struct(reflection: &Reflection, names: &[String]) -> Result<Ar
         [one] => reflection.structure(one),
         [] => bail!("行の構造体を特定できません"),
         many => bail!("行の構造体の候補が複数あります: {}", many.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod zero_mask_tests {
+    use super::*;
+    use crate::assets::reflect::Field;
+
+    #[test]
+    fn masked_setting_overrides_default_but_skipped_setting_does_not() {
+        let schema = StructDef {
+            name: "Settings".into(),
+            size: 8,
+            fields: ["inherited", "overridden"]
+                .map(|name| Field {
+                    name: name.into(),
+                    dim: 1,
+                    ty: Type::Plain(Kind::Int),
+                })
+                .into(),
+        };
+        let d = Decoder { names: &[] };
+        let bytes = [0x81, 0x03, 0x01];
+        let read = |settings| {
+            d.decode_fields(&mut Reader::new(&bytes), &schema, 0, settings)
+                .unwrap()
+        };
+        assert!(read(true).get("inherited").unwrap().is_default());
+        assert_eq!(serde_json::to_value(read(true)).unwrap()["overridden"], 0);
+        assert!(read(false).get("overridden").unwrap().is_default());
     }
 }

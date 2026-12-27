@@ -198,17 +198,14 @@ impl Events<'_> {
             }
             let duration = e.landed - e.launched;
             let control = numeric((duration - 1) / SECOND + 1, (real - 1) / SECOND, 60);
-            let label = if index == latest {
-                "直近。最終発生記録も同期。"
-            } else {
-                ""
-            };
+            let mut detail="Extended mode 専用。着地までの時間と発生順を維持します。配置と回収状態は変更しません。".to_owned();
+            if index == latest {
+                detail.push_str("\n直近のイベントです。最終発生記録も更新します。");
+            }
             if let Some(secs) = self.field(
                 format!("supply-age/{i}"),
                 format!("{name} {i}・発生からの経過秒数"),
-                format!(
-                    "Extended mode 専用。{label}着地までの時間と発生順を維持。配置・回収状態は変更しません"
-                ),
+                detail,
                 (real - e.launched) / SECOND,
                 control,
             )? {
@@ -236,7 +233,7 @@ impl Events<'_> {
             }
         }
         if valid {
-            let max = (real - date) / SECOND;
+            let max = (real - events[latest].launched) / SECOND;
             let control = if self.mode == Mode::Cheat && max > 0 {
                 numeric(0, max, 10)
             } else {

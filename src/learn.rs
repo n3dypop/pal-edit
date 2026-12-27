@@ -60,6 +60,7 @@ pub struct Learn {
     /// Unavailable if the encounter and capture overrides cannot be linked.
     pub high_moves: Vec<String>,
     pub high_level: Option<u8>,
+    pub high_error: Option<String>,
     /// Special egg pools. These are not general breeding permissions.
     pub eggs: BTreeMap<String, BTreeSet<String>>,
     /// A legal breeding item grants both parents' equipped, inheritable moves.
@@ -86,7 +87,8 @@ pub struct Learn {
 
 impl Learn {
     pub fn load(assets: &Assets) -> Result<Self> {
-        let ids = enumeration(assets.path(), "EPalWazaID::")
+        let ids = assets
+            .enumeration("EPalWazaID::")
             .context("本体の技 ID 対応表を読み取れません")?;
         let mut rules = tables::load(assets, &ids)?;
         rules.humans = humans::load(assets, &rules).context("人間の習得条件を確認できません")?;

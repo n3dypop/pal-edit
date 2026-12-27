@@ -249,7 +249,9 @@ fn snapshot(p: &Pal, stats: &Stats) -> Value {
         "location":location(p), "slot":p.slot, "editable":p.editable,
         "level":stats.level, "exp":stats.exp, "iv":stats.iv, "gender":t.gender,
         "rank":t.rank, "progress":t.progress, "work":t.work,"souls":t.souls,
-        "awakened":t.awakened,"friendship":t.friendship, "favorite":t.favorite,
+        "awakened":t.awakened,"friendship":t.friendship, "favorite":t.favorite, "sealed":t.sealed,
+        "health":t.health, "hunger":t.hunger, "sick":t.sick, "skin":p.skin,
+        "hp":p.vitals.hp,
         "learned":stats.learned,"equipped":stats.equipped,"passives":stats.passives
     })
 }
@@ -325,7 +327,7 @@ impl Game {
             }
         }
         let mut report = json!({
-            "schema":"pal-edit.audit.v1","editor":env!("CARGO_PKG_VERSION"),"game":SUPPORTED_GAME,
+            "schema":"pal-edit.audit.v1","editor":env!("CARGO_PKG_VERSION"),"game":self.assets.version(), "supported_game":SUPPORTED_GAME,
             "total":pals.len(), "initial":initial.len(), "locations":places,
             "verdicts":status, "species":species
         });

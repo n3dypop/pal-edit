@@ -22,7 +22,6 @@ pub(super) const NIGHT: u32 = 0x76d2ff;
 
 /// One species' map, ready to draw.
 pub(crate) struct Habitat {
-    pub(super) sheet: usize,
     pub(super) tree: bool,
     /// Top left and side of the cut, in the sheet's 0..1 coordinates.
     pub(super) crop: [f64; 3],
@@ -31,59 +30,58 @@ pub(crate) struct Habitat {
     pub(super) layers: Vec<(u32, &'static str, Arc<RenderImage>)>,
 }
 
-pub(crate) type HabitatArt = std::cell::RefCell<HashMap<String, Option<Arc<Habitat>>>>;
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) struct HabitatKey {
+    day: Vec<[u32; 2]>,
+    night: Vec<[u32; 2]>,
+    sheet: usize,
+}
+impl HabitatKey {
+    fn new(day: &[[f32; 2]], night: &[[f32; 2]], sheet: usize) -> Self {
+        let bits = |pts: &[[f32; 2]]| pts.iter().map(|p| p.map(f32::to_bits)).collect();
+        Self {
+            day: bits(day),
+            night: bits(night),
+            sheet,
+        }
+    }
+}
+pub(crate) type HabitatArt = std::cell::RefCell<HashMap<HabitatKey, Option<Arc<Habitat>>>>;
 
 impl Editor {
-    /// The map of these points and the sheet's art, made once. None while
-    /// the sheets are being read, or when no point falls on a sheet.
-    pub(super) fn habitat(
+    pub(super) fn habitats(
         &self,
         day: &[[f32; 2]],
         night: &[[f32; 2]],
-    ) -> Option<(Arc<Habitat>, Arc<RenderImage>)> {
+    ) -> Vec<(Arc<Habitat>, Arc<RenderImage>)> {
         self.sheets_wanted.set(true);
-        let sheets = self.sheets.as_ref()?;
-        let first = day.first().or(night.first())?;
-        let key = format!("{}/{}/{:?}", day.len(), night.len(), first);
-        let made = self.habitat_art.borrow().get(&key).cloned();
-        let made = match made {
-            Some(h) => h,
-            None => {
-                let h = build(sheets, day, night).map(Arc::new);
-                self.habitat_art.borrow_mut().insert(key, h.clone());
-                h
-            }
-        }?;
-        let photo = sheets.get(made.sheet)?.1.clone();
-        Some((made, photo))
+        let Some(sheets) = self.sheets.as_ref() else {
+            return Vec::new();
+        };
+        let mut cache = self.habitat_art.borrow_mut();
+        sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (bounds, photo))| {
+                let key = HabitatKey::new(day, night, i);
+                let h = cache
+                    .entry(key)
+                    .or_insert_with(|| build(*bounds, day, night).map(Arc::new))
+                    .as_ref()?;
+                Some((h.clone(), photo.clone()))
+            })
+            .collect()
     }
 }
 
-fn build(
-    sheets: &[(MapBounds, Arc<RenderImage>)],
-    day: &[[f32; 2]],
-    night: &[[f32; 2]],
-) -> Option<Habitat> {
+fn build(b: MapBounds, day: &[[f32; 2]], night: &[[f32; 2]]) -> Option<Habitat> {
     let uv = |b: &MapBounds, p: &[f32; 2]| b.project([f64::from(p[0]), f64::from(p[1]), 0.]);
-    let (sheet, b) = sheets
-        .iter()
-        .enumerate()
-        .map(|(i, (b, _))| {
-            (
-                i,
-                *b,
-                day.iter()
-                    .chain(night)
-                    .filter(|p| uv(b, p).is_some())
-                    .count(),
-            )
-        })
-        .filter(|(_, _, n)| *n > 0)
-        .max_by_key(|(_, _, n)| *n)
-        .map(|(i, b, _)| (i, b))?;
     let on =
         |list: &[[f32; 2]]| -> Vec<[f64; 2]> { list.iter().filter_map(|p| uv(&b, p)).collect() };
     let (d, n) = (on(day), on(night));
+    if d.is_empty() && n.is_empty() {
+        return None;
+    }
     let all = d.iter().chain(&n);
     let (mut lo, mut hi) = ([1f64; 2], [0f64; 2]);
     for p in all {
@@ -149,7 +147,6 @@ fn build(
         }
     }
     Some(Habitat {
-        sheet,
         tree: b.tree,
         crop,
         layers,
@@ -185,6 +182,7 @@ pub(super) fn habitat_maps(t: Palette, h: &Habitat, photo: Arc<RenderImage>) -> 
                     .top_0()
                     .size(px(side)),
             );
+        // The colour of the circles, then the game's time of day marks.
         let key = row()
             .gap_1()
             .child(
@@ -195,8 +193,27 @@ pub(super) fn habitat_maps(t: Palette, h: &Habitat, photo: Arc<RenderImage>) -> 
                     .border_1()
                     .border_color(rgb(t.border)),
             )
+            .when(label.contains('昼'), |d| {
+                d.child(Icon::TimeDay.view(14., t.fg))
+            })
+            .when(label.contains('夜'), |d| {
+                d.child(Icon::TimeNight.view(14., t.fg))
+            })
             .child(txt(*label, 12., t.fg));
         maps = maps.child(col().gap_1().child(map).child(key));
     }
     maps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HabitatKey;
+    #[test]
+    fn map_cache_retains_full_day_night_and_sheet_identity() {
+        let points = [[1., 2.], [3., 4.]];
+        let key = HabitatKey::new(&points, &[], 0);
+        assert!(key != HabitatKey::new(&[[1., 2.], [3., 5.]], &[], 0));
+        assert!(key != HabitatKey::new(&points, &[], 1));
+        assert!(key != HabitatKey::new(&[], &points, 0));
+    }
 }

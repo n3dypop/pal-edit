@@ -4,7 +4,7 @@
 //! exact damage, which the game works out natively.
 use super::{Ctx, Entry, element_index, field, low, num, text};
 use crate::assets::GameSettings;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct Data {
@@ -46,6 +46,15 @@ pub struct Move {
     pub element: u8,
     pub power: f64,
     pub cool: f64,
+    /// A legal SkillCard item identifies this move.
+    pub fruit: bool,
+}
+
+fn fruit_key(item: &str, row: &super::Value) -> Option<String> {
+    let id = super::bare(text(row, "WazaID")?);
+    (field(row, "bLegalInGame") == &super::Value::Bool(true)
+        && item.eq_ignore_ascii_case(&format!("SkillCard_{id}")))
+    .then(|| low(id))
 }
 
 #[derive(Clone, Debug)]
@@ -108,9 +117,10 @@ impl Data {
                 Move {
                     key: low(id),
                     name,
-                    element: text(r, "Element").and_then(element_index).unwrap_or(1),
+                    element: element_index(super::waza_element(r)).unwrap_or(0),
                     power,
                     cool: num(r, "CoolTime"),
+                    fruit: false,
                 },
             );
         }
@@ -230,6 +240,11 @@ impl Data {
         let mut foods = vec![];
         let mut weapons = vec![];
         for (id, r) in cx.rows("DT_ItemDataTable") {
+            if let Some(key) = fruit_key(id, r)
+                && let Some(m) = moves.get_mut(&key)
+            {
+                m.fruit = true;
+            }
             // As the guide's item list: only what the game marks legal.
             if field(r, "bLegalInGame") != &super::Value::Bool(true) {
                 continue;
@@ -326,19 +341,16 @@ impl Data {
     /// each cut again (the game's CalcShotAttack).
     pub fn pal_attack(&self, s: &Species, b: &Build) -> f64 {
         let n = |field: &str| self.settings.number(field);
-        let lv = f64::from(b.level.clamp(1, n("CharacterMaxLevel") as u8));
+        let lv = b.level.clamp(1, (n("CharacterMaxLevel") as u8).max(1));
         let awake = if b.awakened {
-            n("AwakeningStatusMultiply")
+            n("AwakeningStatusMultiply") as f32
         } else {
             1.
         };
-        let talent = 1. + f64::from(b.iv.min(100)) * n("StatusCalculate_Talent_PerAdd");
-        let stars = 1. + f64::from(b.stars.min(4)) * n("StatusCalculate_GenkaiToppa_PerAdd");
-        let raw = (s.attack * awake + s.friend * f64::from(b.trust)) * talent;
-        let scaled = (raw * n("StatusCalculate_LevelMultiply_Attack") * lv
-            + n("StatusCalculate_ConstPlus_Attack"))
-        .trunc();
-        let mut v = (scaled * stars).trunc();
+        let stars = 1. + f32::from(b.stars.min(4)) * n("StatusCalculate_GenkaiToppa_PerAdd") as f32;
+        let raw = s.attack as f32 * awake + s.friend as f32 * f32::from(b.trust);
+        let scaled = crate::gate::scaled_stat(1, raw, b.iv.min(100), lv, |k| n(k) as f32);
+        let mut v = f64::from((scaled * stars).trunc());
         if b.souls > 0 {
             v = (v * (1. + f64::from(b.souls.min(20)) * n("AddAttackPerAttackRank"))).trunc();
         }
@@ -361,36 +373,40 @@ impl Data {
         // The game keeps damage whole and cuts it after each scale; a move
         // also grows with the user's level, then takes the final rate.
         let level =
-            (f64::from(b.level) + 1.).powf(self.setting("WazaAttackerLevelDamage_Power", 0.5));
-        let finish = self.setting("FinalDamageRate_Waza", 0.8);
-        let keys: Vec<&String> = if all {
-            self.moves.keys().collect()
-        } else {
-            s.learn.iter().map(|(_, k)| k).collect()
-        };
+            (f64::from(b.level) + 1.).powf(self.settings.number("WazaAttackerLevelDamage_Power"));
+        let finish = self.settings.number("FinalDamageRate_Waza");
+        let mut keys: BTreeSet<_> = s
+            .learn
+            .iter()
+            .filter(|(lv, _)| !b.learned_only || *lv <= u32::from(b.level))
+            .map(|(_, k)| k)
+            .collect();
+        if all && !b.learned_only {
+            keys.extend(self.moves.values().filter(|m| m.fruit).map(|m| &m.key));
+        }
         let mut out: Vec<MoveScore> = keys
             .into_iter()
             .filter_map(|k| self.moves.get(k))
             .map(|m| {
-                let same = s.elements.contains(&m.element);
+                let same = m.element != 0 && s.elements.contains(&m.element);
                 let boost: f64 = self
                     .chosen(b)
                     .flat_map(|p| p.boosts.iter())
-                    .filter(|(e, _)| *e == m.element)
+                    .filter(|(e, _)| m.element != 0 && *e == m.element)
                     .map(|(_, v)| v)
                     .sum();
-                let mut scale = if same { self.same_element() } else { 1. };
-                scale *= 1. + boost * 0.01;
+                let same_scale = if same { self.same_element() } else { 1. };
                 let matchup = if b.target.is_empty() {
                     b.matchup
                 } else {
                     self.matchup(m.element, &b.target)
                 };
-                scale *= matchup;
-                let hit = ((m.power * attack / 100. * scale).trunc() * level).trunc();
-                let hit = (hit * finish).trunc().max(1.);
+                let hit = damage_steps(
+                    m.power * attack / 100.,
+                    [same_scale, 1. + boost * 0.01, matchup, level, finish],
+                );
                 let wait = if b.riding { 0. } else { b.lag.max(0.) };
-                let cycle = (m.cool / self.setting("OtomoWazaCoolDownSpeedRate", 1.).max(0.01)
+                let cycle = (m.cool / self.settings.number("OtomoWazaCoolDownSpeedRate").max(0.01)
                     + wait)
                     .max(0.5);
                 MoveScore {
@@ -400,27 +416,39 @@ impl Data {
                     boost,
                     matchup,
                     hit,
-                    low: (hit * self.setting("DamageRandomRate_Min", 0.9)).trunc(),
-                    high: (hit * self.setting("DamageRandomRate_Max", 1.1)).trunc(),
+                    low: (hit * self.settings.number("DamageRandomRate_Min")).trunc(),
+                    high: (hit * self.settings.number("DamageRandomRate_Max")).trunc(),
                     per_second: hit / cycle,
                     cycle,
                 }
             })
             .collect();
-        out.sort_by(|a, b| b.per_second.total_cmp(&a.per_second));
+        out.sort_by(|a, b| {
+            b.per_second
+                .total_cmp(&a.per_second)
+                .then_with(|| a.key.cmp(&b.key))
+        });
         out
     }
 
     /// The player's attack with status points and a dish.
     pub fn player_attack(&self, points: u32, food: Option<&Food>) -> f64 {
-        let base = 100. + self.power_per_point() * f64::from(points);
+        let base = 100. + self.power_per_point() * f64::from(points.min(50));
         base * (1. + food.map_or(0., |f| f.attack) * 0.01)
     }
 }
 
 /// The calculator's inputs for one Pal.
-#[derive(Clone, Debug)]
+fn damage_steps(base: f64, factors: [f64; 5]) -> f64 {
+    factors
+        .into_iter()
+        .fold(base.trunc(), |hit, scale| (hit * scale).trunc())
+        .max(1.)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Build {
+    pub learned_only: bool,
     pub level: u8,
     /// Condensation stars, 0 to 4.
     pub stars: u8,
@@ -442,6 +470,7 @@ pub struct Build {
 impl Default for Build {
     fn default() -> Self {
         Self {
+            learned_only: false,
             level: 50,
             stars: 0,
             iv: 50,
@@ -470,4 +499,74 @@ pub struct MoveScore {
     pub high: f64,
     pub per_second: f64,
     pub cycle: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    #[::core::prelude::v1::test]
+    fn fruits_require_a_legal_item_matching_the_skill_id() {
+        use super::super::Value;
+        let item = |legal| {
+            Value::Fields(vec![
+                ("bLegalInGame".into(), Value::Bool(legal)),
+                ("WazaID".into(), Value::Text("EPalWazaID::Fire".into())),
+            ])
+        };
+        assert_eq!(
+            super::fruit_key("SkillCard_Fire", &item(true)).as_deref(),
+            Some("fire")
+        );
+        assert_eq!(super::fruit_key("SkillCard_Fire", &item(false)), None);
+        assert_eq!(super::fruit_key("SkillCard_Ice", &item(true)), None);
+        assert_eq!(super::fruit_key("Other_Fire", &item(true)), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn fruits_add_only_teachable_moves_once_and_exclude_other_species_best_move() {
+        use super::{Build, Data, Move, Species};
+        let mut data = Data::default();
+        for (key, power, fruit) in [
+            ("own", 10., false),
+            ("both", 20., true),
+            ("fruit", 30., true),
+            ("other", 9999., false),
+        ] {
+            data.moves.insert(
+                key.into(),
+                Move {
+                    key: key.into(),
+                    name: key.into(),
+                    element: 0,
+                    power,
+                    cool: 1.,
+                    fruit,
+                },
+            );
+        }
+        let pal = Species {
+            id: "pal".into(),
+            name: "Pal".into(),
+            elements: vec![],
+            attack: 100.,
+            friend: 0.,
+            learn: vec![(1, "own".into()), (51, "both".into())],
+        };
+        let mut build = Build::default();
+        let keys = |b: &Build, all| {
+            data.pal_moves(&pal, b, all)
+                .into_iter()
+                .map(|m| m.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&build, false), ["both", "own"]);
+        assert_eq!(keys(&build, true), ["fruit", "both", "own"]);
+        build.learned_only = true;
+        assert_eq!(keys(&build, true), ["own"]);
+    }
+
+    #[test]
+    fn damage_discards_fractions_at_each_step() {
+        assert_eq!(super::damage_steps(9.9, [1.2, 1.25, 1.5, 1.6, 0.8]), 22.);
+        assert_eq!(super::damage_steps(0., [1.; 5]), 1.);
+    }
 }

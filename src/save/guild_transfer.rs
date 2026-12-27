@@ -69,12 +69,26 @@ impl World {
         self.permission(player, BASE_PAL)
     }
     pub fn may_edit(&self, player: usize, pal: &super::Pal) -> bool {
-        pal.editable
-            && pal.player.is_none_or(|i| i == player)
-            && match pal.location {
-                Location::Camp(n) => self.owned_camp_member(player, n, pal),
-                _ => true,
-            }
+        self.edit_block(player, pal).is_none()
+    }
+
+    /// Shared by the detail view, batch preview and transfer validation.
+    pub fn edit_block(&self, player: usize, pal: &super::Pal) -> Option<&'static str> {
+        if pal.on_expedition {
+            return Some("遠征中です。ゲーム内で帰還させてください");
+        }
+        if pal.player.is_some_and(|i| i != player) {
+            return Some("別のプレイヤーが所有しています");
+        }
+        if !pal.editable {
+            return Some("個体ID、所有者またはセーブ形式を確認できません");
+        }
+        if let Location::Camp(n) = pal.location
+            && !self.owned_camp_member(player, n, pal)
+        {
+            return Some("拠点パルの所属・操作権限を確認できません");
+        }
+        None
     }
 }
 pub(super) fn member_name(
@@ -116,6 +130,12 @@ fn profile(w: &World, g: &Guild, m: &Member) -> Result<usize> {
 }
 
 fn limit(w: &World) -> Result<usize> {
+    ensure!(
+        w.files
+            .as_ref()
+            .is_some_and(|files| files.contains(Path::new("WorldOption.sav"))),
+        "WorldOption.sav がないため人数の上限と再加入の待ち時間を確認できません"
+    );
     let d = w.setting_read(&Updates::new(), Path::new("WorldOption.sav"))?;
     let opts = gvas::open(&d, "/Script/Pal.PalWorldOptionSaveGame")?
         .get("OptionWorldData", "StructProperty:PalOptionWorldSaveData")?
@@ -149,7 +169,10 @@ fn eligibility(w: &World, from: &Guild, to: &Guild, uid: Guid, cap: usize) -> Re
     );
     profile(w, to, to.member(to.admin)?)?;
     if from.admin == uid {
-        ensure!(from.members.len() == 1, "先に管理者を交代してください");
+        ensure!(
+            from.members.len() == 1,
+            "先にギルドマスターを交代してください"
+        );
         ensure!(
             from.camps.is_empty() && from.level == 1 && from.markers.is_empty(),
             "拠点・進行・ピンのあるギルドは解散できません"
@@ -198,6 +221,7 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
                    options: Vec<(String, String)>| {
         let edit = mode == Mode::Cheat && options.len() > 1;
         out.push(Setting {
+            category: None,
             section: SECTION.into(),
             key,
             name,
@@ -210,11 +234,29 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
             },
         });
     };
+    let audit = std::cell::OnceCell::new();
+    let index = || -> Result<&GuildIndex> {
+        audit
+            .get_or_init(|| GuildIndex::read(&data, &fields))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+    };
+    let blocked = if source.admin == uid && source.members.len() > 1 {
+        index()
+            .and_then(|idx| {
+                shared(&data, idx, source, false)?;
+                character_refs(w, &data, idx, source, uid, false)
+            })
+            .err()
+            .map(|e| format!("{e:#}"))
+    } else {
+        None
+    };
     let mut promote = vec![("keep".into(), "変更なし".into())];
     for (i, m) in source.members.iter().enumerate() {
         let eligible = profile(w, source, m).is_ok();
         let mut roles = Vec::new();
-        let can_manage = source.admin == uid && m.user != uid && eligible;
+        let can_manage = source.admin == uid && m.user != uid && eligible && blocked.is_none();
         if can_manage {
             promote.push((i.to_string(), format!("{}　#{}", m.name, i + 1)));
             if mode == Mode::Cheat {
@@ -248,10 +290,15 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
                 } else {
                     "不可"
                 },
-                if eligible {
-                    ""
+                if !eligible {
+                    "　本人データ未確認".to_string()
+                } else if m.user != uid {
+                    blocked
+                        .as_ref()
+                        .map(|r| format!("　{r}"))
+                        .unwrap_or_default()
                 } else {
-                    "　本人データ未確認"
+                    String::new()
                 }
             ),
             value,
@@ -263,7 +310,13 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
         add(
             "master".into(),
             "マスター交代".into(),
-            "Extended mode 専用。新マスターと現マスターの役職を交換します。".into(),
+            if let Some(reason) = &blocked {
+                reason.clone()
+            } else if promote.len() <= 1 {
+                "交代できるメンバーがいません。ほかのメンバーのセーブを確認してください。".into()
+            } else {
+                "Extended mode 専用。新マスターと現マスターの役職を交換します。".into()
+            },
             if available {
                 "keep".into()
             } else {
@@ -273,13 +326,31 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
         );
     }
     let capacity = limit(w);
+    let source_check = std::cell::OnceCell::new();
     for (i, g) in groups.iter().enumerate() {
         if g.id == current {
             continue;
         }
         let check = capacity.as_ref().map_err(|e| format!("{e}")).and_then(|n| {
             eligibility(w, source, g, uid, *n)
-                .and_then(|()| transfer_check(w, &data, &fields, source, g, player))
+                .and_then(|()| {
+                    let idx = index()?;
+                    source_check
+                        .get_or_init(|| {
+                            shared(&data, idx, source, source.members.len() == 1)?;
+                            let moved = character_refs(w, &data, idx, source, uid, true)?;
+                            ensure!(
+                                moved.contains_key(&w.profiles[player].instance),
+                                "移行条件を確認できません"
+                            );
+                            refs_free(&data, &fields, uid)
+                        })
+                        .as_ref()
+                        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                    shared(&data, idx, g, false)?;
+                    character_refs(w, &data, idx, g, uid, false)?;
+                    Ok(())
+                })
                 .map_err(|e| format!("{e}"))
         });
         let status=match &check{
@@ -290,7 +361,7 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
         let available = mode == Mode::Cheat && check.is_ok();
         add(
             format!("join/{i}"),
-            format!("{} に移行　#{}", g.title, i + 1),
+            format!("{}に移行　#{}", g.title, i + 1),
             format!(
                 "{} 人　・　{}拠点　・　Extended mode 専用　{}",
                 g.members.len(),
@@ -305,7 +376,7 @@ pub(super) fn inspect(w: &World, player: usize, _: &Game, mode: Mode) -> Result<
             if available {
                 vec![
                     ("keep".into(), "変更なし".into()),
-                    ("guest".into(), format!("{} をゲストとして移行", this.name)),
+                    ("guest".into(), format!("{}をゲストとして移行", this.name)),
                 ]
             } else {
                 vec![]
@@ -327,7 +398,7 @@ fn refs_free(d: &[u8], fields: &Fields, user: Guid) -> Result<()> {
         if let Some(t) = fields.map.get(key) {
             ensure!(
                 !d[t.body.clone()].windows(16).any(|v| v == user),
-                "移行元に作業・建築・次元保管の参照があります"
+                "移行元に作業・建築・パル次元ストレージの参照があります。ゲーム内で作業を解除し、建築物とパル次元ストレージの所有を確認してください"
             );
         }
     }
@@ -336,46 +407,110 @@ fn refs_free(d: &[u8], fields: &Fields, user: Guid) -> Result<()> {
 
 /// Every check the move to `to` makes when applied, so the list offers
 /// only moves that can be applied.
-fn transfer_check(
-    w: &World,
-    d: &[u8],
-    fields: &Fields,
-    from: &Guild,
-    to: &Guild,
-    player: usize,
-) -> Result<()> {
-    let user = w.profiles[player].user;
-    shared(d, fields, from, from.members.len() == 1)?;
-    let moved = character_refs(w, d, fields, from, user, true)?;
-    ensure!(
-        moved.contains_key(&w.profiles[player].instance),
-        "移行条件を確認できません"
-    );
-    shared(d, fields, to, false)?;
-    character_refs(w, d, fields, to, user, false)?;
-    refs_free(d, fields, user)
+// Build one index per snapshot. Membership and every reverse link still
+// have to agree, including characters outside the source guild.
+struct CharacterRef {
+    iid: Guid,
+    uid: Guid,
+    owner: Option<Guid>,
+    player: bool,
+    offset: usize,
+    assigned: bool,
+    name: Option<String>,
 }
-
-fn check_camps(d: &[u8], fields: &Fields, g: &Guild) -> Result<()> {
-    let (n, mut r) = fields.get("BaseCampSaveData", MAP)?.map(d)?;
+#[derive(Default)]
+struct GuildIndex {
+    characters: HashMap<Guid, Vec<CharacterRef>>,
+    camps: HashMap<Guid, Vec<(Guid, Guid)>>,
+    extra: HashMap<Guid, Vec<(Range<usize>, Fields)>>,
+    stores: HashMap<Guid, Vec<(Range<usize>, Fields)>>,
+}
+impl GuildIndex {
+    fn read(d: &[u8], fields: &Fields) -> Result<Self> {
+        let mut idx = Self::default();
+        let (n, mut r) = fields.get("CharacterSaveParameterMap", MAP)?.map(d)?;
+        for _ in 0..n {
+            let key = r.fields()?;
+            let iid = key.guid(d, "InstanceId")?;
+            let uid = key.guid(d, "PlayerUId")?;
+            let value = r.fields()?;
+            let mut raw = value.raw(d)?;
+            let inner = raw.fields()?;
+            let param = inner
+                .get(
+                    "SaveParameter",
+                    "StructProperty:PalIndividualCharacterSaveParameter",
+                )?
+                .fields(d)?;
+            let player = param.flag("IsPlayer")?;
+            let owner = param
+                .optional("OwnerPlayerUId", "StructProperty:Guid")?
+                .map(|t| t.value::<16>(d))
+                .transpose()?;
+            let offset = raw.offset() + 4;
+            let trailer = raw.take(24)?;
+            raw.done()?;
+            let gid: Guid = trailer[4..20].try_into()?;
+            idx.characters.entry(gid).or_default().push(CharacterRef {
+                iid,
+                uid,
+                owner,
+                player,
+                offset,
+                assigned: super::expedition::assigned(d, &param),
+                name: player
+                    .then(|| param.get("NickName", "StrProperty")?.text(d))
+                    .transpose()
+                    .ok()
+                    .flatten(),
+            });
+        }
+        r.done()?;
+        let (n, mut r) = fields.get("BaseCampSaveData", MAP)?.map(d)?;
+        for _ in 0..n {
+            let key = r.take(16)?;
+            let f = r.fields()?;
+            let mut raw = f.raw(d)?;
+            ensure!(raw.take(16)? == key, "拠点IDが一致しません");
+            raw.string()?;
+            let tail = raw.take(201)?;
+            raw.done()?;
+            let gid: Guid = tail[85..101].try_into()?;
+            idx.camps
+                .entry(gid)
+                .or_default()
+                .push((key.try_into()?, tail[181..197].try_into()?));
+        }
+        r.done()?;
+        for (key, map) in [
+            ("GuildExtraSaveDataMap", &mut idx.extra),
+            ("ItemContainerSaveData", &mut idx.stores),
+        ] {
+            let (n, mut r) = fields.get(key, MAP)?.map(d)?;
+            for _ in 0..n {
+                let start = r.offset();
+                let id = if key == "ItemContainerSaveData" {
+                    r.fields()?.guid(d, "ID")?
+                } else {
+                    r.take(16)?.try_into()?
+                };
+                let f = r.fields()?;
+                map.entry(id).or_default().push((start..r.offset(), f));
+            }
+            r.done()?;
+        }
+        Ok(idx)
+    }
+}
+fn check_camps(idx: &GuildIndex, g: &Guild) -> Result<()> {
     let mut camps = g.camps.clone();
     let mut boxes = g.boxes.clone();
-    for _ in 0..n {
-        let key = r.take(16)?;
-        let f = r.fields()?;
-        let mut raw = f.raw(d)?;
-        ensure!(raw.take(16)? == key, "拠点IDが一致しません");
-        raw.string()?;
-        let tail = raw.take(201)?;
-        raw.done()?;
-        if tail[85..101] == g.id {
-            ensure!(
-                camps.remove(key) && boxes.remove(&tail[181..197]),
-                "ギルドと拠点の接続が一致しません"
-            );
-        }
+    for (key, storage) in idx.camps.get(&g.id).into_iter().flatten() {
+        ensure!(
+            camps.remove(key.as_slice()) && boxes.remove(storage.as_slice()),
+            "ギルドと拠点の接続が一致しません"
+        );
     }
-    r.done()?;
     ensure!(
         camps.is_empty() && boxes.is_empty(),
         "拠点の参照が不足しています"
@@ -388,17 +523,10 @@ struct Shared {
     chest: Guid,
     storage: Range<usize>,
 }
-fn shared(d: &[u8], world: &Fields, g: &Guild, retire: bool) -> Result<Shared> {
-    check_camps(d, world, g)?;
-    let (n, mut r) = world.get("GuildExtraSaveDataMap", MAP)?.map(d)?;
+fn shared(d: &[u8], idx: &GuildIndex, g: &Guild, retire: bool) -> Result<Shared> {
+    check_camps(idx, g)?;
     let mut guild = None;
-    for _ in 0..n {
-        let pos = r.offset();
-        let gid = r.take(16)?;
-        let f = r.fields()?;
-        if gid != g.id {
-            continue;
-        }
+    for (range, f) in idx.extra.get(&g.id).into_iter().flatten() {
         ensure!(guild.is_none(), "共有データが重複しています");
         let store = f
             .get(
@@ -450,19 +578,11 @@ fn shared(d: &[u8], world: &Fields, g: &Guild, retire: bool) -> Result<Shared> {
             );
             data.done()?;
         }
-        guild = Some((pos..r.offset(), cid));
+        guild = Some((range.clone(), cid));
     }
-    r.done()?;
     let (extra, chest) = guild.context("ギルドの共有データがありません")?;
-    let (n, mut r) = world.get("ItemContainerSaveData", MAP)?.map(d)?;
     let mut storage = None;
-    for _ in 0..n {
-        let from = r.offset();
-        let cid = r.fields()?.guid(d, "ID")?;
-        let f = r.fields()?;
-        if cid != chest {
-            continue;
-        }
+    for (range, f) in idx.stores.get(&chest).into_iter().flatten() {
         ensure!(
             storage.is_none()
                 && f.get("BelongInfo", "StructProperty:PalItemContainerBelongInfo")?
@@ -484,12 +604,11 @@ fn shared(d: &[u8], world: &Fields, g: &Guild, retire: bool) -> Result<Shared> {
                     && f.integer(d, "SlotNum")? == 54
                     && raw.take(25)? == [0; 25]
                     && raw.done().is_ok(),
-                "空の標準倉庫だけが解散対象です"
+                "共有倉庫が空で標準仕様のときだけギルドを解散できます"
             );
         }
-        storage = Some(from..r.offset());
+        storage = Some(range.clone());
     }
-    r.done()?;
     Ok(Shared {
         extra,
         chest,
@@ -500,7 +619,7 @@ fn shared(d: &[u8], world: &Fields, g: &Guild, retire: bool) -> Result<Shared> {
 fn character_refs(
     w: &World,
     d: &[u8],
-    fields: &Fields,
+    idx: &GuildIndex,
     g: &Guild,
     actor: Guid,
     moving: bool,
@@ -519,49 +638,44 @@ fn character_refs(
     }
     let mut members = HashSet::new();
     let mut changes = HashMap::new();
-    let pals = w.pals[..w.index.normal]
-        .iter()
-        .map(|p| (p.instance, p))
-        .collect::<HashMap<_, _>>();
-    let (n, mut r) = fields.get("CharacterSaveParameterMap", MAP)?.map(d)?;
-    for _ in 0..n {
-        let key = r.fields()?;
-        let iid = key.guid(d, "InstanceId")?;
-        let uid = key.guid(d, "PlayerUId")?;
-        let value = r.fields()?;
-        let mut raw = value.raw(d)?;
-        let inner = raw.fields()?;
-        let param = inner
-            .get(
-                "SaveParameter",
-                "StructProperty:PalIndividualCharacterSaveParameter",
-            )?
-            .fields(d)?;
-        let player = param.flag("IsPlayer")?;
-        let owner = param
-            .optional("OwnerPlayerUId", "StructProperty:Guid")?
-            .map(|t| t.value::<16>(d))
-            .transpose()?;
-        let offset = raw.offset() + 4;
-        let trailer = raw.take(24)?;
-        raw.done()?;
+    let pals = if moving {
+        ensure!(
+            !idx.characters.iter().any(|(gid, rows)| *gid != g.id
+                && rows
+                    .iter()
+                    .any(|c| c.uid == actor || c.owner == Some(actor))),
+            "移行する個体が別ギルドにも登録されています"
+        );
+        w.pals[..w.index.normal]
+            .iter()
+            .map(|p| (p.instance, p))
+            .collect::<HashMap<_, _>>()
+    } else {
+        HashMap::new()
+    };
+    for c in idx.characters.get(&g.id).into_iter().flatten() {
+        let CharacterRef {
+            iid,
+            uid,
+            owner,
+            player,
+            offset,
+            ..
+        } = *c;
         let mine = moving && (owner == Some(actor) || uid == actor);
-        if trailer[4..20] != g.id {
-            ensure!(!mine, "移行する個体が別ギルドにも登録されています");
-            continue;
-        }
+        let trailer = &d[offset - 4..offset + 20];
         ensure!(
             handles.remove(&iid) == Some(uid),
             "個体の所属とギルド名簿が一致しません"
         );
         ensure!(
-            !super::expedition::assigned(d, &param),
+            !c.assigned,
             "ギルドの遠征中の個体を帰還させてから変更してください"
         );
         if player {
             let m = g.member(uid)?;
             ensure!(
-                members.insert(uid) && param.get("NickName", "StrProperty")?.text(d)? == m.name,
+                members.insert(uid) && c.name.as_ref() == Some(&m.name),
                 "プレイヤー名または個体に不整合があります"
             );
         }
@@ -585,7 +699,6 @@ fn character_refs(
         }
         changes.insert(iid, offset);
     }
-    r.done()?;
     ensure!(
         handles.is_empty() && members.len() == g.members.len(),
         "個体・メンバーの記録が不足しています"
@@ -692,9 +805,10 @@ pub(super) fn apply(
     let (key, value) = changes.first_key_value().context("操作がありません")?;
     let moving = key.starts_with("join/");
     let retire = moving && g.members.len() == 1;
-    let source = shared(&d, &fields, g, retire)?;
+    let idx = GuildIndex::read(&d, &fields)?;
+    let source = shared(&d, &idx, g, retire)?;
     let mut p = Patches::default();
-    let moved = character_refs(w, &d, &fields, g, user, moving)?;
+    let moved = character_refs(w, &d, &idx, g, user, moving)?;
     let expected;
     let mut successor = None;
     let mut role_update = None;
@@ -707,8 +821,8 @@ pub(super) fn apply(
             "移行条件を確認できません"
         );
         eligibility(w, g, to, user, limit(w)?)?;
-        shared(&d, &fields, to, false)?;
-        character_refs(w, &d, &fields, to, user, false)?;
+        shared(&d, &idx, to, false)?;
+        character_refs(w, &d, &idx, to, user, false)?;
         refs_free(&d, &fields, user)?;
         relocate(&mut p, &d, &fields, g, to, actor, &moved)?;
         if retire {
@@ -780,8 +894,9 @@ pub(super) fn apply(
     if let Some((id, role)) = role_update {
         ensure!(dest.member(id)?.role == role, "変更後の役職が一致しません");
     }
-    shared(&after, &fields, dest, false)?;
-    character_refs(w, &after, &fields, dest, user, false)?;
+    let idx = GuildIndex::read(&after, &fields)?;
+    shared(&after, &idx, dest, false)?;
+    character_refs(w, &after, &idx, dest, user, false)?;
     if retire {
         ensure!(
             !after
@@ -798,8 +913,8 @@ pub(super) fn apply(
             old.members.len() + 1 == g.members.len() && old.member(user).is_err(),
             "元のギルドの所属が一致しません"
         );
-        character_refs(w, &after, &fields, old, user, false)?;
-        shared(&after, &fields, old, false)?;
+        character_refs(w, &after, &idx, old, user, false)?;
+        shared(&after, &idx, old, false)?;
     }
     let parsed = super::roster::parse(&after, &w.profiles, true)?;
     let mut routes = w.index.routes.clone();

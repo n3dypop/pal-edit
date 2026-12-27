@@ -70,6 +70,16 @@ impl FloorPlan {
         ids: &BTreeSet<usize>,
         dest: [i64; 3],
     ) -> Result<Changes> {
+        self.import_layout_at(path, anchor, ids, dest.map(|x| x as f64))
+    }
+
+    pub fn import_layout_at(
+        &self,
+        path: &Path,
+        anchor: usize,
+        ids: &BTreeSet<usize>,
+        dest: [f64; 3],
+    ) -> Result<Changes> {
         let members = self.layout_members(anchor, ids)?;
         ensure!(
             path.extension()
@@ -87,7 +97,7 @@ impl FloorPlan {
             layout.anchor == self.selections[&anchor].kind && layout.members.len() == members.len(),
             "基準設備の種類と台数を配置図に合わせてください"
         );
-        let origin = self.translated(anchor, &BTreeSet::from([anchor]), dest)?[0];
+        let origin = self.translated_at(anchor, &BTreeSet::from([anchor]), dest)?[0];
         let plane = self.plane(anchor, dest[2])?;
         let mut moved = vec![origin];
         for (saved, t) in layout.members.iter().zip(members) {

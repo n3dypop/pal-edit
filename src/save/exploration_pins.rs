@@ -2,7 +2,7 @@ use super::*;
 use crate::save::{
     atlas::{
         Bounds,
-        pins::{LIMIT, Pins},
+        pins::{self, Pins},
     },
     edit::{tag_bytes, text_value},
 };
@@ -14,16 +14,34 @@ const VECTOR: &str = "StructProperty:Vector";
 
 impl Document<'_> {
     pub(super) fn pins(&mut self, f: &Fields) -> Result<()> {
-        let owner = self.world.profiles[self.player].user;
-        if owner[..12] != [0; 12] || owner[12..] != 1u32.to_le_bytes() {
+        if !self.world.is_host(self.player) {
             return Ok(());
         }
         let d = self.data;
+        let Some(limit) = pins::limit(self.game) else {
+            self.add(
+                MAP,
+                "pins/unavailable",
+                "個人ピンの追加・削除",
+                "本体の個人ピン上限を確認できません",
+                "",
+                Control::ReadOnly,
+            )?;
+            return Ok(());
+        };
         let list = f.optional(KEY, ARRAY)?;
         let mut rows = Vec::new();
         if let Some(list) = list {
             let (n, mut r) = list.reader(d).struct_array(KEY, ITEM)?;
-            if n > LIMIT {
+            if n > limit {
+                self.add(
+                    MAP,
+                    "pins/unavailable",
+                    "個人ピンの追加・削除",
+                    format!("個人ピンは最大 {limit} 件です"),
+                    n,
+                    Control::ReadOnly,
+                )?;
                 return Ok(());
             }
             for _ in 0..n {
@@ -51,7 +69,7 @@ impl Document<'_> {
                     .map(|t| t.value(d).map(i32::from_le_bytes))
                     .transpose()?
                     .unwrap_or(0);
-                if !(0..=6).contains(&kind)
+                if !(0..i32::from(pins::KINDS)).contains(&kind)
                     || coords[2] != 0.
                     || !coords.iter().all(|v| v.is_finite())
                 {
@@ -65,10 +83,10 @@ impl Document<'_> {
         let Some(value) = self.add(
             MAP,
             "pins",
-            format!("個人ピンの追加・削除　{} / {LIMIT}", rows.len()),
-            "地上の地図で地点を指定。直接入力は X,Y,種類（0〜6）、削除は -番号。複数は空白区切り。",
+            format!("個人ピンの追加・削除　{} / {limit}", rows.len()),
+            "地上の地図で地点を指定。直接入力は X,Y,種類（0〜15）、削除は -番号。複数は空白区切り。",
             "",
-            Control::Text(1400),
+            Control::Text(pins::input_size(limit)),
         )?
         else {
             return Ok(());
@@ -77,7 +95,7 @@ impl Document<'_> {
             !self.changes.keys().any(|k| k.starts_with("local/marker/")),
             "既存ピンの種類・座標の変更と追加・削除は別々に反映してください"
         );
-        let batch = Pins::parse(&value, rows.len())?;
+        let batch = Pins::parse(&value, rows.len(), limit)?;
         ensure!(
             !batch.add.is_empty() || !batch.remove.is_empty(),
             "ピンの変更がありません"

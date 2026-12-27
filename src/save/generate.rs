@@ -3,6 +3,7 @@
 use super::*;
 use rand::Rng;
 
+#[derive(Clone)]
 pub struct Generate {
     pub player: usize,
     pub id: String,
@@ -50,8 +51,11 @@ impl Game {
             .get(&key)
             .context("種別の基礎データがありません")?;
         ensure!(
+            growth.capturable,
+            "捕獲できない種族です。どちらのモードでも生成できません"
+        );
+        ensure!(
             growth.base_hp.is_some()
-                && growth.capturable
                 && self.learn.is_human(id) == row.human
                 && !key.contains("test")
                 && !key.contains("dummy"),
@@ -69,7 +73,7 @@ impl Game {
                     | "vikingboss"
                     | "sorajimaboss"
             ) && !key.starts_with("gym_"),
-            "本人と相棒は「NPC加入」でペアとして受け取ってください"
+            "NPC と相棒は「NPC加入」でペアとして受け取ってください"
         );
         ensure!(!key.contains("quest"), "会話専用の依頼個体は生成できません");
         if mode == Mode::Normal {
@@ -78,7 +82,7 @@ impl Game {
             // visitor, a person on the map, a shop or a recruiter. Ways
             // that end in a capture need a capture rate above 0.
             let acquire = self.acquisition();
-            if key == "worldtreedragon" || acquire.ways(id, npc).is_empty() {
+            if !acquire.available(id, npc) {
                 ensure!(
                     npc.is_none() || acquire.ways(id, None).is_empty(),
                     "この固有NPCが通常のプレイで登場する経路を確認できないため、生成は Extended mode 専用です"
@@ -93,7 +97,7 @@ impl Game {
                     let mut ways: Vec<&str> = routes.iter().map(|r| r.0.label()).collect();
                     ways.dedup();
                     anyhow::bail!(
-                        "この種族がタマゴから生まれるのはボス個体だけです（{}）。ボスでない個体は入手経路を確認できないため、生成は Extended mode 専用です",
+                        "この種族がタマゴから生まれるのはアルファパルだけです（{}）。ボスでない個体は入手経路を確認できないため、生成は Extended mode 専用です",
                         ways.join("・")
                     );
                 }
@@ -106,12 +110,7 @@ impl Game {
             !matches!(key.as_str(), "boss_kingwhale" | "boss_kingwhale_2"),
             "捕獲時に置換されるため、グランジーラの仲間版を選択してください"
         );
-        if key == "boss_kingwhale_otomo" {
-            ensure!(
-                level >= 70,
-                "グランジーラの仲間版は通常戦のLv.70 以上が必要です"
-            );
-        }
+        crate::gate::check_capture_level(&key, level)?;
         let passives = if row.human {
             self.learn
                 .human_passives(id)
@@ -206,10 +205,9 @@ impl Game {
                 && s.passives.iter().all(|id| self.learn.passives.contains(id)),
             "初期パッシブを確認できません"
         );
-        let report = self.validate(&pal, s, mode)?;
+        let report = self.validate_generation(&pal, mode)?;
         ensure!(
-            report.issues.is_empty()
-                || (mode == Mode::Cheat && cheat_only(&pal) && report.issues.len() == 1),
+            report.issues.is_empty(),
             "生成時の習得条件を確認できません　{}",
             report.issues.join(" ／ ")
         );
@@ -275,7 +273,6 @@ impl World {
         let growth = g
             .growth(&preview)
             .context("生成個体の基礎データがありません")?;
-        let base = i64::from(growth.base_hp.context("基礎HPが不明です")?);
         let target = self
             .targets(g, player)
             .into_iter()
@@ -291,7 +288,12 @@ impl World {
             .filter(|slot| *slot >= first)
             .take(count)
             .collect::<Vec<_>>();
-        ensure!(slots.len() == count, "指定位置以降の空き枠が不足しています");
+        ensure!(
+            first != 0 || slots.len() == count,
+            "空き枠が {} 枠足りません",
+            count - slots.len()
+        );
+        ensure!(slots.len() == count, "指定した枠から後の空き枠が足りません");
         let mut rng = rand::rng();
         let mut rows = Vec::with_capacity(count);
         for slot in slots {
@@ -307,10 +309,10 @@ impl World {
                 g.can_be(&pal, &pal.stats.training.gender),
                 "種別の性別条件が一致しません"
             );
-            // Estimated HP for a fresh individual without rank or souls.
-            let lv = i64::from(level);
-            let hp = (500 + 5 * lv + base * lv * (1000 + 3 * i64::from(iv[0])) / 2000) * 1000;
-            rows.push((pal, trained_hp.unwrap_or(hp)));
+            let hp = trained_hp
+                .or_else(|| g.estimated_hp(&pal))
+                .context("基礎HPが不明です")?;
+            rows.push((pal, hp));
         }
         let Some(trained) = trained else {
             return self.insert_new(player, destination, rows);
@@ -349,7 +351,7 @@ impl World {
         {
             ensure!(
                 p.stats == trained.stats && p.location == destination && p.id == id,
-                "テンプレートと再読込結果が一致しません"
+                "テンプレートと再読み込み結果が一致しません"
             );
             verified += 1;
             if p.slot == first_slot {

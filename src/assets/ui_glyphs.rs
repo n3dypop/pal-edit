@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 const UI: &str = "Pal/Content/Pal/Texture/UI";
 
 /// Paths under the game's UI texture folder.
-pub const TEXTURES: [&str; 51] = [
+pub const TEXTURES: [&str; 52] = [
     "Main_Menu/T_icon_paldex_num_get",
     "InGame/T_FolderIcon",
     "Main_Menu/T_icon_money",
@@ -45,8 +45,7 @@ pub const TEXTURES: [&str; 51] = [
     "IngameMenu/T_prt_monitoring_button_1",
     "IngameMenu/T_prt_monitoring_button_2",
     "IngameMenu/T_prt_monitoring_button_3",
-    "IngameMenu/T_icon_basecamp_info_alarmmode",
-    "IngameMenu/T_icon_basecamp_info_workmode",
+    "IngameMenu/T_icon_basecamp_info_alarmmode_0",
     "IngameMenu/T_prt_mission_check",
     "InGame/T_gauge_icon_HP",
     "Main_Menu/T_icon_weight",
@@ -63,13 +62,18 @@ pub const TEXTURES: [&str; 51] = [
     "IngameMenu/Buildup/T_icon_Buildup_Player_10",
     "IngameMenu/Buildup/T_icon_Buildup_Player_11",
     "IngameMenu/Buildup/T_icon_Buildup_Player_12",
+    "Main_Menu/T_icon_timezone_daytime",
+    "Main_Menu/T_icon_timezone_night",
 ];
 
 pub(super) fn load(pak: &Pak, cache: &ArtCache) -> BTreeMap<&'static str, RgbaImage> {
     let mut out = BTreeMap::new();
     for path in TEXTURES {
         let made = cache.image(&file_key(&format!("glyph-{path}")), || {
-            let raw = portraits::texture(pak, &format!("{UI}/{path}")).ok()?;
+            let full = format!("{UI}/{path}");
+            let raw = portraits::texture(pak, &full)
+                .or_else(|_| portraits::bgra_icon_auto(pak, &full))
+                .ok()?;
             let raw = if stencil(&raw) { cut_out(&raw) } else { raw };
             Some(icon_art::symbol(mask(&raw)))
         });

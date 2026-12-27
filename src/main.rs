@@ -1,7 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod placement;
 mod preferences;
+mod save_flow;
 mod search;
 mod theme;
+mod timeline;
+mod typography;
 mod ui;
 use anyhow::{Context as _, Result, ensure};
 use gpui::{prelude::*, *};
@@ -9,9 +13,9 @@ use pal_edit::gate::{SUPPORTED_GAME, SkillChoice, SkillSlot};
 use pal_edit::{Change, Detail, JournalEntry};
 use pal_edit::{
     gate::{CopyRequest, Game, Mode, Report, Variation, WORK_LABELS, cheat_only, gender_name},
-    save::{FEMALE, Location, MALE, MAX_NAME, Pal, Stats, Training, World},
+    save::{FEMALE, GlobalSource, Location, MALE, MAX_NAME, Pal, Stats, Training, World},
 };
-use preferences::{Locations, Motion, Preferences};
+use preferences::{Locations, Motion, Preferences, TextSize};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -66,10 +70,13 @@ fn accept_version(path: &Path) -> bool {
 }
 
 type Changes = BTreeMap<usize, Stats>;
+#[derive(Clone)]
 struct Session {
     // Drag handlers must not retain even a Weak<World>. Staging and undoing
     // copies require exclusive access to the world in the current frame.
     generation: Arc<()>,
+    // Only for repainting the change summary. Saving always validates afresh.
+    summary_validation: std::cell::RefCell<BTreeMap<usize, (Stats, bool)>>,
     world: Arc<World>,
     initial: Arc<[Pal]>,
     dir: PathBuf,
@@ -82,11 +89,14 @@ struct Session {
     batches: Vec<std::ops::Range<usize>>,
     multi: bool,
     marked: BTreeSet<usize>,
+    marked_page: usize,
     journal: Vec<JournalEntry>,
-    rollback: Option<Box<Session>>,
     committed: bool,
     needs_cheat: bool,
+    // Keep the cursor for returning from search, but it is not an
+    // operation target while an empty view is showing.
     selected: usize,
+    selection_active: bool,
     player: usize,
     camps: Vec<usize>,
     grid: ui::Grid,
@@ -94,7 +104,40 @@ struct Session {
 }
 
 impl Session {
-    fn read(game: Option<&Game>, path: &Path) -> Result<Self> {
+    fn standard_change(&self, g: &Game, i: usize, st: &Stats) -> bool {
+        let mut cache = self.summary_validation.borrow_mut();
+        if let Some((previous, result)) = cache.get(&i)
+            && previous == st
+        {
+            return *result;
+        }
+        let result = g.validate_change(&self.world, i, st, Mode::Normal).is_ok();
+        cache.insert(i, (st.clone(), result));
+        result
+    }
+
+    fn choose_global(path: &Path, preference: Option<PathBuf>) -> GlobalSource {
+        GlobalSource::choose(path, preference, |local, configured| {
+            let question = format!(
+                "グローバルパルボックスが 2 か所にあります。ワールドの隣のファイルを使いますか？\nはい　{}\nいいえ　{}\nキャンセルすると、グローバルパルボックスを開かずに続けます。",
+                local.display(),
+                configured.display()
+            );
+            match MessageDialog::new()
+                .set_title("Pal Edit")
+                .set_level(MessageLevel::Warning)
+                .set_description(pal_edit::i18n::text(&question))
+                .set_buttons(MessageButtons::YesNoCancel)
+                .show()
+            {
+                MessageDialogResult::Yes => Some(true),
+                MessageDialogResult::No => Some(false),
+                _ => None,
+            }
+        })
+    }
+
+    fn read(game: Option<&Game>, path: &Path, source: GlobalSource) -> Result<Self> {
         let dimension = path.is_file()
             && path.file_stem().is_some_and(|stem| {
                 stem.to_string_lossy()
@@ -108,11 +151,16 @@ impl Session {
                         .is_some_and(|n| n.eq_ignore_ascii_case("Players"))
                 })
                 .and_then(Path::parent)
-                .context("次元保管はワールド内の Players から選択してください")?
+                .context("パル次元ストレージはワールド内の Players から選択してください")?
         } else {
             path
         };
-        Self::from_world(game, path, World::open_with_storage(input)?, dimension)
+        Self::from_world(
+            game,
+            path,
+            World::open_with_source(input, source)?,
+            dimension,
+        )
     }
     fn from_world(
         game: Option<&Game>,
@@ -133,7 +181,7 @@ impl Session {
         let mut cache = BTreeMap::new();
         let mut labels = vec![];
         let mut icons = vec![];
-        let mut camps = BTreeSet::new();
+        let mut camps = world.camp_numbers().collect::<BTreeSet<_>>();
         for p in &world.pals {
             if let Location::Camp(i) = p.location {
                 camps.insert(i);
@@ -157,11 +205,15 @@ impl Session {
                 .stores()
                 .iter()
                 .find(|s| s.matches_path(path))
-                .context("選んだ次元保管を照合できません")?;
+                .context("選んだパル次元ストレージを照合できません")?;
             if let Some(msg) = &store.problem {
                 anyhow::bail!("{msg}");
             }
-            Some(store.player.context("次元保管の所有者が不明です")?)
+            Some(
+                store
+                    .player
+                    .context("パル次元ストレージの所有者が不明です")?,
+            )
         } else {
             None
         };
@@ -194,9 +246,11 @@ impl Session {
                 .pals
                 .iter()
                 .position(|p| p.location == Location::Dimension && p.player == Some(player))
-                .unwrap_or_default()
         } else {
-            0
+            world
+                .pals
+                .iter()
+                .position(|p| p.player.is_none_or(|id| id == player))
         };
         let search_index = world
             .pals
@@ -215,6 +269,7 @@ impl Session {
         }
         Ok(Self {
             generation: Arc::new(()),
+            summary_validation: Default::default(),
             original_issues: issues.clone(),
             initial: Arc::default(),
             issues,
@@ -228,11 +283,12 @@ impl Session {
             batches: vec![],
             multi: false,
             marked: BTreeSet::new(),
+            marked_page: 0,
             journal: vec![],
-            rollback: None,
             committed: false,
             needs_cheat: false,
-            selected,
+            selected: selected.unwrap_or_default(),
+            selection_active: selected.is_some(),
             camps: camps.into_iter().collect(),
             grid: ui::Grid::new(location),
             search_index,
@@ -240,6 +296,15 @@ impl Session {
     }
     fn visible(&self, p: &Pal) -> bool {
         p.player.is_none_or(|i| i == self.player)
+    }
+    fn selection(&self) -> Option<usize> {
+        (self.selection_active
+            && self
+                .world
+                .pals
+                .get(self.selected)
+                .is_some_and(|p| self.visible(p)))
+        .then_some(self.selected)
     }
     fn pal(&self) -> &Pal {
         &self.world.pals[self.selected]
@@ -299,16 +364,26 @@ fn item_pictures<'a>(
     // inventory with every outfit) is not cut short and kept as missing.
     let mut found = std::collections::HashMap::new();
     for batch in missing.chunks(2048) {
-        found.extend(
-            pal_edit::save::atlas::Atlas::item_icons(g, batch.iter().copied()).unwrap_or_default(),
-        );
+        if let Ok(icons) = pal_edit::save::atlas::Atlas::item_icons(g, batch.iter().copied()) {
+            for id in batch {
+                found.insert(*id, None);
+            }
+            for (id, icon) in icons {
+                if let Some(place) = found.get_mut(id.as_str()) {
+                    *place = Some(icon);
+                }
+            }
+        }
     }
     let mut kept = ITEM_PICTURES.lock().unwrap_or_else(|e| e.into_inner());
     if kept.0 != game {
         *kept = (game, Pictures::new());
     }
     for id in missing {
-        let pic = found.remove(id).map(image_source);
+        let Some(loaded) = found.remove(id) else {
+            continue;
+        };
+        let pic = loaded.map(image_source);
         kept.1.insert(id.to_owned(), pic);
     }
     ids.iter()
@@ -356,11 +431,9 @@ impl Field {
 enum Page {
     Basic,
     Work,
-    Rename,
-    Experience,
 }
 enum Panel {
-    Labels,
+    Studio,
     Parents(Box<ui::Parents>),
     Transform(Box<ui::Transform>),
     Compare(ui::Comparison),
@@ -374,16 +447,18 @@ enum Panel {
     Duplicate(ui::Draft),
     Training(Page),
     Roster,
-    Proof,
+    Proof(ScrollHandle),
     Review,
     Summary,
     Impact(usize, usize),
     Picker(Field, Option<usize>, Vec<SkillChoice>),
 }
 struct Editor {
+    popup: ui::Popup,
+    studio: ui::Studio,
+    timeline: timeline::Timeline,
     paths: Locations,
     refresh_theme: bool,
-    /// A theme change under way: the colours it started from and when.
     /// A theme change under way: the colours it started from, those it
     /// goes to, and when. `colors` holds this frame's blend meanwhile.
     theme_fade: Option<(theme::Palette, theme::Palette, std::time::Instant)>,
@@ -391,7 +466,7 @@ struct Editor {
     resolve: Option<Vec<ui::review_ui::Fix>>,
     /// Passive and move sets, read when first needed.
     preset_store: std::cell::RefCell<Option<ui::skill_preset_ui::Store>>,
-    /// The open preset list under a skill heading.
+    /// The modal skill preset picker for the current individual.
     preset_view: Option<ui::skill_preset_ui::View>,
     theme: Theme,
     colors: Palette,
@@ -424,29 +499,25 @@ struct Editor {
     /// Whether the game's looping effects move, as set and as resolved for
     /// the frame being built; see `ui::effect_ms`.
     motion: Motion,
+    text_size: TextSize,
     /// The language of game text, as in the settings.
     language: String,
+    /// The window's size and place, as kept in the settings.
+    window_place: Option<preferences::Placement>,
     /// The language drop-down that is open, by its id.
     language_open: Option<&'static str>,
     /// The skill preset being named in the editor settings.
     preset_rename: Option<(ui::skill_preset_ui::Group, usize)>,
     animate: bool,
-    /// When the effects' loops started.
-    epoch: std::time::Instant,
-    /// A moving effect was drawn in this frame, so another frame is due.
-    moving: std::cell::Cell<bool>,
-    /// The next effect frame is already scheduled.
-    tick_pending: bool,
-    /// When the last effect frame was asked for.
-    effect_drawn: std::time::Instant,
-    /// When the pending effect frame was scheduled; see `effect_watch`.
-    tick_asked: std::time::Instant,
+    effects: ui::Effects,
     /// Entrances of a new screen or tab, a new page of the grid and another
     /// Pal's details.
     screen_shift: ui::Transition,
-    grid_shift: std::cell::Cell<ui::Transition>,
+    grid_shift: [std::cell::Cell<ui::Transition>; 2],
+    /// Available space in the last roster layout, also used by keyboard actions.
+    roster_wide: std::cell::Cell<bool>,
     /// The place and page the grid last showed.
-    grid_page: std::cell::Cell<Option<(u64, usize)>>,
+    grid_page: [std::cell::Cell<Option<(u64, usize)>>; 2],
     detail_shift: std::cell::Cell<ui::Transition>,
     /// The opening screen, while it shows.
     splash: Option<ui::Splash>,
@@ -462,6 +533,11 @@ struct Editor {
     partner_badges: std::cell::RefCell<std::collections::HashMap<String, Option<Arc<RenderImage>>>>,
     /// The open menu of a pal's card.
     menu: Option<ui::CardMenu>,
+    file_menu: Option<ui::FileMenu>,
+    mod_sweep: Option<std::time::Instant>,
+    mode_pulse: Option<std::time::Instant>,
+    footer_lights: ui::FooterLights,
+    header_lights: ui::HeaderLights,
     /// The keys held at the last press on a card, for Ctrl+click.
     click_mods: Modifiers,
     detail_scroll: ScrollHandle,
@@ -473,11 +549,18 @@ struct Editor {
     filter: search::Filter,
     roster_filter: search::Filter,
     busy: bool,
+    interaction: ui::Interaction,
     notice: String,
     warning: bool,
+    settings_error: Option<String>,
+    labels_error: Option<String>,
+    feedback: save_flow::Feedback,
     pending_world: Option<PathBuf>,
+    pending_copy: Option<PathBuf>,
     dex: Option<Arc<pal_edit::dex::Dex>>,
     /// The guide is being built in the background.
+    dex_generation: u64,
+    dex_request: Option<Option<(pal_edit::dex::Cat, String)>>,
     dex_loading: bool,
     /// Game version and error of a failed background build, so it is not
     /// retried every frame for the same installation.
@@ -490,6 +573,8 @@ struct Editor {
     dex_pending: std::collections::HashSet<String>,
     /// Guide pictures the game has no art for.
     dex_missing: std::collections::HashSet<String>,
+    map_pieces: std::collections::VecDeque<Arc<RenderImage>>,
+    buff_list: UniformListScrollHandle,
 }
 
 /// The file to open a save written to `dir` by: its Level.sav, or the
@@ -669,7 +754,20 @@ fn select_save(dir: Option<&Path>) -> Option<PathBuf> {
 }
 impl Editor {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let prefs = Preferences::load().unwrap_or_default();
+        cx.observe_window_activation(window, |e, w, cx| {
+            if !w.is_window_active() {
+                e.cancel_interaction(w, cx);
+            }
+        })
+        .detach();
+        let settings = Preferences::load();
+        let settings_error = settings
+            .as_ref()
+            .err()
+            .map(|e| format!("設定を読み込めないため Standard mode で起動しました　{e}"));
+        let prefs = settings.unwrap_or_default();
+        let labels = pal_edit::labels::Book::load();
+        let labels_error=labels.as_ref().err().map(|e|format!("タグと削除保護を読み込めません。「タグ・削除保護」で退避して作り直せます　{}　{e:#}",pal_edit::labels::path().unwrap_or_default().display()));
         pal_edit::assets::set_language(&prefs.language);
         pal_edit::save::set_global_file(prefs.paths.global.clone());
         let theme = prefs.theme;
@@ -696,6 +794,9 @@ impl Editor {
         })
         .detach();
         Self {
+            popup: ui::Popup::new(cx),
+            studio: Default::default(),
+            timeline: Default::default(),
             paths: prefs.paths,
             refresh_theme: false,
             theme_fade: None,
@@ -718,7 +819,10 @@ impl Editor {
             detail_scroll: ScrollHandle::new(),
             bag_scroll: ScrollHandle::new(),
             skill_filter: None,
-            labels: pal_edit::labels::Book::load().unwrap_or_default(),
+            labels: labels.unwrap_or_default(),
+            settings_error,
+            labels_error,
+            feedback: Default::default(),
             skill_images: Default::default(),
             grid_focus: cx.focus_handle(),
             last_focus: None,
@@ -726,40 +830,50 @@ impl Editor {
             new_screen: false,
             scale: 1.,
             motion: prefs.motion,
+            text_size: prefs.text_size,
             language: prefs.language.clone(),
+            window_place: prefs.window,
             language_open: None,
             preset_rename: None,
             animate: false,
-            epoch: std::time::Instant::now(),
-            moving: Default::default(),
-            tick_pending: false,
-            effect_drawn: std::time::Instant::now(),
-            tick_asked: std::time::Instant::now(),
             app_icon: Default::default(),
             game_ui: Default::default(),
             partner_badges: Default::default(),
             splash: None,
+            effects: ui::Effects::default(),
             screen_shift: Default::default(),
             grid_shift: Default::default(),
+            roster_wide: Default::default(),
             grid_page: Default::default(),
             detail_shift: Default::default(),
             art_progress: Default::default(),
             prepared: None,
             menu: None,
+            file_menu: None,
+            mod_sweep: None,
+            mode_pulse: None,
+            footer_lights: Default::default(),
+            header_lights: Default::default(),
             click_mods: Modifiers::default(),
             filter: search::Filter::new(cx),
             roster_filter: search::Filter::new(cx),
             busy: false,
+            interaction: ui::Interaction::default(),
             notice: "ゲーム本体のフォルダを選択してください".into(),
             warning: false,
             pending_world: None,
+            pending_copy: None,
             dex: None,
+            dex_generation: 0,
+            dex_request: None,
             dex_loading: false,
             dex_failed: None,
             dex_pics: Default::default(),
             dex_wanted: Default::default(),
             dex_pending: Default::default(),
             dex_missing: Default::default(),
+            map_pieces: Default::default(),
+            buff_list: UniformListScrollHandle::new(),
         }
     }
 
@@ -774,6 +888,8 @@ impl Editor {
             return;
         }
         self.busy = true;
+        self.feedback.receipt = None;
+        self.feedback.preset = None;
         self.warning = false;
         self.notice = status.into();
         cx.notify();
@@ -782,6 +898,8 @@ impl Editor {
             let result = task.await;
             settle(&this, cx, |this, cx| {
                 this.busy = false;
+                this.feedback.preparing = false;
+                this.feedback.phase = None;
                 match result {
                     Ok(v) => {
                         let world = |e: &Self| e.data.as_ref().map(|s| Arc::as_ptr(&s.world));
@@ -790,12 +908,19 @@ impl Editor {
                         // A save just opened: read its player and world
                         // page while the user looks at the list.
                         if world(this).is_some() && world(this) != before {
-                            this.warm_settings(cx);
+                            this.studio_invalidate();
+                            if !matches!(this.panel, Panel::Settings(_)) {
+                                this.warm_settings(cx);
+                            }
                         }
                         if this.game.is_some()
                             && let Some(path) = this.pending_world.take()
                         {
                             this.load_world(path, cx);
+                        } else if let Some(path) = this.pending_copy.take() {
+                            let receipt = this.notice.clone();
+                            this.load_source(path, GlobalSource::Nearby, cx);
+                            this.feedback.receipt = Some(receipt);
                         }
                     }
                     Err(e) => {
@@ -810,17 +935,22 @@ impl Editor {
         .detach();
     }
     fn warn(&mut self, text: String) {
+        self.log_warning(&text);
         self.notice = text;
         self.warning = true;
     }
     fn discard_ok(&self) -> bool {
         // The guide keeps the screen it was opened from underneath.
         let panel = match &self.panel {
-            Panel::Dex(p) => p.origin().unwrap_or(&self.panel),
+            Panel::Preferences(p) => &p.previous,
+            p => p,
+        };
+        let panel = match panel {
+            Panel::Dex(p) => p.origin().unwrap_or(panel),
             p => p,
         };
         !(self.data.as_ref().is_some_and(Session::dirty)
-            || matches!(panel, Panel::Settings(c) if !c.changes.is_empty() || self.filter.naming))
+            || matches!(panel, Panel::Settings(c) if c.has_unapplied_input() || self.filter.naming))
             || confirm("未保存の編集を破棄しますか？")
     }
     fn load_game(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -848,25 +978,46 @@ impl Editor {
                 "対応版 v{SUPPORTED_GAME} ではないため、ゲーム本体を読み込みませんでした"
             ));
         }
+        let resume = fresh
+            .then(|| {
+                self.data
+                    .as_ref()
+                    .map(|s| (s.dir.clone(), s.world.global_source(), s.player))
+            })
+            .flatten();
         let progress = self.art_progress.clone();
+        self.feedback.preparing = true;
+        progress.stage(0);
+        progress.tell(0, 0);
         self.run(
             cx,
             "ゲーム本体から名前・スキル・配合表を読み込んでいます…",
             move || {
-                if fresh {
-                    pal_edit::prepare::forget(&pak(&path))?;
-                }
-                let game = read_game(&path)?;
-                // Faces, tables, map, executable checks and timings, kept
-                // once per game build so later starts open at once.
-                let report = pal_edit::prepare::run(&game, &|stage, done, total| {
+                let track = |stage: pal_edit::prepare::Stage, done, total| {
                     progress.stage(stage as usize);
                     progress.tell(done, total);
-                });
+                };
+                let (game, report) = if fresh {
+                    let (g, report) = pal_edit::prepare::reload(&pak(&path), &track)?;
+                    (Arc::new(g), report)
+                } else {
+                    let g = read_game(&path)?;
+                    let report = pal_edit::prepare::run(&g, &track);
+                    (g, report)
+                };
                 progress.tell(0, 0);
-                Ok((game, report))
+                let world = resume
+                    .map(|(dir, global, player)| -> Result<_> {
+                        let mut session = Session::read(Some(&game), &dir, global)?;
+                        if player < session.world.players.len() {
+                            session.player = player;
+                        }
+                        Ok(session)
+                    })
+                    .transpose()?;
+                Ok((game, report, world))
             },
-            move |this, (g, report)| {
+            move |this, (g, report, world)| {
                 this.skill_images = ui::SkillImages::load(Some(&g));
                 this.forget_guide();
                 ui::create_ui::warm(g.clone());
@@ -878,17 +1029,27 @@ impl Editor {
                 this.notice = if fresh {
                     "ゲームデータを読み込み直しました"
                 } else {
-                    "Level.sav、次元保管またはグローバル保管を選択してください"
+                    "Level.sav、パル次元ストレージまたはグローバルパルボックスを選択してください"
                 }
                 .into();
                 if let Some(s) = report.summary() {
                     this.warn(s);
                 }
                 this.prepared = Some(report);
+                if let Some(data) = world {
+                    this.accept_world(data);
+                    if !this.warning {
+                        this.notice = "ゲームデータを読み込み直し、同じセーブを開きました".into();
+                    }
+                }
             },
         );
     }
     fn load_world(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let source = Session::choose_global(&path, self.paths.global.clone());
+        self.load_source(path, source, cx);
+    }
+    fn load_source(&mut self, path: PathBuf, source: GlobalSource, cx: &mut Context<Self>) {
         let game = self.game.clone();
         let startup = self.paths.startup.as_ref() == Some(&path);
         self.run(
@@ -899,12 +1060,17 @@ impl Editor {
                     preferences::validate_save(&path)
                         .context("設定で起動時のセーブを確認してください")?;
                 }
-                Session::read(game.as_deref(), &path)
+                Session::read(game.as_deref(), &path, source)
             },
             Self::accept_world,
         );
     }
     fn accept_world(&mut self, mut data: Session) {
+        let retry = self.feedback.recovery.take().filter(|r| r.path == data.dir);
+        self.effects.reset();
+        let now = std::time::Instant::now();
+        self.mod_sweep = data.world.modded.then_some(now);
+        self.mode_pulse = Some(now);
         let world = &data.world;
         data.initial = Arc::from(world.pals.as_slice());
         // What the player named is never taken for a phrase to translate.
@@ -936,9 +1102,22 @@ impl Editor {
                 world.pals.len()
             )
         };
-        let selected = (!world.pals.is_empty()).then_some(data.selected);
+        if let Some(summary) = self.prepared.as_ref().and_then(|r| r.summary()) {
+            self.warning = true;
+            self.notice = format!("{summary}\n{}", pal_edit::i18n::text(&self.notice));
+        }
+        if let Some(receipt) = &self.feedback.receipt {
+            self.notice = if self.warning {
+                format!("{}\n{receipt}", self.notice)
+            } else {
+                receipt.clone()
+            };
+        }
+        let selected = data.selection();
+        self.remember_view();
+        self.timeline = timeline::Timeline::start(&data.world);
         self.data = Some(data);
-
+        self.preset_view = None;
         self.roster_filter.clear();
         self.filter.clear();
         self.panel = Panel::Roster;
@@ -947,172 +1126,31 @@ impl Editor {
             self.select(i);
         }
         self.first_page();
+        self.restore_view();
+        if let Some(retry) = retry {
+            if let Some((key, slot)) = retry.focus
+                && let Some(i) = self
+                    .data
+                    .as_ref()
+                    .and_then(|s| s.world.focus_after_save(key, slot))
+            {
+                self.reveal(i);
+            }
+            if !self.warning {
+                self.effects.show(ui::Cue::Saved, self.animate);
+            }
+        }
     }
     /// Ctrl+S: write the edits over the opened save, after keeping a ZIP
     /// of the files as they were, then open the saved files again.
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = &self.data else { return };
-        if s.edits.is_empty() && !s.world.pending() {
-            return;
-        }
-        if self.mode == Mode::Cheat
-            && !confirm(
-                "Extended mode で上書き保存します。通常の取得経路を確認できないスキルを含む可能性があります。続けますか？",
-            )
-        {
-            return;
-        }
-        if !confirm(
-            "開いているセーブに上書き保存します。保存前のファイルは自動で ZIP にバックアップします。\nゲームを起動している場合は、先にタイトル画面へ戻るか終了してください。続けますか？",
-        ) {
-            return;
-        }
-        let world = s.world.clone();
-        let edits = s.edits.clone();
-        let dir = s.dir.clone();
-        let (selected, player) = (s.selected, s.player);
-        let g = self.game.clone().unwrap();
-        let mode = self.mode;
-        let backup_dir = self.paths.backup_dir();
-        self.run(
-            cx,
-            "保存前のファイルを ZIP にバックアップし、検査後に上書き保存しています…",
-            move || {
-                let sizes = |files: &[std::path::PathBuf]| -> Vec<u64> {
-                    files
-                        .iter()
-                        .map(|f| std::fs::metadata(f).map_or(0, |m| m.len()))
-                        .collect()
-                };
-                let before = world.file_sizes();
-                let (archive, files) =
-                    g.overwrite_with_backup(&world, &edits, mode, &backup_dir?)?;
-                let grown = grown(&files, &before, &sizes(&files));
-                // The saved files are read again, so what is shown is what
-                // the game will load.
-                let next = Session::read(Some(&g), &dir).with_context(|| {
-                    format!(
-                        "上書き保存しましたが、開き直せませんでした。バックアップ　{}",
-                        archive.path().display()
-                    )
-                })?;
-                Ok((archive, files, next, grown))
-            },
-            move |this, (archive, files, mut next, grown)| {
-                if selected < next.world.pals.len() {
-                    next.selected = selected;
-                    next.player = player;
-                }
-                this.accept_world(next);
-                this.notice = format!(
-                    "{} ファイルを上書き保存しました\n保存前のバックアップ（{} ファイル）　{}{grown}",
-                    files.len(),
-                    archive.files().len(),
-                    archive.path().display()
-                );
-            },
-        );
-    }
-
-    /// Ctrl+Shift+S: the edited save as a new folder; the opened files stay.
-    fn save_as(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = &self.data else { return };
-        if s.edits.is_empty() && !s.world.pending() {
-            return;
-        }
-        if self.mode == Mode::Cheat
-            && !confirm(
-                "Extended mode で書き出します。通常の取得経路を確認できないスキルを含む可能性があります。続けますか？",
-            )
-        {
-            return;
-        }
-        let account = s
-            .edits
-            .keys()
-            .filter(|&&i| s.world.pals[i].location == Location::Global)
-            .count();
-        let global_pending = s
-            .world
-            .pending_files()
-            .any(|p| p == Path::new("GlobalPalStorage.sav"));
-        let level_pending = s
-            .world
-            .pending_files()
-            .any(|p| p != Path::new("GlobalPalStorage.sav"));
-        let has_options = s
-            .world
-            .pending_files()
-            .any(|p| p == Path::new("UserOption.sav"));
-        if has_options
-            && !confirm(
-                "共通設定の UserOption.sav には非公開の接続履歴も含まれます。共有しない場所へ別名保存しますか？",
-            )
-        {
-            return;
-        }
-        let layout = if has_options {
-            "共通設定を含む変更"
-        } else if account == 0 && !global_pending {
-            "ワールド一式"
-        } else if account == s.edits.len() && !level_pending {
-            "グローバルのみ"
-        } else {
-            "グローバルとワールド一式"
-        };
-        let Some(dir) = FileDialog::new()
-            .set_title(pal_edit::i18n::text(
-                "新規フォルダを作成する場所を選択（元のワールドの外）",
-            ))
-            .pick_folder()
-        else {
-            return;
-        };
-        let world = s.world.clone();
-        let edits = s.edits.clone();
-        let g = self.game.clone().unwrap();
-        let mode = self.mode;
-        let backup_dir = self.paths.backup_dir();
-        self.run(
-            cx,
-            "元データを ZIP に退避し、検査後に別名保存しています…",
-            move || {
-                let dest = dir.join(format!(
-                    "PalEdit-{}",
-                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-                ));
-                let archive = g.export_with_backup(&world, &dest, &edits, mode, &backup_dir?)?;
-                Ok((dest, archive))
-            },
-            move |this, (dest, archive)| {
-                let s = this.data.as_mut().unwrap();
-                s.written = s.edits.clone();
-                s.committed = true;
-                this.notice = format!(
-                    "{layout}を別名保存しました　{}\n自動バックアップ（{} ファイル）　{}",
-                    dest.display(),
-                    archive.files().len(),
-                    archive.path().display()
-                );
-                this.panel = Panel::Roster;
-                // The opened save keeps its edits; the copy can be opened
-                // at once to go on from it instead.
-                if let Some(saved) = saved_entry(&dest)
-                    && confirm(
-                        "別名保存したセーブを開きますか？\n「いいえ」を選ぶと、元のセーブを開いたまま編集を続けます。",
-                    )
-                {
-                    this.pending_world = Some(saved);
-                }
-            },
-        );
-    }
     fn select(&mut self, i: usize) {
         let s = self.data.as_mut().unwrap();
         if i != s.selected {
+            self.preset_view = None;
             self.detail_scroll = ScrollHandle::new();
         }
         s.selected = i;
+        s.selection_active = true;
         if let Some(player) = s.pal().player {
             s.player = player;
         }
@@ -1121,6 +1159,7 @@ impl Editor {
             .as_ref()
             .map(|g| g.audit(s.pal(), s.current()))
             .unwrap_or_else(|| Report {
+                skill_rows: vec![],
                 evidence: vec![],
                 issues: vec!["本体を読み込むと取得経路を確認できます".into()],
             });
@@ -1129,7 +1168,7 @@ impl Editor {
     }
     fn change(&mut self, stats: Stats) {
         let s = self.data.as_mut().unwrap();
-        if !s.world.may_edit(s.player, s.pal()) {
+        if s.selection().is_none() || !s.world.may_edit(s.player, s.pal()) {
             return self
                 .warn("この個体は読み取り専用です。所属と操作権限を確認してください".into());
         }
@@ -1137,6 +1176,11 @@ impl Editor {
         match g.validate_change(&s.world, s.selected, &stats, self.mode) {
             Err(e) => self.warn(e.to_string()),
             Ok(report) => {
+                if &stats != s.current() {
+                    self.timeline.fields(s, [s.selected]);
+                    self.effects
+                        .changed(s.selected, s.current(), &stats, self.animate);
+                }
                 if stats == s.pal().stats && s.selected < s.world.original_count() {
                     s.edits.remove(&s.selected);
                 } else {
@@ -1157,6 +1201,9 @@ impl Editor {
                 if matches!(self.panel, Panel::Picker(..)) {
                     self.panel = Panel::Roster;
                 }
+                if let Some(field) = self.preset_view.as_ref().map(|v| v.field) {
+                    self.refresh_presets(field);
+                }
             }
         }
     }
@@ -1164,44 +1211,43 @@ impl Editor {
         if self.preset_rename.is_some() {
             return self.keep_preset_name();
         }
-        if matches!(self.panel, Panel::Training(Page::Experience)) {
-            if self.filter.composing() || self.busy {
+        if self.popup.is(ui::PopupKind::Experience) {
+            if self.popup.input.composing() || self.busy {
                 return;
             }
-            match self.experience_input() {
-                Ok(next) => {
-                    let exp = next.exp;
-                    self.change(next);
-                    if self.data.as_ref().unwrap().current().exp == exp {
-                        self.filter.clear();
-                        self.panel = Panel::Training(Page::Basic);
-                    }
+            // Invalid text is reported in the popover. A global warning
+            // would shift the form and remain after cancelling the edit.
+            if let Ok(next) = self.experience_input() {
+                let exp = next.exp;
+                self.change(next);
+                if self.data.as_ref().unwrap().current().exp == exp {
+                    self.close_popup();
                 }
-                Err(err) => self.warn(err.to_string()),
             }
             return;
         }
-        if !matches!(self.panel, Panel::Training(Page::Rename))
-            || self.filter.composing()
-            || self.busy
-        {
+        if !self.popup.is(ui::PopupKind::Rename) || self.popup.input.composing() || self.busy {
+            return;
+        }
+        let name = self.popup.input.text.trim();
+        if Training::validate_nickname(name).is_err() {
             return;
         }
         let mut stats = self.data.as_ref().unwrap().current().clone();
-        stats.training.nickname = self.filter.text.trim().to_string();
+        stats.training.nickname = name.to_string();
         pal_edit::i18n::keep_one(&stats.training.nickname);
         let desired = stats.training.nickname.clone();
         self.change(stats);
         if self.data.as_ref().unwrap().current().training.nickname == desired {
-            self.filter.clear();
-            self.panel = Panel::Training(Page::Basic);
+            self.close_popup();
         }
     }
     fn experience_input(&self) -> Result<Stats> {
         let s = self.data.as_ref().context("個体を選択してください")?;
         let g = self.game.as_ref().context("本体を指定してください")?;
         let exp = self
-            .filter
+            .popup
+            .input
             .text
             .trim()
             .parse::<i64>()
@@ -1245,19 +1291,13 @@ fn main() {
     let game = arg("--game");
     let world = arg("--world");
     gpui_platform::application().run(move |cx| {
-        use std::borrow::Cow;
-        let _ = cx.text_system().add_fonts(vec![
-            Cow::Borrowed(include_bytes!("../fonts/Geist-Regular.ttf")),
-            Cow::Borrowed(include_bytes!("../fonts/Geist-SemiBold.ttf")),
-            Cow::Borrowed(include_bytes!("../fonts/GeistMono-Regular.ttf")),
-        ]);
+        typography::install(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1200.), px(790.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(1000.), px(600.))),
+            window_bounds: Some(placement::restore(cx).unwrap_or_else(|| {
+                let (w, h) = placement::DEFAULT;
+                WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))
+            })),
+            window_min_size: Some(size(px(placement::MIN.0), px(placement::MIN.1))),
             ..Default::default()
         };
         let task = cx.open_window(options, move |window, cx| {
@@ -1270,19 +1310,26 @@ fn main() {
                     view.load_game(path, cx);
                 } else if let Some(path) = view.pending_world.take() {
                     view.load_world(path, cx);
-                } else if let Err(err) = Preferences::load() {
-                    view.warn(format!(
-                        "設定を読み込めないため Standard mode で起動しました　{err}"
-                    ));
                 }
                 view
             });
             let weak = entity.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                weak.upgrade().is_none_or(|e| {
+            window.on_window_should_close(cx, move |window, cx| {
+                let close = weak.upgrade().is_none_or(|e| {
                     let s = e.read(cx);
                     !s.busy && s.discard_ok()
-                })
+                });
+                if close
+                    && let Some(e) = weak.upgrade()
+                    && let Some(place) = placement::of(window.window_bounds())
+                {
+                    e.update(cx, |e, _| {
+                        e.remember_view();
+                        e.window_place = Some(place)
+                    });
+                    placement::keep(place);
+                }
+                close
             });
             entity
         });

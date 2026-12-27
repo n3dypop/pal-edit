@@ -23,8 +23,62 @@ struct Series {
 
 #[derive(Clone, Copy, Default)]
 struct Progress {
+    opened: i64,
     before: i64,
     after: i64,
+}
+
+impl Progress {
+    fn check_opened(self, mode: Mode, title: &str, threshold: i64) -> Result<()> {
+        ensure!(
+            mode == Mode::Cheat || self.opened >= threshold,
+            "Standard mode では読み込み時に条件を満たした報酬だけ受け取れます　{}　{} / {}",
+            title,
+            self.opened,
+            threshold
+        );
+        Ok(())
+    }
+}
+
+fn achievement_progress(
+    values: &RecordValues,
+    original: &RecordValues,
+    opened: Option<&RecordValues>,
+    known_boss: impl Fn(&str) -> bool,
+    known_species: impl Fn(&str) -> bool,
+) -> [Progress; 3] {
+    let mut progress = [Progress::default(); 3];
+    for (k @ (key, id), &value) in values {
+        let before = original.get(k).copied().unwrap_or(value);
+        let initial = opened.map_or(before, |rows| rows.get(k).copied().unwrap_or(0));
+        match *key {
+            "NormalBossDefeatFlag" if known_boss(id) && !id.starts_with("region_") => {
+                progress[0].opened += initial;
+                progress[0].before += before;
+                progress[0].after += value;
+            }
+            "PalCaptureCount" if known_species(id) => {
+                let flag = ("PaldeckUnlockFlag", id.clone());
+                let registered = values.get(&flag);
+                let prior = original.get(&flag).or(registered);
+                if initial > 0 && opened.map_or(prior, |rows| rows.get(&flag)) == Some(&1) {
+                    progress[1].opened += initial;
+                    progress[2].opened += 1;
+                }
+                if before > 0 && prior == Some(&1) {
+                    progress[1].before += before;
+                    progress[2].before += 1;
+                }
+                if value > 0 && registered == Some(&1) {
+                    progress[1].after += value;
+                    progress[2].after += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    progress
 }
 
 // Supported rows grant exactly one deterministic stack. Reject extra items,
@@ -155,46 +209,99 @@ fn cooking(game: &Game) -> Option<Vec<Series>> {
 }
 
 impl Document<'_> {
+    // Read the opening image only when a Standard claim needs proof.
+    // The active document can already contain earlier, unsaved applies.
+    fn opening_records(&self) -> Result<RecordValues> {
+        let files = self.world.files.as_ref().context("ワールドがありません")?;
+        let path = files
+            .players()
+            .nth(self.player)
+            .context("プレイヤーの保存先が不明です")?;
+        let d = crate::save::codec::decode(&files.read_original(path)?)?;
+        let (_, class, version) = Source::Player.schema();
+        let top = gvas::open(&d, class)?;
+        ensure!(
+            top.integer(&d, "Version")? == version,
+            "対象外のバージョンです"
+        );
+        let player = top
+            .get("SaveData", "StructProperty:PalWorldPlayerSaveData")?
+            .fields(&d)?;
+        ensure!(
+            player.guid(&d, "PlayerUId")? == self.world.profiles[self.player].user,
+            "記録の所有者が一致しません"
+        );
+        let record = player
+            .get(
+                "RecordData",
+                "StructProperty:PalLoggedinPlayerSaveDataRecordData",
+            )?
+            .fields(&d)?;
+        let mut values = RecordValues::new();
+        for (key, kind) in [
+            ("NormalBossDefeatFlag", Kind::Flag),
+            ("PalCaptureCount", Kind::Int),
+            ("PaldeckUnlockFlag", Kind::Flag),
+        ] {
+            for row in rows(&d, &record, key, kind)? {
+                values.insert((key, row.id.to_lowercase()), i64::from(row.value));
+            }
+        }
+        Ok(values)
+    }
+
     pub(super) fn rewards(
         &mut self,
         f: &Fields,
         values: &RecordValues,
         original: &RecordValues,
     ) -> Result<()> {
-        let bosses = self.game.assets.bosses().unwrap_or_default();
-        let mut progress = [Progress::default(); 3];
-        for (k @ (key, id), &value) in values {
-            let before = original.get(k).copied().unwrap_or(value);
-            match *key {
-                "NormalBossDefeatFlag" if bosses.contains_key(id) && !id.starts_with("region_") => {
-                    progress[0].before += before;
-                    progress[0].after += value;
-                }
-                "PalCaptureCount" if self.game.assets.species_id(id).is_some() => {
-                    let flag = ("PaldeckUnlockFlag", id.clone());
-                    let registered = values.get(&flag);
-                    if before > 0 && original.get(&flag).or(registered) == Some(&1) {
-                        progress[1].before += before;
-                        progress[2].before += 1;
-                    }
-                    if value > 0 && registered == Some(&1) {
-                        progress[1].after += value;
-                        progress[2].after += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.claims(f, TRADES, cooking(self.game).unwrap_or_default())?;
-        self.claims(
-            f,
-            GOALS,
-            achievements(self.game, progress).unwrap_or_default(),
-        )
+        let bosses = self.game.assets.bosses().ok();
+        let prefix = format!("record/{GOALS}/");
+        let opened = (self.mode == Mode::Normal
+            && self.changes.keys().any(|k| k.starts_with(&prefix)))
+        .then(|| self.opening_records())
+        .transpose()?;
+        let progress = achievement_progress(
+            values,
+            original,
+            opened.as_ref(),
+            |id| bosses.as_ref().is_some_and(|b| b.contains_key(id)),
+            |id| self.game.assets.species_id(id).is_some(),
+        );
+        let meals = cooking(self.game);
+        self.claims(f, TRADES, meals, "DT_ItemRequestNPCData")?;
+        let (goals, table) = if bosses.is_some() {
+            (achievements(self.game, progress), "DT_AchivementRewardNPC")
+        } else {
+            (None, "DT_BossSpawnerLoactionData")
+        };
+        self.claims(f, GOALS, goals, table)
     }
 
-    fn claims(&mut self, f: &Fields, key: &str, series: Vec<Series>) -> Result<()> {
-        let known = !series.is_empty();
+    fn claims(
+        &mut self,
+        f: &Fields,
+        key: &str,
+        series: Option<Vec<Series>>,
+        table: &'static str,
+    ) -> Result<()> {
+        let known = series.as_ref().is_some_and(|s| !s.is_empty());
+        if !known {
+            self.experience.missing.push(table);
+            self.add(
+                SECTION,
+                &format!("{key}/error"),
+                if key == TRADES {
+                    "料理依頼を保護中"
+                } else {
+                    "実績報酬を保護中"
+                },
+                format!("本体の表を確認できません　{table}"),
+                "",
+                Control::ReadOnly,
+            )?;
+        }
         let mut entries = rows(self.data, f, key, Kind::Flag)?
             .into_iter()
             .map(|e| (e.id.to_ascii_lowercase(), e))
@@ -202,7 +309,7 @@ impl Document<'_> {
         let existing = entries.len();
         let mut added = vec![];
         let mut n = 0;
-        for group in series {
+        for group in series.into_iter().flatten() {
             let present = group
                 .offers
                 .iter()
@@ -296,6 +403,11 @@ impl Document<'_> {
                     "{} の報酬は順番に受け取ってください",
                     group.title
                 );
+                if key == GOALS {
+                    group
+                        .progress
+                        .check_opened(self.mode, group.title, offer.threshold)?;
+                }
                 ensure!(
                     key == TRADES || group.progress.after >= offer.threshold,
                     "{}の達成条件が不足しています　{} / {}",
@@ -337,5 +449,51 @@ impl Document<'_> {
             )?;
         }
         self.append_flags(f, key, existing, n, added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_staged_capture_increase_does_not_qualify_a_standard_claim() {
+        let count = ("PalCaptureCount", "pal".to_owned());
+        let loaded =
+            RecordValues::from([(count.clone(), 9), (("PaldeckUnlockFlag", "pal".into()), 1)]);
+        let mut staged = loaded.clone();
+        staged.insert(count.clone(), 10);
+        for changed in [
+            RecordValues::from([(count.clone(), 9)]),
+            RecordValues::new(),
+        ] {
+            let [_, captures, dex] =
+                achievement_progress(&staged, &changed, Some(&loaded), |_| true, |_| true);
+            assert_eq!(captures.opened, 9);
+            assert_eq!(captures.before, if changed.is_empty() { 10 } else { 9 });
+            assert_eq!(captures.after, 10);
+            assert_eq!(dex.opened, 1);
+            assert!(captures.check_opened(Mode::Normal, "捕獲数", 10).is_err());
+            assert!(captures.check_opened(Mode::Normal, "捕獲数", 9).is_ok());
+            assert!(captures.check_opened(Mode::Cheat, "捕獲数", 10).is_ok());
+        }
+    }
+
+    #[test]
+    fn staged_flags_are_not_used_to_reconstruct_the_opening_dex_and_boss_counts() {
+        let loaded = RecordValues::from([(("PalCaptureCount", "pal".into()), 12)]);
+        let mut staged = loaded.clone();
+        staged.insert(("PaldeckUnlockFlag", "pal".into()), 1);
+        staged.insert(("NormalBossDefeatFlag", "boss".into()), 1);
+        let progress = achievement_progress(
+            &staged,
+            &RecordValues::new(),
+            Some(&loaded),
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(progress.map(|p| p.opened), [0, 0, 0]);
+        assert_eq!(progress.map(|p| p.before), [1, 12, 1]);
+        assert_eq!(progress.map(|p| p.after), [1, 12, 1]);
     }
 }

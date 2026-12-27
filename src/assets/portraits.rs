@@ -82,6 +82,9 @@ pub(super) fn icon_table(pak: &Pak, stem: &str) -> Result<Icons> {
                 .is_some_and(|s| s.eq_ignore_ascii_case(&texture)),
             "テクスチャ名が一致しません"
         );
+        if texture.eq_ignore_ascii_case("T_dummy_icon") {
+            continue;
+        }
         let path = format!("Pal/Content/{relative}");
         if pak.raw_size(&format!("{path}.uexp")).is_ok() {
             ensure!(
@@ -159,8 +162,8 @@ impl Portraits {
         }
         // Then a character whose ID ends in the name, as a merchant
         // `DarkTrader` is `Male_DarkTrader01`; the shortest such ID.
-        for name in &names[1..] {
-            if name.len() < 5 {
+        for name in &names {
+            if name.len() < 5 || !name.bytes().any(|c| c.is_ascii_alphabetic()) {
                 continue;
             }
             // A numbered outfit, as `Ranger04` is `Female_Ranger01_v04`.
@@ -170,6 +173,7 @@ impl Portraits {
                 let mut near: Vec<(&String, &String)> = self
                     .files
                     .iter()
+                    .chain(self.icons.iter())
                     .filter(|(k, _)| k.ends_with(&outfit))
                     .collect();
                 near.sort_by_key(|(k, _)| (k.len(), *k));
@@ -199,7 +203,12 @@ impl Portraits {
 
 /// Small menu icons use an inline, uncompressed BGRA mip instead of DXT.
 pub(super) fn bgra_icon(pak: &Pak, path: &str, side: u32) -> Result<RgbaImage> {
-    ensure!((1..=128).contains(&side));
+    let image = bgra_icon_auto(pak, path)?;
+    ensure!(image.dimensions() == (side, side));
+    Ok(image)
+}
+
+pub(super) fn bgra_icon_auto(pak: &Pak, path: &str) -> Result<RgbaImage> {
     let export = pak.load(&format!("{path}.uexp"))?;
     let fmt = b"PF_B8G8R8A8\0";
     let mut r = Reader::new(&export);
@@ -208,22 +217,24 @@ pub(super) fn bgra_icon(pak: &Pak, path: &str, side: u32) -> Result<RgbaImage> {
         .position(|v| v == fmt)
         .and_then(|pos| pos.checked_sub(16))
         .context("未対応のアイコン形式です")?;
-    for value in [side, side, 1, 12] {
+    let (w, h) = (r.u32()?, r.u32()?);
+    ensure!((1..=512).contains(&w) && (1..=512).contains(&h));
+    for value in [1, 12] {
         ensure!(r.u32()? == value);
     }
     r.expect(fmt)?;
-    let size = side * side * 4;
+    let size = w * h * 4;
     for value in [0, 1, 72, size, size] {
         ensure!(r.u32()? == value);
     }
     let position = r.u64()?;
     ensure!(position == pak.raw_size(&format!("{path}.uasset"))? + r.pos as u64);
     let mut buf = r.take(size as usize)?.to_vec();
-    ensure!(r.u32()? == side && r.u32()? == side && r.u32()? == 1);
+    ensure!(r.u32()? == w && r.u32()? == h && r.u32()? == 1);
     for p in buf.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
-    RgbaImage::from_raw(side, side, buf).context("アイコンの寸法が不正です")
+    RgbaImage::from_raw(w, h, buf).context("アイコンの寸法が不正です")
 }
 
 /// A one-channel texture (PF_G8) stored inline, such as a noise map:
@@ -264,6 +275,10 @@ pub(super) fn tint(icon: &mut RgbaImage, color: u32) {
 /// Decode the first mip from either inline or external Unreal bulk data.
 /// The DDS wrapper lives only for the duration of image decoding.
 pub(super) fn texture(pak: &Pak, path: &str) -> Result<RgbaImage> {
+    with_map(pak, path, |_| {})
+}
+
+pub(super) fn with_map(pak: &Pak, path: &str, save: impl FnOnce(&[u8])) -> Result<RgbaImage> {
     let export = pak.load(&format!("{path}.uexp"))?;
     let offset = export
         .windows(6)
@@ -322,6 +337,7 @@ pub(super) fn texture(pak: &Pak, path: &str) -> Result<RgbaImage> {
             fourcc == *b"DXT1" && w == 8192 && h == 8192,
             "地図形式が不明です"
         );
+        save(pixels);
         // Average each 4x4 BC1 block directly. Avoid a 256 MiB temporary RGBA map.
         let mut preview = RgbaImage::new(w / 4, h / 4);
         for (p, block) in preview.pixels_mut().zip(pixels.as_chunks::<8>().0) {
@@ -356,6 +372,11 @@ pub(super) fn texture(pak: &Pak, path: &str) -> Result<RgbaImage> {
         }
         return Ok(preview);
     }
+    decode_blocks(w, h, fourcc, pixels)
+}
+
+pub(super) fn decode_blocks(w: u32, h: u32, fourcc: [u8; 4], pixels: &[u8]) -> Result<RgbaImage> {
+    let size = u32::try_from(pixels.len())?;
     let mut header = [0u32; 31];
     header[..7].copy_from_slice(&[124, 0x81007, h, w, size, 0, 1]);
     header[18..21].copy_from_slice(&[32, 4, u32::from_le_bytes(fourcc)]);
@@ -365,4 +386,23 @@ pub(super) fn texture(pak: &Pak, path: &str) -> Result<RgbaImage> {
     dds.extend(header.into_iter().flat_map(u32::to_le_bytes));
     dds.extend_from_slice(pixels);
     Ok(image::load_from_memory_with_format(&dds, ImageFormat::Dds)?.into_rgba8())
+}
+
+#[cfg(test)]
+#[test]
+fn outfit_search_includes_the_original_id_after_exact_hits() {
+    let mut p = Portraits {
+        icons: Icons::new(),
+        skins: Icons::new(),
+        files: [
+            ("male_darktrader01".into(), "merchant".into()),
+            ("female_ranger01_v04".into(), "ranger".into()),
+        ]
+        .into(),
+    };
+    for (id, key) in [("DarkTrader", "merchant"), ("Ranger04", "ranger")] {
+        assert_eq!(p.paths_for(id, None, None)[0], key);
+        p.icons.insert(id.to_ascii_lowercase(), "exact".into());
+        assert_eq!(p.paths_for(id, None, None)[0], "exact");
+    }
 }

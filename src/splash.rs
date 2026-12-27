@@ -3,8 +3,11 @@
 //! tips over and knocks on the shell, which cracks where it lands. Meanwhile
 //! the game and the start-up save load, and on the first start with a game
 //! build the faces are prepared from the game's files. When all that is
-//! done the screen slides up out of the way, onto the usual start screen.
+//! done the drawing settles into the app icon in the header.
 use super::*;
+use skill_ui::with_alpha;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -24,10 +27,10 @@ const KNOCK: f32 = 1.1;
 const REST: f32 = 1.85;
 /// The shortest the screen shows, so the knock is always seen.
 const LEAST: f32 = 2.05;
-/// The slide up, in seconds.
-const SLIDE: f32 = 0.55;
-/// The same without movement: how long the still icon shows at least.
-const LEAST_STILL: f32 = 0.6;
+/// The last part of the flight is a short dissolve into the native icon.
+const FLIGHT: f32 = 0.84;
+const LAND: f32 = 0.80;
+const HEADER_SIDE: f32 = 32.;
 
 /// Where the wrench's handle meets the ground, and the turn that stands
 /// it upright, in the icon's inner drawing (`translate(-136 -136)` space).
@@ -42,6 +45,7 @@ pub(crate) struct Splash {
     start: Instant,
     done: Option<Instant>,
     still: bool,
+    target: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The icon's drawing without its tile, with the moving parts left to
     /// fill in.
     scene: Option<String>,
@@ -56,6 +60,7 @@ impl Splash {
             start: Instant::now(),
             done: None,
             still,
+            target: Rc::default(),
             scene: scene(ICON),
             drawn_scene: None,
         }
@@ -69,9 +74,21 @@ impl Splash {
         self.done = finished.map(|f| now - f);
     }
 
-    /// Whether it has begun to slide away, uncovering the screen below.
-    pub(crate) fn sliding(&self) -> bool {
+    pub(crate) fn departing(&self) -> bool {
         self.done.is_some()
+    }
+
+    fn phase(&self) -> f32 {
+        match self.done {
+            None => 0.,
+            Some(_) if self.still => 1.,
+            Some(at) => (at.elapsed().as_secs_f32() / FLIGHT).min(1.),
+        }
+    }
+
+    pub(super) fn header_opacity(&self) -> f32 {
+        // Wait until the moving picture has cleared the app name.
+        smooth((self.phase() - LAND) / 0.14)
     }
 
     fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
@@ -207,26 +224,61 @@ pub(super) fn raster(svg: &str, side: u32) -> Option<image::RgbaImage> {
     Some(out)
 }
 
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+fn flight_side(phase: f32) -> f32 {
+    let u = smooth(phase / LAND);
+    // The bare drawing fills more of its square than the tiled header art.
+    let end = HEADER_SIDE * (0.74 / 0.90);
+    SIDE + (end - SIDE) * (u + 0.25 * u * (1. - u))
+}
+
+/// The logo lifts a little ahead of its horizontal travel. Interpolating
+/// between the actual layout rectangles keeps the arc inside the window
+/// even when the user resizes it or moves it to a different display.
+fn flight_rect(from: Bounds<Pixels>, to: Bounds<Pixels>, phase: f32) -> Bounds<Pixels> {
+    let u = smooth(phase / LAND);
+    let arc = u * (1. - u);
+    let delta = to.center() - from.center();
+    let center = from.center() + point(delta.x * u, delta.y * (u + 0.42 * arc));
+    let side = px(flight_side(phase));
+    Bounds::new(center - point(side, side) * 0.5, size(side, side))
+}
+
 impl Editor {
-    /// The opening screen while it shows, over the whole window at first and
-    /// then sliding up. Ends it, and lets its pictures go, once it has slid
-    /// away. Asks for the next frame while it shows.
+    /// Capture the destination in prepaint, before the overlay paints in
+    /// the same frame. Reserve the slot until the flying artwork arrives.
+    pub(super) fn header_logo(&self) -> Div {
+        let slot = div()
+            .relative()
+            .size(px(HEADER_SIDE))
+            .flex_none()
+            .children(self.app_icon(HEADER_SIDE));
+        let Some(splash) = &self.splash else {
+            return slot;
+        };
+        let target = splash.target.clone();
+        slot.child(
+            canvas(move |b, _, _| target.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
+    }
+
+    /// Keep the loading cover until both the scene and loading have finished.
     pub(crate) fn splash(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let splash = self.splash.as_mut()?;
         let t = splash.start.elapsed().as_secs_f32();
         let ready = !self.busy && self.pending_world.is_none();
-        let least = if splash.still { LEAST_STILL } else { LEAST };
+        let least = if splash.still { 0. } else { LEAST };
         if splash.done.is_none() && ready && t >= least {
             splash.done = Some(Instant::now());
         }
-        let slid = splash.done.map(|d| {
-            if splash.still {
-                1.
-            } else {
-                (d.elapsed().as_secs_f32() / SLIDE).min(1.)
-            }
-        });
-        if slid == Some(1.) {
+        let phase = splash.phase();
+        if phase >= 1. {
             let gone = self.splash.take()?;
             for image in gone.images() {
                 cx.drop_image(image, Some(window));
@@ -235,7 +287,9 @@ impl Editor {
         }
         window.request_animation_frame();
         let colors = self.colors;
-        let side = ((SIDE * self.scale).round() as u32).clamp(32, 1024);
+        // Rasterize at the actual display size to preserve the thin outlines
+        // as the logo approaches the small header slot.
+        let side = ((flight_side(phase) * self.scale).round() as u32).clamp(16, 1024);
         let scene_t = if splash.still { REST } else { t.min(REST) };
         // 60 steps a second while it moves; one picture once it rests.
         let frame = (scene_t * 60.).round() as u32;
@@ -285,12 +339,42 @@ impl Editor {
         };
         let mut icon = div().relative().size(px(SIDE)).flex_none();
         if let Some((_, _, _, scene)) = &splash.drawn_scene {
-            icon = icon.child(img(scene.clone()).absolute().size_full());
+            let image = scene.clone();
+            let target = splash.target.clone();
+            let landed = smooth((phase - LAND) / (1. - LAND));
+            // The moving image uses its original layout box as the source.
+            icon = icon.opacity(1. - landed).child(
+                canvas(
+                    |_, _, _| {},
+                    move |from, _, window, _| {
+                        let rect = target.get().map_or(from, |to| flight_rect(from, to, phase));
+                        if phase > 0. {
+                            let arrival = lighting::flare((phase - 0.75) / 0.25);
+                            let strength = 0.11 * smooth(phase / 0.25) + 0.16 * arrival;
+                            let radius = rect.size.width * 0.5;
+                            // Feather the list underneath the logo, then
+                            // briefly brighten its silver rim on arrival.
+                            let blur = 9. + f32::from(radius) * 0.32;
+                            window.paint_drop_shadows(
+                                rect,
+                                Corners::all(radius),
+                                &[
+                                    lighting::glow(colors.base, 0.8 * (1. - arrival), blur, 14.),
+                                    lighting::glow(colors.fg, strength, blur, 2.),
+                                ],
+                            );
+                        }
+                        let _ = window.paint_image(rect, rect, Corners::default(), image, 0, false);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         } else if let Some(fallback) = self.app_icon(SIDE) {
-            icon = icon.child(fallback);
+            icon = icon.opacity(1. - smooth(phase / LAND)).child(fallback);
         }
-        let viewport = f32::from(window.viewport_size().height);
-        let shift = slid.map_or(0., |s| motion::ease_in_out(s) * viewport);
+        let caption = 1. - smooth(phase / 0.24);
+        let cover = 1. - smooth((phase - 0.44) / 0.48);
         let progress = &self.art_progress;
         let (made, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
         let status = if total > 0 && made < total {
@@ -321,14 +405,9 @@ impl Editor {
         Some(
             div()
                 .absolute()
-                .left_0()
-                .top(px(-shift))
-                .size_full()
+                .inset_0()
                 .occlude()
-                .bg(rgb(colors.base))
-                .when(slid.is_some(), |d| {
-                    d.border_b_1().border_color(rgb(colors.line))
-                })
+                .bg(with_alpha(colors.base, cover))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -342,7 +421,7 @@ impl Editor {
                         .mt(px(12. * (1. - arrive)))
                         .opacity(arrive)
                         .child(icon)
-                        .child(bold("Pal Edit", 30., colors.fg)),
+                        .child(bold("Pal Edit", 30., colors.fg).opacity(caption)),
                 )
                 .child(
                     div()
@@ -352,7 +431,7 @@ impl Editor {
                         .flex_col()
                         .items_center()
                         .gap_2()
-                        .opacity(arrive)
+                        .opacity(arrive * caption)
                         .child(txt(status, 13., colors.dim))
                         .children(bar),
                 ),
@@ -372,4 +451,39 @@ fn halo(base: u32, fg: u32) -> u32 {
         let mixed = channel(base, shift) + 0.2 * (channel(fg, shift) - channel(base, shift));
         out | ((mixed.round() as u32) << shift)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, HEADER_SIDE, LAND, SIDE, Splash, flight_rect};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn logo_shrinks_into_the_measured_header_slot() {
+        let from = Bounds::new(point(px(540.), px(237.5)), size(px(SIDE), px(SIDE)));
+        for (x, y) in [(20., 10.5), (37.5, 15.)] {
+            let to = Bounds::new(point(px(x), px(y)), size(px(HEADER_SIDE), px(HEADER_SIDE)));
+            let mut prev = flight_rect(from, to, 0.);
+            assert_eq!(prev, from);
+            for i in 1..=100 {
+                let rect = flight_rect(from, to, i as f32 / 100.);
+                assert!(rect.size.width <= prev.size.width);
+                assert_eq!(rect.size.width, rect.size.height);
+                assert!(rect.center().x <= prev.center().x && rect.center().y <= prev.center().y);
+                assert!(rect.origin.x >= px(0.) && rect.origin.y >= px(0.));
+                prev = rect;
+            }
+            assert_eq!(prev, flight_rect(from, to, LAND));
+            assert_eq!(prev.center(), to.center());
+            assert!(prev.size.width > px(0.) && prev.size.width <= to.size.width);
+        }
+    }
+
+    #[test]
+    fn still_logo_waits_only_for_loading() {
+        let mut splash = Splash::new(true);
+        assert_eq!(splash.phase(), 0.);
+        splash.rewind(Duration::ZERO, Some(Duration::ZERO));
+        assert_eq!(splash.phase(), 1.);
+    }
 }

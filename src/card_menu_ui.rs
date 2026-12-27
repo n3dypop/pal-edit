@@ -21,7 +21,7 @@ impl Item {
             Self::Duplicate => Icon::Duplicate,
             Self::Move => Icon::Move,
             Self::Protect => Icon::LockClosed,
-            Self::Multi => Icon::Grid,
+            Self::Multi => Icon::SelectMany,
             Self::Dex => Icon::Paldex,
             Self::Parents => Icon::Egg,
             Self::Delete => Icon::Trash,
@@ -60,10 +60,18 @@ pub(crate) struct CardMenu {
     /// Where the focus was when the menu opened, to return it on close.
     back: Option<FocusHandle>,
     multi: bool,
+    locked: Option<&'static str>,
     born: std::time::Instant,
 }
 
 impl CardMenu {
+    fn reason(&self, item: Item) -> Option<&'static str> {
+        match item {
+            Item::Move | Item::Duplicate | Item::Delete => self.locked,
+            _ => None,
+        }
+    }
+
     fn items(&self) -> impl Iterator<Item = Item> + '_ {
         self.groups.iter().flatten().copied()
     }
@@ -79,32 +87,39 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let Some(s) = self.data.as_ref() else { return };
-        if self.busy || !matches!(self.panel, Panel::Roster) || s.world.pals.is_empty() {
+        if self.busy || !matches!(self.panel, Panel::Roster) || s.selection().is_none() {
             return;
         }
         let multi = s.multi;
         let p = s.pal();
-        let editable = if multi {
-            true
+        let locked = if multi {
+            None
+        } else if !s.world.may_edit(s.player, p) {
+            Some("閲覧のみ")
+        } else if self.mode == Mode::Normal && cheat_only(p) {
+            Some("Extended mode 専用")
         } else {
-            s.world.may_edit(s.player, p) && (self.mode == Mode::Cheat || !cheat_only(p))
+            None
         };
-        let mut own = vec![];
-        if editable {
-            own.extend([Item::Duplicate, Item::Move]);
-        }
-        own.extend([Item::Protect, Item::Multi]);
-        let mut groups = vec![own];
+        let mut groups = vec![vec![
+            Item::Duplicate,
+            Item::Move,
+            Item::Protect,
+            Item::Multi,
+        ]];
         if !multi && let Some(g) = &self.game {
-            let mut species = vec![Item::Dex];
+            let mut species = vec![];
+            if self.has_dex_link(g, &p.id) {
+                species.push(Item::Dex);
+            }
             if g.has_parents(p) {
                 species.push(Item::Parents);
             }
-            groups.push(species);
+            if !species.is_empty() {
+                groups.push(species);
+            }
         }
-        if editable {
-            groups.push(vec![Item::Delete]);
-        }
+        groups.push(vec![Item::Delete]);
         let count = groups.iter().map(Vec::len).sum();
         let focus: Vec<FocusHandle> = (0..count).map(|_| cx.focus_handle()).collect();
         let back = window.focused(cx);
@@ -115,18 +130,24 @@ impl Editor {
             focus,
             back,
             multi,
+            locked,
             born: std::time::Instant::now(),
         });
         cx.notify();
     }
 
-    /// Open the menu for the selected pal by the keyboard, under the
-    /// focused control.
     pub(super) fn open_card_menu_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let at = keys_ui::focused_bounds()
-            .map(|b| point(b.left() + px(12.), b.bottom() - px(8.)))
-            .unwrap_or_else(|| point(px(420.), px(200.)));
-        self.open_card_menu(at, window, cx);
+        if let Some(focus) = window.focused(cx)
+            && let Some((id, side, bounds)) = keys_ui::focused_card(&focus)
+        {
+            self.card_context(
+                id,
+                side,
+                point(bounds.left() + px(12.), bounds.bottom() - px(8.)),
+                window,
+                cx,
+            );
+        }
     }
 
     fn close_card_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -139,7 +160,13 @@ impl Editor {
     }
 
     fn choose(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
-        let multi = self.menu.as_ref().is_some_and(|m| m.multi);
+        let Some(menu) = &self.menu else {
+            return;
+        };
+        if menu.reason(item).is_some() {
+            return;
+        }
+        let multi = menu.multi;
         self.close_card_menu(window, cx);
         let id = self.data.as_ref().map(|s| s.pal().id.clone());
         match item {
@@ -198,15 +225,19 @@ impl Editor {
     ) -> Option<AnyElement> {
         let m = self.menu.as_ref()?;
         let t = self.colors;
-        let mut list = col().p_1().w(px(236.)).gap(px(1.));
+        let mut list = col()
+            .p_1()
+            .w(px(if m.locked.is_some() { 292. } else { 236. }))
+            .gap(px(1.));
         let mut k = 0;
         for (g, group) in m.groups.iter().enumerate() {
             if g > 0 {
                 list = list.child(div().h(px(1.)).mx_1().my_1().bg(rgb(t.line)));
             }
             for &item in group {
-                let ink = if item == Item::Delete { t.gold } else { t.fg };
-                let keys = item.keys(m.multi);
+                let disabled = m.reason(item);
+                let ink = if disabled.is_some() { t.disabled } else { t.fg };
+                let keys = disabled.unwrap_or_else(|| item.keys(m.multi));
                 let label = item.label(m.multi);
                 let handle = m.focus[k].clone();
                 k += 1;
@@ -226,12 +257,14 @@ impl Editor {
                         .px_2()
                         .gap_2()
                         .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(rgb(t.soft)))
+                        .when(disabled.is_none(), |d| {
+                            d.cursor_pointer().hover(move |d| d.bg(rgb(t.soft)))
+                        })
+                        .when(disabled.is_some(), |d| d.cursor_not_allowed())
                         .child(item.icon().view(15., ink))
                         .child(txt(label, 13., ink).flex_1())
                         .when(!keys.is_empty(), |d| {
-                            d.child(mono(keys, 11., glass::dim(t)))
+                            d.child(txt(keys, 11., glass::dim(t)).min_w_0().truncate())
                         })
                         .on_click(cx.listener(move |e, _, window, cx| e.choose(item, window, cx))),
                 );

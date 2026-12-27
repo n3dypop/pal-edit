@@ -37,26 +37,8 @@ impl DexPage {
 /// What an entry list is made from: its kind, query, filters and order.
 type EntriesKey = (Cat, String, BTreeMap<String, String>, Option<String>, bool);
 
-pub(crate) struct DexPage {
-    dex: Arc<Dex>,
-    view: View,
-    selected: HashMap<View, usize>,
-    history: Vec<(View, usize)>,
-    /// An entry to scroll the list to once the list's order is known.
-    reveal: std::cell::Cell<Option<usize>>,
-    /// The last filtered and sorted entry list with what it was made from,
-    /// so a frame that changes none of it does not filter all again.
-    shown: std::cell::RefCell<Option<(EntriesKey, Arc<Vec<usize>>)>>,
-    show_raw: bool,
-    list: UniformListScrollHandle,
-    detail: ScrollHandle,
-    table_row: Option<usize>,
-    /// Rows of the table open in the table view, decoded on demand.
-    table: Option<(usize, Arc<DataTable>)>,
-    /// The screen the guide was opened from, restored when it closes.
-    back: Option<Panel>,
-    /// Species that can be parents, in guide order.
-    breedable: Arc<Vec<(Cat, usize)>>,
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct BreedState {
     /// Chosen parents (lowercase IDs) and the slot the list fills next.
     breed: [Option<String>; 2],
     /// The child wanted (lowercase ID); slot 2 fills it.
@@ -84,8 +66,82 @@ pub(crate) struct DexPage {
     target: Option<String>,
     /// Passive IDs and `EPalWazaID::` move IDs.
     skills: Vec<(String, bool)>,
+}
+
+impl BreedState {
+    fn checkpoint(&self, view: View) -> Option<Self> {
+        (view == View::Breed).then(|| self.clone())
+    }
+}
+
+struct DexReturn {
+    simulation: Option<BreedState>,
+    view: View,
+    index: usize,
+    query: String,
+    narrow: BTreeMap<String, String>,
+    order: Option<String>,
+    descending: bool,
+    list: UniformListScrollHandle,
+    detail: ScrollHandle,
+}
+impl DexPage {
+    fn remember_entry(&mut self, query: String) {
+        if self.history.len() >= 24 {
+            self.history.remove(0);
+        }
+        self.history.push(DexReturn {
+            simulation: self.simulation.checkpoint(self.view),
+            view: self.view,
+            index: self.current(),
+            query,
+            narrow: self.narrow.clone(),
+            order: self.order.clone(),
+            descending: self.descending,
+            list: std::mem::take(&mut self.list),
+            detail: std::mem::take(&mut self.detail),
+        });
+    }
+
+    fn rebuild_routes(&mut self, game: &Game, session: Option<&Session>) {
+        let world = session.map(|s| (&*s.world, s.player, &s.edits));
+        let inputs = &self.simulation;
+        self.plans = Arc::new(match &inputs.target {
+            Some(target) if !inputs.skills.is_empty() => {
+                game.skill_plans(target, &inputs.skills, world)
+            }
+            _ => vec![],
+        });
+    }
+}
+pub(crate) struct DexPage {
+    dex: Arc<Dex>,
+    view: View,
+    selected: HashMap<View, usize>,
+    history: Vec<DexReturn>,
+    /// An entry to scroll the list to once the list's order is known.
+    reveal: std::cell::Cell<Option<usize>>,
+    /// The last filtered and sorted entry list with what it was made from,
+    /// so a frame that changes none of it does not filter all again.
+    shown: std::cell::RefCell<Option<(EntriesKey, Arc<Vec<usize>>)>>,
+    show_raw: bool,
+    list: UniformListScrollHandle,
+    detail: ScrollHandle,
+    table_error: Option<(usize, String)>,
+    table_row: Option<usize>,
+    /// Rows of the table open in the table view, decoded on demand.
+    table: Option<(usize, Arc<DataTable>)>,
+    /// The screen the guide was opened from, restored when it closes.
+    back: Option<(Panel, String)>,
+    /// Species that can be parents, in guide order.
+    breedable: Arc<Vec<(Cat, usize)>>,
+    simulation: BreedState,
+    parent_lists: breed_child::PairLists,
     /// Passive and move entries, for picking skills.
     skill_list: Arc<Vec<(Cat, usize)>>,
+    breed_facets: [Arc<dex::Facets>; 2],
+    owned: Arc<HashMap<String, usize>>,
+    owned_moves: Arc<HashMap<String, usize>>,
     plans: Arc<Vec<SkillPlan>>,
     /// Each category's filters and sort keys, worked out once.
     facets: HashMap<Cat, Arc<dex::Facets>>,
@@ -99,15 +155,11 @@ pub(crate) struct DexPage {
     order: Option<String>,
     descending: bool,
     /// The filter and sort panel is open.
-    tools: bool,
     /// Pals and items as a grid of pictures, as the game's Paldeck.
     grid: bool,
     /// The damage calculator's inputs.
     calc: calc_ui::CalcState,
 }
-
-/// Tiles in one row of the picture grid.
-const GRID_COLS: usize = 4;
 
 impl std::hash::Hash for View {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
@@ -120,7 +172,6 @@ impl std::hash::Hash for View {
     }
 }
 
-/// Item rows: (label, secondary). Built per frame from the filter.
 fn matches(e: &dex::Entry, q: &str) -> bool {
     q.is_empty() || e.search.contains(q) || e.name.contains(q)
 }
@@ -128,7 +179,7 @@ fn matches(e: &dex::Entry, q: &str) -> bool {
 impl DexPage {
     /// Species, or skills while picking skills for a route.
     fn breed_list(&self) -> &Arc<Vec<(Cat, usize)>> {
-        if self.route_mode && self.slot == 1 {
+        if self.simulation.route_mode && self.simulation.slot == 1 {
             &self.skill_list
         } else {
             &self.breedable
@@ -136,19 +187,21 @@ impl DexPage {
     }
     /// Lowercase entry IDs highlighted in the simulator list.
     fn breed_chosen(&self) -> std::collections::HashSet<String> {
-        if self.route_mode {
-            if self.slot == 1 {
-                self.skills
+        if self.simulation.route_mode {
+            if self.simulation.slot == 1 {
+                self.simulation
+                    .skills
                     .iter()
                     .map(|(id, _)| low(id.trim_start_matches(WAZA)))
                     .collect()
             } else {
-                self.target.iter().cloned().collect()
+                self.simulation.target.iter().cloned().collect()
             }
         } else {
-            self.breed
+            self.simulation
+                .breed
                 .iter()
-                .chain([&self.child])
+                .chain([&self.simulation.child])
                 .flatten()
                 .cloned()
                 .collect()
@@ -156,7 +209,12 @@ impl DexPage {
     }
     /// The screen beneath the guide, for unsaved-change checks.
     pub(crate) fn origin(&self) -> Option<&Panel> {
-        self.back.as_ref()
+        self.back.as_ref().map(|(panel, _)| panel)
+    }
+    // Once parked as a workspace tab, the guide may outlive the selection
+    // that opened it. Its own navigation history is still valid.
+    pub(super) fn detach_origin(&mut self) {
+        self.back = None;
     }
     fn current(&self) -> usize {
         self.selected.get(&self.view).copied().unwrap_or(0)
@@ -215,7 +273,7 @@ impl DexPage {
                 .collect(),
             View::Breed => {
                 let list = self.breed_list();
-                let skills = self.route_mode && self.slot == 1;
+                let skills = self.simulation.route_mode && self.simulation.slot == 1;
                 let entry = |n: usize| {
                     let (c, i) = list[n];
                     &self.dex.entries[&c][i]
@@ -223,17 +281,39 @@ impl DexPage {
                 let mut out: Vec<usize> = (0..list.len())
                     .filter(|&n| matches(entry(n), q))
                     .filter(|&n| {
-                        skills
-                            || self.narrow.iter().all(|(label, value)| {
-                                entry(n).facet(label).iter().any(|v| v == value)
+                        self.narrow
+                            .iter()
+                            .all(|(label, value)| match label.as_str() {
+                                "種類" if skills => {
+                                    value
+                                        == if list[n].0 == Cat::Passive {
+                                            "パッシブ"
+                                        } else {
+                                            "技"
+                                        }
+                                }
+                                "所持状況" if skills => {
+                                    self.owned_moves.contains_key(&low(&entry(n).id))
+                                        == (value == "所持")
+                                }
+                                _ => entry(n).facet(label).contains(value),
                             })
                     })
                     .collect();
-                if !skills {
-                    self.arrange(&mut out, |n| {
-                        self.order.as_ref().and_then(|k| entry(n).number(k))
-                    });
-                }
+                self.arrange(&mut out, |n| {
+                    self.order.as_ref().and_then(|k| {
+                        if skills && k == "所持数" {
+                            Some(
+                                self.owned_moves
+                                    .get(&low(&entry(n).id))
+                                    .copied()
+                                    .unwrap_or(0) as f64,
+                            )
+                        } else {
+                            entry(n).number(k)
+                        }
+                    })
+                });
                 out
             }
             View::Calc => self.calc_rows(q),
@@ -244,7 +324,9 @@ impl DexPage {
     fn list_facets(&self) -> Option<Arc<dex::Facets>> {
         let f = match self.view {
             View::Entries(c) => self.facets[&c].clone(),
-            View::Breed if !(self.route_mode && self.slot == 1) => self.facets[&Cat::Pal].clone(),
+            View::Breed => self.breed_facets
+                [usize::from(self.simulation.route_mode && self.simulation.slot == 1)]
+            .clone(),
             View::Calc => self.calc_facets[usize::from(self.calc.player)].clone(),
             _ => return None,
         };
@@ -267,6 +349,10 @@ impl DexPage {
     }
 }
 
+fn has_pair(owned: &HashMap<String, usize>, a: &str, b: &str) -> bool {
+    owned.contains_key(a) && owned.get(b).copied().unwrap_or(0) > usize::from(a == b)
+}
+
 const WAZA: &str = "EPalWazaID::";
 
 fn low(s: &str) -> String {
@@ -277,6 +363,14 @@ impl Editor {
     /// Drops the built guide and its pictures, after the game or its
     /// language changed.
     pub(crate) fn forget_guide(&mut self) {
+        self.dex_generation = self.dex_generation.wrapping_add(1);
+        self.dex_loading = false;
+        if self.dex_request.take().is_some() {
+            self.busy = false;
+        }
+        self.dex_wanted.borrow_mut().clear();
+        self.sheets_loading = false;
+        self.habitat_art.borrow_mut().clear();
         self.dex = None;
         self.dex_failed = None;
         self.dex_pics.clear();
@@ -306,20 +400,40 @@ impl Editor {
             return;
         }
         self.dex_loading = true;
+        let generation = self.dex_generation;
         let language = pal_edit::assets::language();
         let task = cx.background_spawn(async move { Dex::build(&g) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             settle(&this, cx, |e, cx| {
+                if e.dex_generation != generation {
+                    return;
+                }
                 e.dex_loading = false;
                 if pal_edit::assets::language() != language {
                     // Built with the names of the language before a switch.
                     e.ensure_dex(cx);
                     return;
                 }
+                let request = e.dex_request.take();
+                if request.is_some() {
+                    e.busy = false;
+                }
                 match result {
-                    Ok(d) => e.dex = Some(Arc::new(d)),
-                    Err(err) => e.dex_failed = Some((version, format!("{err:#}"))),
+                    Ok(d) => {
+                        let guide = Arc::new(d);
+                        e.dex = Some(guide.clone());
+                        if let Some(target) = request {
+                            e.show_dex(guide, target, cx);
+                        }
+                    }
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        if request.is_some() {
+                            e.warn(message.clone())
+                        }
+                        e.dex_failed = Some((version, message));
+                    }
                 }
                 cx.notify();
             })
@@ -337,7 +451,7 @@ impl Editor {
                 return;
             }
         }
-        let Some(g) = self.game.clone() else {
+        if self.game.is_none() {
             self.warn("先に「設定」でゲーム本体のフォルダを指定してください".into());
             return;
         };
@@ -348,44 +462,34 @@ impl Editor {
         if self.busy {
             return;
         }
-        // Same as `run`, but the icon of the target entry needs the context.
+        // Reuse the in-flight background load, including a Ctrl+G pressed at startup.
+        self.dex_request = Some(target);
         self.busy = true;
         self.warning = false;
         self.notice = "ゲーム本体の全データテーブルを解析しています…".into();
+        self.dex_failed = None;
+        self.ensure_dex(cx);
         cx.notify();
-        let task = cx.background_spawn(async move { Dex::build(&g) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            settle(&this, cx, |e, cx| {
-                e.busy = false;
-                match result {
-                    Ok(d) => {
-                        let d = Arc::new(d);
-                        e.dex = Some(d.clone());
-                        e.dex_loading = false;
-                        e.show_dex(d, target, cx);
-                    }
-                    Err(err) => e.warn(format!("{err:#}")),
-                }
-                cx.notify();
-            })
-            .await;
-        })
-        .detach();
     }
 
     fn show_dex(&mut self, dex: Arc<Dex>, target: Option<(Cat, String)>, _cx: &mut Context<Self>) {
-        self.filter.clear();
-        self.notice = format!(
-            "Palworld v{} の本体データ {} 表を表示しています（読み取り専用）",
-            dex.version,
-            dex.tables.len()
-        );
+        if let Some((cat, id)) = &target
+            && dex.resolve(*cat, id).is_none()
+        {
+            self.warn(format!("{id} は図鑑に項目がありません"));
+            return;
+        }
         let back = match std::mem::replace(&mut self.panel, Panel::Roster) {
             Panel::Dex(old) => old.back,
             Panel::Roster => None,
-            other => Some(other),
+            other => Some((other, self.filter.text.clone())),
         };
+        self.filter.clear();
+        self.notice = format!(
+            "Palworld v{} のデータ表を {} 件表示しています（読み取り専用）",
+            dex.version,
+            dex.tables.len()
+        );
         let breedable = Arc::new(dex.breedable());
         let facets: HashMap<Cat, Arc<dex::Facets>> = Cat::ALL
             .iter()
@@ -395,7 +499,7 @@ impl Editor {
         let calc_entry = Arc::new(calc_ui::entry_index(&dex));
         // Only skills a Pal can carry: displayable passives and valid moves.
         let learn = self.game.as_ref().map(|g| &g.learn);
-        let skill_list = Arc::new(
+        let skill_list: Arc<Vec<_>> = Arc::new(
             [Cat::Passive, Cat::Active]
                 .into_iter()
                 .flat_map(|c| (0..dex.entries[&c].len()).map(move |i| (c, i)))
@@ -411,7 +515,15 @@ impl Editor {
                 })
                 .collect(),
         );
+        let owned = Arc::new(self.owned_species());
+        let owned_moves = Arc::new(self.owned_skills());
+        let breed_filters =
+            dex::Facets::from_entries(breedable.iter().map(|(c, i)| &dex.entries[c][*i]));
+        let skill_filters = Self::skill_facets(&dex, &skill_list, &owned_moves);
         self.panel = Panel::Dex(Box::new(DexPage {
+            owned,
+            owned_moves,
+            breed_facets: [Arc::new(breed_filters), Arc::new(skill_filters)],
             dex,
             view: View::Entries(Cat::Pal),
             selected: HashMap::new(),
@@ -421,25 +533,13 @@ impl Editor {
             show_raw: false,
             list: UniformListScrollHandle::new(),
             detail: ScrollHandle::new(),
+            table_error: None,
             table_row: None,
             table: None,
             back,
             breedable,
-            breed: [None, None],
-            child: None,
-            slot: 0,
-            owned_only: false,
-            wild_only: false,
-            no_rare: false,
-            cake: 0,
-            booster: false,
-            ancient: false,
-            pair_order: 0,
-            mutation_order: 0,
-            mutation_pair_order: 0,
-            route_mode: false,
-            target: None,
-            skills: vec![],
+            simulation: BreedState::default(),
+            parent_lists: Default::default(),
             skill_list,
             plans: Arc::new(vec![]),
             facets,
@@ -448,7 +548,6 @@ impl Editor {
             narrow: BTreeMap::new(),
             order: None,
             descending: true,
-            tools: false,
             grid: true,
             calc: Default::default(),
         }));
@@ -475,11 +574,13 @@ impl Editor {
         let Panel::Dex(p) = &mut self.panel else {
             return;
         };
-        p.history.push((p.view, p.current()));
+        p.remember_entry(self.filter.text.clone());
+        p.narrow.clear();
+        p.order = None;
         p.view = View::Breed;
-        p.breed = [Some(id.to_lowercase()), None];
-        p.slot = 1;
-        p.route_mode = false;
+        p.simulation.breed = [Some(id.to_lowercase()), None];
+        p.simulation.slot = 1;
+        p.simulation.route_mode = false;
         self.filter.clear();
     }
 
@@ -488,11 +589,13 @@ impl Editor {
         let Panel::Dex(p) = &mut self.panel else {
             return;
         };
-        p.history.push((p.view, p.current()));
+        p.remember_entry(self.filter.text.clone());
+        p.narrow.clear();
+        p.order = None;
         p.view = View::Breed;
-        p.route_mode = true;
-        p.target = Some(id.to_lowercase());
-        p.slot = 1;
+        p.simulation.route_mode = true;
+        p.simulation.target = Some(id.to_lowercase());
+        p.simulation.slot = 1;
         p.list.scroll_to_item(0, ScrollStrategy::Top);
         self.filter.clear();
         self.dex_route_refresh();
@@ -506,21 +609,23 @@ impl Editor {
             return;
         };
         let id = p.dex.entries[&c][i].id.clone();
-        if !p.route_mode {
-            if p.slot == 2 {
-                p.child = Some(id.to_lowercase());
+        if !p.simulation.route_mode {
+            if p.simulation.slot == 2 {
+                p.simulation.child = Some(id.to_lowercase());
             } else {
-                p.breed[p.slot] = Some(id.to_lowercase());
-                if p.slot == 0 && p.breed[1].is_none() {
-                    p.slot = 1;
+                p.simulation.breed[p.simulation.slot] = Some(id.to_lowercase());
+                if p.simulation.slot == 0 && p.simulation.breed[1].is_none() {
+                    p.simulation.slot = 1;
                 }
             }
             p.detail = ScrollHandle::new();
             return;
         }
-        if p.slot == 0 {
-            p.target = Some(id.to_lowercase());
-            p.slot = 1;
+        if p.simulation.slot == 0 {
+            p.simulation.target = Some(id.to_lowercase());
+            p.narrow.clear();
+            p.order = None;
+            p.simulation.slot = 1;
             self.filter.clear();
             p.list.scroll_to_item(0, ScrollStrategy::Top);
         } else {
@@ -529,10 +634,15 @@ impl Editor {
             } else {
                 (id, true)
             };
-            if let Some(k) = p.skills.iter().position(|s| *s == skill) {
-                p.skills.remove(k);
+            if let Some(k) = p.simulation.skills.iter().position(|s| *s == skill) {
+                p.simulation.skills.remove(k);
             } else {
-                let same = p.skills.iter().filter(|s| s.1 == skill.1).count();
+                let same = p
+                    .simulation
+                    .skills
+                    .iter()
+                    .filter(|s| s.1 == skill.1)
+                    .count();
                 let max = if skill.1 { 4 } else { 3 };
                 if same >= max {
                     self.notice = format!(
@@ -541,36 +651,96 @@ impl Editor {
                     );
                     return;
                 }
-                p.skills.push(skill);
+                p.simulation.skills.push(skill);
             }
         }
         self.dex_route_refresh();
     }
 
+    fn skill_facets(
+        dex: &Dex,
+        skill_list: &[(Cat, usize)],
+        owned_moves: &HashMap<String, usize>,
+    ) -> dex::Facets {
+        let mut skill_filters =
+            dex::Facets::from_entries(skill_list.iter().map(|(c, i)| &dex.entries[c][*i]));
+        let passives = skill_list
+            .iter()
+            .filter(|(c, _)| *c == Cat::Passive)
+            .count();
+        let held = skill_list
+            .iter()
+            .filter(|(c, i)| owned_moves.contains_key(&low(&dex.entries[c][*i].id)))
+            .count();
+        for (key, a, b, total) in [
+            ("種類", "パッシブ", "技", passives),
+            ("所持状況", "所持", "未所持", held),
+        ] {
+            if total > 0 && total < skill_list.len() {
+                skill_filters.filters.insert(
+                    0,
+                    (
+                        key.into(),
+                        vec![(a.into(), total), (b.into(), skill_list.len() - total)],
+                    ),
+                );
+            }
+        }
+        skill_filters.numbers.insert(0, "所持数".to_owned());
+        skill_filters
+    }
+
+    /// Keep browsing the same guide after saving. Only the previous panel
+    /// and ownership-dependent data refer to the pre-save session.
+    pub(crate) fn resume_dex(&mut self, mut page: Box<DexPage>, query: String) {
+        page.detach_origin();
+        page.owned = Arc::new(self.owned_species());
+        page.parent_lists = Default::default();
+        page.owned_moves = Arc::new(self.owned_skills());
+        page.breed_facets[1] = Arc::new(Self::skill_facets(
+            &page.dex,
+            &page.skill_list,
+            &page.owned_moves,
+        ));
+        page.shown.get_mut().take();
+        let routes = page.simulation.target.is_some() && !page.simulation.skills.is_empty();
+        self.panel = Panel::Dex(page);
+        self.filter.clear();
+        self.filter.text = query;
+        if routes {
+            self.dex_route_refresh();
+        }
+    }
+
     /// Recompute the routes for the chosen target and skills.
     fn dex_route_refresh(&mut self) {
-        let Some(g) = self.game.clone() else { return };
-        let data = &self.data;
-        let Panel::Dex(p) = &mut self.panel else {
+        let (Some(g), Panel::Dex(p)) = (&self.game, &mut self.panel) else {
             return;
         };
-        let world = data.as_ref().map(|s| (&*s.world, s.player, &s.edits));
-        p.plans = Arc::new(match &p.target {
-            Some(target) if !p.skills.is_empty() => g.skill_plans(target, &p.skills, world),
-            _ => vec![],
-        });
+        p.rebuild_routes(g, self.data.as_ref());
         p.detail = ScrollHandle::new();
     }
 
     pub(super) fn dex_back(&mut self) {
         if let Panel::Dex(p) = &mut self.panel
-            && let Some((view, i)) = p.history.pop()
+            && let Some(prev) = p.history.pop()
         {
-            p.view = view;
-            p.selected.insert(view, i);
-            p.reveal.set(Some(i));
-            p.detail = ScrollHandle::new();
+            p.view = prev.view;
+            if let Some(simulation) = prev.simulation {
+                p.simulation = simulation;
+                if let Some(g) = &self.game {
+                    p.rebuild_routes(g, self.data.as_ref());
+                }
+            }
+            p.narrow = prev.narrow;
+            p.order = prev.order;
+            p.descending = prev.descending;
+            p.selected.insert(p.view, prev.index);
+            p.reveal.set(None);
+            p.list = prev.list;
+            p.detail = prev.detail;
             self.filter.clear();
+            self.filter.text = prev.query;
             return;
         }
         let back = match &mut self.panel {
@@ -583,8 +753,10 @@ impl Editor {
             "ゲーム図鑑を閉じました"
         }
         .into();
-        self.panel = back.unwrap_or(Panel::Roster);
+        let (panel, query) = back.unwrap_or_else(|| (Panel::Roster, String::new()));
+        self.panel = panel;
         self.filter.clear();
+        self.filter.text = query;
     }
 
     fn dex_follow(&mut self, cat: Cat, id: &str, cx: &mut Context<Self>) {
@@ -595,7 +767,7 @@ impl Editor {
             self.notice = format!("{id} の項目はありません");
             return;
         };
-        p.history.push((p.view, p.current()));
+        p.remember_entry(self.filter.text.clone());
         // A followed link always shows its entry: the narrowing of the list
         // goes, and the order too when the list changes.
         if p.view != View::Entries(cat) {
@@ -635,17 +807,24 @@ impl Editor {
             return;
         };
         p.table = None;
+        p.table_error = None;
+        let guide = p.dex.clone();
+        let generation = self.dex_generation;
         let task = cx.background_spawn(async move { g.assets.data_table(&stem) });
         cx.spawn(async move |this, cx| {
             let table = task.await;
             settle(&this, cx, |e, cx| {
-                if let Panel::Dex(p) = &mut e.panel
+                if generation == e.dex_generation
+                    && let Panel::Dex(p) = &mut e.panel
+                    && Arc::ptr_eq(&guide, &p.dex)
                     && p.view == View::Tables
                     && p.current() == i
                 {
                     match table {
                         Ok(t) => p.table = Some((i, Arc::new(t))),
-                        Err(err) => e.warn(format!("表を読み込めません　{err:#}")),
+                        Err(err) => {
+                            p.table_error = Some((i, format!("表を読み込めません　{err:#}")))
+                        }
                     }
                     cx.notify();
                 }
@@ -655,51 +834,78 @@ impl Editor {
         .detach();
     }
 
-    pub(super) fn dex_top(&self, top: Div, cx: &mut Context<Self>) -> Div {
-        let t = self.colors;
+    pub(super) fn close_dex(&mut self) {
+        if let Panel::Dex(p) = &mut self.panel {
+            p.history.clear();
+            self.dex_back();
+        }
+    }
+
+    pub(super) fn dex_header(
+        &self,
+        top: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let Panel::Dex(p) = &self.panel else {
-            return top;
+            return None;
         };
-        top.child(t.badge(format!("Palworld v{}", p.dex.version), t.dim))
-            .child(t.tool(
-                "dex-back",
-                Icon::ArrowLeft,
-                if p.history.is_empty() {
-                    "エディタに戻る"
-                } else {
-                    "前の項目に戻る"
-                },
-                t.fg,
-                cx,
-                |e, _| e.dex_back(),
-            ))
-            .child(t.tool(
-                "dex-close",
-                Icon::Close,
-                "図鑑を閉じる",
-                t.dim,
-                cx,
-                |e, _| {
-                    if let Panel::Dex(p) = &mut e.panel {
-                        p.history.clear();
-                    }
-                    e.dex_back();
-                },
-            ))
+        let t = self.colors;
+        let history = !p.history.is_empty();
+        let back = history || p.origin().is_some() || !self.has_workspace();
+        let mismatch = p.dex.version != SUPPORTED_GAME;
+        if !back && !mismatch {
+            return None;
+        }
+        Some(
+            top.when(mismatch, |d| {
+                d.child(t.badge(format!("Palworld v{}", p.dex.version), t.gold))
+            })
+            .when(back, |d| {
+                d.child(self.header_tool(
+                    "dex-back",
+                    Icon::ArrowLeft,
+                    if history {
+                        "前の項目に戻る"
+                    } else {
+                        "エディタに戻る"
+                    },
+                    t.fg,
+                    cx,
+                    |e, _| e.dex_back(),
+                ))
+            })
+            .when(history, |d| {
+                d.child(self.header_tool(
+                    "dex-close",
+                    Icon::Close,
+                    "図鑑を閉じる",
+                    t.dim,
+                    cx,
+                    |e, _| e.close_dex(),
+                ))
+            }),
+        )
     }
 
     pub(super) fn dex_body(&self, p: &DexPage, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
-        // Categories.
+        // Leave space for full category labels, counts and the scrollbar.
+        let rail_width = 212.;
+        let short = f32::from(window.viewport_size().height) < 680.;
+        let results_width = (f32::from(window.viewport_size().width) - 920.).clamp(300., 336.);
         let mut rail = col()
-            .w(px(188.))
+            .id("dex-categories")
+            .role(Role::TabList)
+            .aria_label(tr("ゲーム図鑑"))
+            .scroll_y("dex-categories")
+            .w(px(rail_width))
             .flex_none()
             .h_full()
             .bg(rgb(t.surface))
             .border_r_1()
             .border_color(rgb(t.line))
             .p_3()
-            .gap_1()
+            .gap(px(if short { 2. } else { 4. }))
             .child(bold("ゲーム図鑑", 16., t.fg).mb_2());
         let mut views: Vec<(View, String, usize)> = Cat::ALL
             .iter()
@@ -711,8 +917,20 @@ impl Editor {
                 )
             })
             .collect();
-        views.push((View::Breed, "配合シミュレーター".into(), p.breedable.len()));
-        views.push((View::Calc, "火力計算機".into(), p.dex.calc.pals.len()));
+        views.push((
+            View::Breed,
+            "配合シミュレーター".into(),
+            p.breed_list().len(),
+        ));
+        views.push((
+            View::Calc,
+            "火力計算機".into(),
+            if p.calc.player {
+                p.dex.calc.weapons.len()
+            } else {
+                p.dex.calc.pals.len()
+            },
+        ));
         views.push((View::Tables, "全データ表".into(), p.dex.tables.len()));
         for (n, (view, title, count)) in views.into_iter().enumerate() {
             let active = view == p.view;
@@ -731,21 +949,23 @@ impl Editor {
                     e.dex_select(view, i, cx);
                 })
                 .role(Role::Tab)
+                .group("category")
+                .flex_none()
                 .aria_label(tr(format!("{title}　{count} 件")))
                 .aria_selected(active)
                 .justify_between()
                 .px_2()
-                .h(px(32.))
+                .min_h(px(if short { 28. } else { 32. }))
                 .bg(rgb(if active { t.soft } else { t.surface }))
-                .hover(move |d| d.bg(rgb(t.hover)))
+                .hover(move |d| d.bg(rgb(if active { t.soft } else { t.hover })))
                 .gap_2()
                 .child(
                     txt(title, 13., if active { t.fg } else { t.dim })
                         .flex_1()
                         .min_w_0()
-                        .truncate(),
+                        .whitespace_normal(),
                 )
-                .child(mono(count.to_string(), 11., t.dim).flex_none()),
+                .child(t.category_count(count, active)),
             );
         }
         // The same box as the roster's 要確認 card in this place: a framed
@@ -768,8 +988,12 @@ impl Editor {
                         .flex_1()
                         .min_w_0()
                         .gap_1()
-                        .child(bold("ゲーム本体のデータ", 13., t.fg).min_w_0().truncate())
-                        .child(note("読み取り専用", t.dim).text_size(px(12.))),
+                        .child(
+                            bold("ゲーム本体のデータ", 13., t.fg)
+                                .min_w_0()
+                                .whitespace_normal(),
+                        )
+                        .child(note("読み取り専用", t.dim).text_size(font_px(12.))),
                 ),
         );
 
@@ -781,61 +1005,58 @@ impl Editor {
         let current = p.current();
         let breedable = p.breed_list().clone();
         let chosen = Arc::new(p.breed_chosen());
-        let owned = Arc::new(if p.route_mode && p.slot == 1 {
-            self.owned_skills()
+        let skill_mode = p.simulation.route_mode && p.simulation.slot == 1;
+        let owned = if skill_mode {
+            p.owned_moves.clone()
         } else {
-            self.owned_species()
-        });
-        let skill_mode = p.route_mode && p.slot == 1;
-        let owned_pals = Arc::new(if view == View::Calc {
-            self.owned_species()
-        } else {
-            Default::default()
-        });
-        // The calculator's rows and which one is chosen, for the list.
-        type CalcRow = ((String, String, Option<(Cat, String)>), bool);
-        let calc_rows: Arc<Vec<CalcRow>> = Arc::new(if view == View::Calc {
-            let n = match p.calc.player {
-                true => p.dex.calc.weapons.len(),
-                false => p.dex.calc.pals.len(),
-            };
-            (0..n).map(|i| (p.calc_row(i), p.calc_chosen(i))).collect()
-        } else {
-            vec![]
-        });
-        let calc_row = {
-            let rows = calc_rows.clone();
-            move |i: usize| rows[i].0.clone()
+            p.owned.clone()
         };
-        let calc_on = move |i: usize| calc_rows[i].1;
+        let owned_pals = p.owned.clone();
+        // The virtual list only formats the rows it actually draws.
+        let calc_on = if p.calc.player {
+            p.calc.weapon
+        } else {
+            p.calc.pal
+        };
         keys_ui::follow_list(&p.list);
         let grid = p.grid
             && matches!(
                 view,
                 View::Entries(Cat::Pal | Cat::Other | Cat::Item | Cat::Tech | Cat::Build)
             );
+        // Variant names include an epithet before the species. Keep their
+        // position, keyboard navigation and scroll-to-selection in the same grid.
+        let columns = if view == View::Entries(Cat::Other) {
+            2
+        } else {
+            4
+        };
         if let Some(i) = p.reveal.take()
             && let Some(at) = visible.iter().position(|&v| v == i)
         {
-            let line = if grid { at / GRID_COLS } else { at };
+            let line = if grid { at / columns } else { at };
             p.list.scroll_to_item(line, ScrollStrategy::Center);
         }
         let sort_key = p.order.clone();
         let list = if grid {
             let visible = visible.clone();
             let dex = dex.clone();
+            // The results pane has two 12px insets, a 1px border and a
+            // scrollbar. Each tile reserves 3px on either side of its name.
+            let tiles = columns as f32;
+            let tile_w = (results_width - 25. - keys_ui::GUTTER - 4. * (tiles - 1.)) / tiles;
             uniform_list(
                 "dex-grid",
-                count.div_ceil(GRID_COLS),
+                count.div_ceil(columns),
                 cx.processor(
-                    move |e: &mut Editor, range: std::ops::Range<usize>, _w, cx| {
+                    move |e: &mut Editor, range: std::ops::Range<usize>, window, cx| {
                         let View::Entries(c) = view else {
                             return vec![];
                         };
                         let rows = range
                             .map(|r| {
-                                let mut line = row().w_full().gap_1().h(px(92.));
-                                for k in r * GRID_COLS..(r + 1) * GRID_COLS {
+                                let mut line = row().w_full().gap_1().h(px(108.)).pb_1();
+                                for k in r * columns..(r + 1) * columns {
                                     line = line.child(match visible.get(k) {
                                         Some(&v) => e
                                             .dex_grid_tile(
@@ -846,6 +1067,13 @@ impl Editor {
                                                 sort_key.as_deref(),
                                                 cx,
                                             )
+                                            .child(super::roster_ui::card_name(
+                                                window,
+                                                &dex.entries[&c][v].name,
+                                                tile_w - 3.,
+                                                true,
+                                                e.colors.fg,
+                                            ))
                                             .into_any_element(),
                                         // A short last row keeps the tiles' width.
                                         None => div().flex_1().min_w_0().into_any_element(),
@@ -875,6 +1103,8 @@ impl Editor {
                         let mut out = vec![];
                         for n in range {
                             let i = visible[n];
+                            let extra_line =
+                                matches!(view, View::Entries(Cat::Topic) | View::Tables);
                             let (title, sub) = match view {
                                 View::Entries(c) => {
                                     let en = &dex.entries[&c][i];
@@ -888,7 +1118,8 @@ impl Editor {
                                     )
                                 }
                                 View::Calc => {
-                                    let (name, mut sub, art) = calc_row(i);
+                                    let Panel::Dex(page) = &e.panel else { continue };
+                                    let (name, mut sub, art) = page.calc_row(i);
                                     if let Some((Cat::Pal, id)) = &art
                                         && let Some(n) = owned_pals.get(&id.to_lowercase())
                                     {
@@ -901,14 +1132,13 @@ impl Editor {
                                     let en = &dex.entries[&c][j];
                                     let mut sub = if skill_mode {
                                         format!(
-                                            "{}　{}　{}",
+                                            "{}　{}",
                                             if c == Cat::Passive {
                                                 "パッシブ"
                                             } else {
                                                 "技"
                                             },
-                                            en.subtitle,
-                                            en.id
+                                            en.subtitle
                                         )
                                     } else {
                                         en.subtitle.clone()
@@ -934,7 +1164,13 @@ impl Editor {
                                     let (c, j) = breedable[i];
                                     Some((c, dex.entries[&c][j].id.clone()))
                                 }
-                                View::Calc => calc_row(i).2,
+                                View::Calc => {
+                                    if let Panel::Dex(page) = &e.panel {
+                                        page.calc_row(i).2
+                                    } else {
+                                        None
+                                    }
+                                }
                                 _ => None,
                             }
                             .filter(|(c, id)| {
@@ -947,7 +1183,7 @@ impl Editor {
                                 let (c, j) = breedable[i];
                                 chosen.contains(&dex.entries[&c][j].id.to_lowercase())
                             } else if view == View::Calc {
-                                calc_on(i)
+                                calc_on == i
                             } else {
                                 i == current
                             };
@@ -961,10 +1197,17 @@ impl Editor {
                                         e.dex_select(view, i, cx)
                                     }
                                 })
+                                .role(Role::ListItem)
                                 .aria_label(tr(format!("{title}　{sub}")))
                                 .aria_selected(active)
                                 .w_full()
-                                .h(px(46.))
+                                .h(px(if view == View::Tables {
+                                    82.
+                                } else if extra_line {
+                                    64.
+                                } else {
+                                    46.
+                                }))
                                 .px_2()
                                 .gap_2()
                                 .justify_start()
@@ -975,11 +1218,24 @@ impl Editor {
                                     col()
                                         .min_w_0()
                                         .flex_1()
-                                        .child(bold(title, 13., t.fg).truncate())
-                                        .child(txt(sub, 11., t.dim).truncate()),
+                                        .child(bold(title, 13., t.fg).map(|d| {
+                                            if view == View::Tables {
+                                                d.whitespace_normal().line_clamp(2)
+                                            } else {
+                                                d.truncate()
+                                            }
+                                        }))
+                                        .child(txt(sub, 11., t.dim).map(|d| {
+                                            if extra_line {
+                                                d.whitespace_normal().line_clamp(2)
+                                            } else {
+                                                d.truncate()
+                                            }
+                                        })),
                                 ),
                             );
                         }
+                        e.load_dex_pics(cx);
                         out
                     },
                 ),
@@ -990,7 +1246,7 @@ impl Editor {
             .min_h_0()
         };
         let middle = col()
-            .w(px(300.))
+            .w(px(results_width))
             .flex_none()
             .h_full()
             .p_3()
@@ -1003,21 +1259,19 @@ impl Editor {
                         .gap_1()
                         .child(self.filter.view(window, t, false, "名前・ID で検索", cx));
                 if p.list_facets().is_some() {
-                    let busy = !p.narrow.is_empty() || p.order.is_some();
-                    let ink = if busy || p.tools { t.surface } else { t.fg };
+                    let open = self.popup.is(PopupKind::Guide);
+                    let active = open || !p.narrow.is_empty() || p.order.is_some();
                     bar = bar.child(
-                        act("dex-tools", cx, |e, _| {
-                            if let Panel::Dex(p) = &mut e.panel {
-                                p.tools = !p.tools;
-                            }
-                        })
-                        .aria_expanded(p.tools)
-                        .size(px(32.))
-                        .border_1()
-                        .border_color(rgb(if busy || p.tools { t.fg } else { t.border }))
-                        .bg(rgb(if busy || p.tools { t.fg } else { t.surface }))
-                        .child(Icon::Filter.view(16., ink))
-                        .hint(t, "絞り込みと並べ替え"),
+                        t.toggle_tool(
+                            "dex-tools",
+                            Icon::Filter,
+                            "絞り込みと並べ替え",
+                            active,
+                            cx,
+                            |e, _| e.open_popup(PopupKind::Guide),
+                        )
+                        .popup_trigger(PopupKind::Guide)
+                        .aria_expanded(open),
                     );
                 }
                 if let View::Entries(c) = view
@@ -1026,15 +1280,15 @@ impl Editor {
                         Cat::Pal | Cat::Other | Cat::Item | Cat::Tech | Cat::Build
                     )
                 {
-                    bar = bar.child(t.tool(
+                    bar = bar.child(t.toggle_tool(
                         "dex-grid-toggle",
-                        if p.grid { Icon::List } else { Icon::Grid },
+                        Icon::Gallery,
                         if p.grid {
                             "一覧で表示"
                         } else {
                             "ゲームの図鑑のように絵で表示"
                         },
-                        t.fg,
+                        p.grid,
                         cx,
                         |e, _| {
                             if let Panel::Dex(p) = &mut e.panel {
@@ -1045,20 +1299,49 @@ impl Editor {
                 }
                 bar
             })
-            .when_some(
-                match p.list_facets() {
-                    Some(f) if p.tools => Some(self.dex_tools(p, f, cx)),
-                    _ => None,
-                },
-                |d, tools| d.child(tools),
-            )
             .child(txt(format!("{count} 件"), 11., t.dim))
-            .child(list);
+            .when(count == 0, |d| {
+                d.child(note(
+                    "条件に合う項目がありません。検索と絞り込みを解除できます。",
+                    t.dim,
+                ))
+                .child(t.tool(
+                    "dex-clear-search",
+                    Icon::Reset,
+                    "検索と絞り込みを解除",
+                    t.fg,
+                    cx,
+                    |e, _| {
+                        e.filter.clear();
+                        if let Panel::Dex(p) = &mut e.panel {
+                            p.narrow.clear();
+                            p.order = None;
+                        }
+                    },
+                ))
+            })
+            .child(
+                div()
+                    .id("dex-results")
+                    .role(Role::List)
+                    .aria_label(tr("ゲーム図鑑"))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list),
+            );
 
         let detail = match view {
             View::Entries(c) => self.dex_entry(p, c, current, cx).into_any_element(),
             View::Tables => self.dex_table(p, current, cx).into_any_element(),
-            View::Breed => self.dex_breed(p, cx).into_any_element(),
+            View::Breed => self
+                .dex_breed(
+                    p,
+                    f32::from(window.viewport_size().width) - rail_width - results_width < 745.,
+                    cx,
+                )
+                .into_any_element(),
             View::Calc => self.dex_calc(p, cx).into_any_element(),
         };
         row()
@@ -1066,9 +1349,35 @@ impl Editor {
             .min_h_0()
             .w_full()
             .items_start()
-            .child(rail.region())
+            .child(
+                div()
+                    .w(px(rail_width))
+                    .flex_none()
+                    .h_full()
+                    .child(rail)
+                    .region(),
+            )
             .child(middle.region())
             .child(detail)
+    }
+
+    pub(super) fn clear_guide_options(&mut self) {
+        if let Panel::Dex(p) = &mut self.panel {
+            p.narrow.clear();
+            p.order = None;
+            p.list.scroll_to_item(0, ScrollStrategy::Top);
+        }
+    }
+    pub(super) fn guide_options(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Panel::Dex(p) = &self.panel else {
+            return None;
+        };
+        Some(
+            col()
+                .min_h_0()
+                .flex_1()
+                .child(self.dex_tools(p, p.list_facets()?, cx)),
+        )
     }
 
     /// The filter and sort panel of a guide list: the sort keys, then each
@@ -1099,21 +1408,17 @@ impl Editor {
             )
             .h(px(24.))
             .px(px(6.))
-            .text_size(px(11.5))
+            .text_size(font_px(11.5))
             .checked(Role::RadioButton, on)
             .when(on, |d| d.bg(rgb(t.fg)).border_color(rgb(t.fg)))
         };
         let mut panel = col()
             .id("dex-tools-panel")
-            .flex_none()
-            .max_h(px(320.))
-            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .scroll_y("dex-tools-panel")
             .gap_2()
-            .p_2()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(rgb(t.surface));
+            .pr_2();
         if !facets.numbers.is_empty() {
             let mut keys = div()
                 .id("dex-order")
@@ -1195,7 +1500,7 @@ impl Editor {
                     ("dex-facet-value", f * 1000 + v),
                     (value.clone(), *n),
                     on,
-                    mark,
+                    mark.map(|m| m.into_any_element()),
                     cx,
                     move |e, _| {
                         if let Panel::Dex(p) = &mut e.panel {
@@ -1210,21 +1515,6 @@ impl Editor {
                 ));
             }
             panel = panel.child(bold(label.clone(), 12., t.fg)).child(chips);
-        }
-        if !p.narrow.is_empty() || p.order.is_some() {
-            panel = panel.child(t.labeled(
-                "dex-tools-clear",
-                Icon::Close,
-                ("解除", "絞り込みと並べ替えを解除"),
-                t.fg,
-                cx,
-                |e, _| {
-                    if let Panel::Dex(p) = &mut e.panel {
-                        p.narrow.clear();
-                        p.order = None;
-                    }
-                },
-            ));
         }
         panel
     }
@@ -1256,6 +1546,12 @@ impl Editor {
         act(("dex-tile", i), cx, move |ed, cx| {
             ed.dex_select(View::Entries(cat), i, cx)
         })
+        .role(Role::ListItem)
+        .group("art-card")
+        .hint(
+            t,
+            format!("{}　{}\n{}", e.name, tr(e.subtitle.clone()), e.id),
+        )
         .aria_label(tr(format!("{}　{}", e.name, e.subtitle)))
         .aria_selected(active)
         .flex_1()
@@ -1263,7 +1559,7 @@ impl Editor {
         .h_full()
         .flex_col()
         .gap(px(2.))
-        .p_1()
+        .p(px(2.))
         .rounded(px(8.))
         .border_1()
         .border_color(rgb(if active { t.fg } else { t.line }))
@@ -1275,13 +1571,12 @@ impl Editor {
                 .child(mono(corner, 9.5, t.dim).truncate())
                 .child(gap()),
         )
-        .child(self.dex_art(dex, cat, &e.id, 46.))
-        .child(
-            txt(e.name.clone(), 10.5, t.fg)
-                .truncate()
-                .w_full()
-                .text_center(),
-        )
+        .child(lighting::artwork(
+            self.dex_art(dex, cat, &e.id, 46.),
+            self.light_ground(),
+            active,
+            0.,
+        ))
     }
 
     fn dex_entry(&self, p: &DexPage, cat: Cat, i: usize, cx: &mut Context<Self>) -> Div {
@@ -1293,24 +1588,58 @@ impl Editor {
                 .child(txt("項目がありません", 14., t.dim));
         };
         let art = self.dex_art(&p.dex, cat, &e.id, 64.);
+        let mut where_found = Vec::new();
+        if matches!(cat, Cat::Pal | Cat::Other)
+            && let Some(s) = &self.data
+        {
+            for pal in s
+                .world
+                .pals
+                .iter()
+                .filter(|pal| {
+                    s.visible(pal)
+                        && pal
+                            .id
+                            .trim_start_matches("BOSS_")
+                            .eq_ignore_ascii_case(&e.id)
+                })
+                .take(4)
+            {
+                where_found.push(format!(
+                    "{} / {}",
+                    tr(place(pal.location)),
+                    s.world.slot_text(pal)
+                ));
+            }
+        }
         // The name has the whole width; the actions wrap on a line below,
         // so a narrow window never covers the name.
-        let title = row().gap_3().flex_none().child(art).child(
-            col()
-                .min_w_0()
-                .flex_1()
-                .gap_1()
-                .child(bold(e.name.clone(), 20., t.fg))
-                .child(
-                    // The summary translates whole, as the list shows it.
-                    txt(
-                        format!("{}　·　{}", tr(e.subtitle.clone()), e.id),
-                        12.,
-                        t.dim,
-                    )
-                    .truncate(),
-                ),
-        );
+        let title = row()
+            .id("dex-title")
+            .role(Role::Group)
+            .aria_label(tr(format!("{}　{}", e.name, e.subtitle)))
+            .gap_3()
+            .flex_none()
+            .child(art)
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1()
+                    .child(bold(e.name.clone(), 20., t.fg))
+                    .when(!where_found.is_empty(), |d| {
+                        d.child(txt(where_found.join(" · "), 12., t.dim).truncate())
+                    })
+                    .child(
+                        // The summary translates whole, as the list shows it.
+                        txt(
+                            format!("{}　·　{}", tr(e.subtitle.clone()), e.id),
+                            12.,
+                            t.dim,
+                        )
+                        .truncate(),
+                    ),
+            );
         let actions = row()
             .gap_2()
             .flex_wrap()
@@ -1362,7 +1691,7 @@ impl Editor {
             .gap_4()
             .pb_6();
         let mut n = 0usize;
-        for s in &e.sections {
+        for (section_no, s) in e.sections.iter().enumerate() {
             if s.raw && !p.show_raw {
                 continue;
             }
@@ -1371,7 +1700,27 @@ impl Editor {
                 col()
                     .gap_1()
                     .flex_none()
-                    .child(bold(s.title.clone(), 14., t.fg).mb_1())
+                    .id(("dex-section", section_no))
+                    .when(cat != Cat::Topic, |d| {
+                        d.role(Role::Group).aria_label(tr(s.title.clone()))
+                    })
+                    .when_some(s.banner.and_then(|path| self.game_ui(path)), |d, image| {
+                        d.child(
+                            img(image)
+                                .w_full()
+                                .h(px(86.))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("dex-heading", section_no))
+                            .when(cat == Cat::Topic, |d| {
+                                d.role(Role::Heading).aria_label(tr(s.title.clone()))
+                            })
+                            .child(bold(s.title.clone(), 14., t.fg).mb_1()),
+                    )
                     .child(self.dex_lines(&p.dex, &lines, &mut n, s.raw, Nav::Guide, FULL, cx)),
             );
         }
@@ -1412,9 +1761,24 @@ impl Editor {
             .filter(|(n, _)| *n == i)
             .map(|(_, t)| t.clone())
         else {
+            if let Some((_, error)) = p.table_error.as_ref().filter(|(n, _)| *n == i) {
+                return out.child(note(error.clone(), t.dim)).child(t.tool(
+                    "dex-table-retry",
+                    Icon::Reset,
+                    "再読み込み",
+                    t.fg,
+                    cx,
+                    move |e, cx| e.dex_load_table(i, cx),
+                ));
+            }
             return out.child(txt("読み込んでいます…", 13., t.dim));
         };
+        let selected = p.table_row;
         let rows = table.rows.len();
+        out = out.child(note(
+            "一覧をスクロールして行を選ぶと、各項目を確認できます。",
+            t.dim,
+        ));
         let shown = table.clone();
         let list = uniform_list(
             ("dex-table", i),
@@ -1431,9 +1795,19 @@ impl Editor {
                                     p.table_row = Some(r);
                                 }
                             })
+                            .aria_selected(selected == Some(r))
+                            .when(selected == Some(r), |d| d.bg(rgb(t.soft)))
                             .aria_label(tr(format!("{k}　{}", v.display())))
+                            .hint(
+                                t,
+                                format!(
+                                    "{k}
+{}",
+                                    v.display()
+                                ),
+                            )
                             .w_full()
-                            .h(px(26.))
+                            .h(px(44.))
                             .px_2()
                             .gap_3()
                             .justify_start()
@@ -1442,9 +1816,16 @@ impl Editor {
                                 mono(k.clone(), 11., t.fg)
                                     .w(px(220.))
                                     .flex_none()
-                                    .truncate(),
+                                    .whitespace_normal()
+                                    .line_clamp(2),
                             )
-                            .child(txt(v.display(), 11., t.dim).flex_1().min_w_0().truncate())
+                            .child(
+                                txt(v.display(), 11., t.dim)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .line_clamp(2),
+                            )
                         })
                         .collect::<Vec<_>>()
                 },
@@ -1463,22 +1844,29 @@ impl Editor {
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(t.line))
-                .child(bold(k.clone(), 13., t.fg));
+                .child(bold(k.clone(), 13., t.fg).whitespace_normal());
             if let Value::Fields(f) = v {
                 for (name, value) in f {
                     fields = fields.child(
                         row()
                             .items_start()
                             .gap_3()
-                            .child(mono(name.to_string(), 11., t.dim).w(px(230.)).flex_none())
+                            .child(
+                                mono(name.to_string(), 11., t.dim)
+                                    .w(px(230.))
+                                    .flex_none()
+                                    .whitespace_normal(),
+                            )
                             .child(
                                 note(value.display(), t.fg)
-                                    .text_size(px(12.))
+                                    .text_size(font_px(12.))
                                     .flex_1()
                                     .min_w_0(),
                             ),
                     );
                 }
+            } else {
+                fields = fields.child(note(v.display(), t.fg));
             }
             out = out.child(fields);
         }
@@ -1503,7 +1891,7 @@ impl Editor {
             col()
                 .id("dex-facts")
                 .gap_2()
-                .child(row().gap_2().child(bold("使う値", 13., t.fg)).child(txt(
+                .child(row().gap_2().child(bold("使っている値", 13., t.fg)).child(txt(
                 format!(
                     "{} 件　一致 {same}・変更 {changed}・読めない {missing}・手動確認 {by_hand}",
                     FACTS.len()
@@ -1523,24 +1911,37 @@ impl Editor {
                 .rounded(px(6.))
                 .bg(rgb(t.surface))
                 .role(Role::ListItem)
+                .hint(t, hint.clone())
                 .aria_label(tr(format!("{label}　{hint}")))
-                .hint(t, hint)
                 .child(txt(label, 12., t.fg).w(px(300.)).flex_none().truncate())
                 .child(value.min_w_0().flex_1())
         };
-        let mut list = col().id("dex-facts-list").gap_1().role(Role::List);
+        let mut list = col()
+            .id("dex-facts-list")
+            .gap_1()
+            .role(Role::List)
+            .aria_label(tr("ゲームデータ"));
         for s in facts {
             let f = &FACTS[s.fact];
-            let where_ = format!("{}：{}　使う機能：{}", f.kind.label(), f.source, f.used_by);
+            let source = pal_edit::i18n::text(f.source);
+            let baseline = pal_edit::i18n::text(f.baseline);
+            let where_ = pal_edit::i18n::format(
+                "{0}：{1}　使う機能：{2}",
+                &[
+                    &pal_edit::i18n::text(f.kind.label()),
+                    &source,
+                    &pal_edit::i18n::text(f.used_by),
+                ],
+            );
             match &s.state {
                 State::Changed(new) => {
                     list = list.child(item(
                         s.fact,
                         f.label.into(),
-                        format!("v{READ_FROM}：{}　この版：{new}　{where_}", f.baseline),
+                        format!("v{READ_FROM}：{}　この版：{new}　{where_}", baseline),
                         row()
                             .gap_2()
-                            .child(txt(f.baseline, 12., t.dim).line_through().truncate())
+                            .child(txt(baseline, 12., t.dim).line_through().truncate())
                             .child(symbol(FLOW, 14., t.dim))
                             .child(bold(new.clone(), 12., t.fg).truncate()),
                     ));
@@ -1549,22 +1950,43 @@ impl Editor {
                     list = list.child(item(
                         s.fact,
                         f.label.into(),
-                        format!("読み取れません　{where_}"),
+                        format!(
+                            "{}　{where_}",
+                            s.reason.as_deref().unwrap_or("読み取れません")
+                        ),
                         txt("読み取れません", 12., t.dim),
                     ));
                 }
-                State::ByHand if !same_version => {
+                State::ByHand => {
                     list = list.child(item(
                         s.fact,
                         f.label.into(),
-                        format!("v{READ_FROM} の値：{}　{where_}", f.baseline),
-                        txt(format!("要再確認　{}", f.source), 12., t.dim).truncate(),
+                        pal_edit::i18n::format(
+                            "v{0} の参考値：{1}　{2}",
+                            &[READ_FROM, &baseline, &where_],
+                        ),
+                        txt(
+                            format!(
+                                "{}　{}",
+                                if f.kind == dex::facts::Kind::Default {
+                                    "実行ファイルは未確認"
+                                } else if same_version {
+                                    "手動確認"
+                                } else {
+                                    "要再確認"
+                                },
+                                source
+                            ),
+                            12.,
+                            t.dim,
+                        )
+                        .truncate(),
                     ));
                 }
                 _ => {}
             }
         }
-        if changed + missing > 0 || !same_version {
+        if changed + missing + by_hand > 0 {
             out = out.child(list);
         }
         if !same_version {
@@ -1593,8 +2015,8 @@ impl Editor {
         out
     }
 
-    fn dex_breed(&self, p: &DexPage, cx: &mut Context<Self>) -> Div {
-        if p.route_mode {
+    fn dex_breed(&self, p: &DexPage, compact: bool, cx: &mut Context<Self>) -> Div {
+        if p.simulation.route_mode {
             return self.dex_route(p, cx);
         }
         let t = self.colors;
@@ -1604,52 +2026,41 @@ impl Editor {
                 .map(|(c, i)| dex.entries[&c][i].name.clone())
                 .unwrap_or_else(|| id.to_owned())
         };
-        let owned = self.owned_species();
+        let owned = &p.owned;
         let mut slots = row().gap_2().flex_none();
         let fit = |id: &str| {
-            (!p.owned_only || self.data.is_none() || owned.contains_key(id))
-                && (!p.wild_only || dex.spawns.contains(id))
-                && !(p.no_rare && dex.traits.get(id).is_some_and(|t| t.rare()))
+            (!p.simulation.owned_only || self.data.is_none() || owned.contains_key(id))
+                && (!p.simulation.wild_only || dex.spawns.contains(id))
+                && !(p.simulation.no_rare && dex.traits.get(id).is_some_and(|t| t.rare()))
         };
         for k in 0..3usize {
-            let on = p.slot == k;
+            let on = p.simulation.slot == k;
             let chosen = if k < 2 {
-                p.breed[k].clone()
+                p.simulation.breed[k].clone()
             } else {
-                p.child.clone()
+                p.simulation.child.clone()
             };
             let role = if k < 2 {
                 format!("親 {}", k + 1)
             } else {
                 "子".to_owned()
             };
-            let mut card = act(("breed-slot", k), cx, move |e, _| {
-                if let Panel::Dex(p) = &mut e.panel {
-                    p.slot = k;
-                }
-            })
-            .flex_1()
-            .min_w_0()
-            .h(px(62.))
-            .px_3()
-            .gap_2()
-            .justify_start()
-            .border_1()
-            .border_color(rgb(if on { t.fg } else { t.line }))
-            .bg(rgb(t.surface))
-            .hover(move |d| d.bg(rgb(t.hover)))
-            .role(Role::Button)
-            .aria_label(tr(format!(
-                "{role}　{}",
-                chosen
-                    .as_deref()
-                    .map(&name)
-                    .unwrap_or_else(|| "未選択".into())
-            )))
-            .child(match &chosen {
-                Some(c) => self.dex_art(&dex, Cat::Pal, c, 44.),
+            let action = if k == 2 {
+                "子を指定して親を探す".to_owned()
+            } else {
+                format!("{role}を指定")
+            };
+            let label = chosen
+                .as_deref()
+                .map(&name)
+                .unwrap_or_else(|| tr("未選択").to_string());
+            let count = chosen.as_ref().and_then(|id| owned.get(id));
+            let ink = if chosen.is_some() { t.fg } else { t.dim };
+            let size = if compact { 28. } else { 44. };
+            let picture = match &chosen {
+                Some(c) => self.dex_art(&dex, Cat::Pal, c, size),
                 None => row()
-                    .size(px(44.))
+                    .size(px(size))
                     .flex_none()
                     .justify_center()
                     .rounded_full()
@@ -1657,52 +2068,91 @@ impl Editor {
                     .border_dashed()
                     .border_color(rgb(t.border_hover))
                     .child(Icon::Plus.view(16., t.dim)),
-            })
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        txt(
-                            format!("{role}{}", if on { "　一覧から選択中" } else { "" }),
-                            12.,
-                            t.dim,
-                        )
-                        .truncate(),
-                    )
-                    .child(
-                        bold(
-                            chosen
-                                .as_deref()
-                                .map(&name)
-                                .unwrap_or_else(|| "未選択".into()),
-                            15.,
-                            if chosen.is_some() { t.fg } else { t.dim },
-                        )
-                        .truncate(),
-                    )
-                    .when_some(chosen.as_ref().and_then(|c| owned.get(c)), |d, n| {
-                        d.child(txt(format!("所持 {n} 体"), 11., t.dim))
-                    }),
-            );
-            if chosen.is_some() {
-                card = card.child(t.mini(
+            };
+            let clear = chosen.as_ref().map(|_| {
+                t.mini(
                     ("breed-clear", k),
                     Icon::Close,
-                    "外す",
+                    format!("{}　{}を外す", tr(role.clone()), label),
                     t.dim,
                     cx,
                     move |e, _| {
                         if let Panel::Dex(p) = &mut e.panel {
                             match k {
-                                2 => p.child = None,
-                                _ => p.breed[k] = None,
+                                2 => p.simulation.child = None,
+                                _ => p.simulation.breed[k] = None,
                             }
-                            p.slot = k;
+                            p.simulation.slot = k;
                         }
                     },
-                ));
+                )
+            });
+            let mut speech = format!("{}　{label}", tr(action));
+            if let Some(n) = count {
+                speech.push_str(&format!("　{}", tr(format!("所持 {n} 体"))));
             }
+            let card = act(("breed-slot", k), cx, move |e, _| {
+                if let Panel::Dex(p) = &mut e.panel {
+                    p.simulation.slot = k;
+                }
+            })
+            .flex_1()
+            .min_w_0()
+            .h(px(62.))
+            .border_1()
+            .border_color(rgb(if on { t.fg } else { t.line }))
+            .bg(rgb(t.surface))
+            .hover(move |d| d.bg(rgb(t.hover)))
+            .role(Role::Button)
+            .aria_label(speech)
+            .aria_selected(on);
+            // At minimum width a slot has only 118 px. Give the name a full
+            // line instead of squeezing it between the portrait and clear.
+            let card = if compact {
+                let caption = match count {
+                    Some(n) => format!("{} ×{n}", tr(role)),
+                    None => tr(role).to_string(),
+                };
+                card.flex_col()
+                    .px_1()
+                    .justify_center()
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_1()
+                            .child(picture)
+                            .child(
+                                txt(caption, 12., t.dim)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_center()
+                                    .truncate(),
+                            )
+                            .children(clear),
+                    )
+                    .child(bold(label, 13., ink).w_full().text_center().truncate())
+            } else {
+                let caption = if on {
+                    format!("{} · {}", tr(role), tr("選択中"))
+                } else {
+                    tr(role).to_string()
+                };
+                card.px_3()
+                    .gap_2()
+                    .justify_start()
+                    .child(picture)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(txt(caption, 12., t.dim).truncate())
+                            .child(bold(label, 15., ink).truncate())
+                            .when_some(count, |d, n| {
+                                d.child(txt(format!("所持 {n} 体"), 11., t.dim).truncate())
+                            }),
+                    )
+                    .children(clear)
+            };
             slots = slots.child(card);
             if k == 1 {
                 slots = slots.child(flow(t, None));
@@ -1716,7 +2166,7 @@ impl Editor {
                     cx,
                     |e, _| {
                         if let Panel::Dex(p) = &mut e.panel {
-                            p.breed.swap(0, 1);
+                            p.simulation.breed.swap(0, 1);
                         }
                     },
                 ));
@@ -1731,15 +2181,22 @@ impl Editor {
             .gap_4()
             .pb_6()
             .child(self.breed_filters(p, cx));
-        let both = p.breed[0].is_some() && p.breed[1].is_some();
-        if let Some(c) = p.child.as_ref().filter(|_| !both) {
+        let both = p.simulation.breed[0].is_some() && p.simulation.breed[1].is_some();
+        if let Some(c) = p.simulation.child.as_ref().filter(|_| !both) {
             body = body.child(self.breed_for_child(p, c, &fit, cx));
         } else {
-            match (&p.breed[0], &p.breed[1]) {
+            match (&p.simulation.breed[0], &p.simulation.breed[1]) {
                 (Some(a), Some(b)) => {
                     let kids = dex.children(a, b);
-                    if let Some(c) = &p.child {
+                    if let Some(c) = &p.simulation.child {
                         let yes = kids.iter().any(|(k, _)| &k.child == c);
+                        let mutation = !kids.is_empty()
+                            && !yes
+                            && dex
+                                .mutation
+                                .outcomes_at(a, b, p.simulation.ancient)
+                                .iter()
+                                .any(|o| o.id == c && o.share > 0.);
                         body = body.child(
                         row()
                             .gap_2()
@@ -1749,15 +2206,15 @@ impl Editor {
                             .border_1()
                             .border_color(rgb(if yes { t.fg } else { t.line }))
                             .child(
-                                (if yes { Icon::Check } else { Icon::Close })
+                                (if yes||mutation { Icon::Check } else { Icon::Close })
                                     .view(16., if yes { t.fg } else { t.dim }),
                             )
                             .child(txt(
                                 if yes {
                                     format!("この組み合わせで {} が生まれます", name(c))
-                                } else {
+                                    }else if mutation{format!("{} は突然変異で生まれる可能性があります。",name(c))} else {
                                     format!(
-                                        "この組み合わせでは {} は生まれません。親を 1 体外すと、{} が生まれる相手を表示します。",
+                                        "通常配合では {} は生まれません。親を 1 体外すと、{} が生まれる相手を表示します。",
                                         name(c),
                                         name(c)
                                     )
@@ -1824,7 +2281,11 @@ impl Editor {
                         } else {
                             continue;
                         };
-                        if !fit(partner) {
+                        if !fit(partner)
+                            || (p.simulation.owned_only
+                                && self.data.is_some()
+                                && !has_pair(owned, a, partner))
+                        {
                             continue;
                         }
                         let list = by_child.entry(pair.child.clone()).or_default();
@@ -1832,11 +2293,24 @@ impl Editor {
                             list.push((partner.clone(), pair.special));
                         }
                     }
-                    let empty = if p.breed[0].is_some() { 1 } else { 0 };
+                    let order = |id: &str| {
+                        dex.resolve(Cat::Pal, id)
+                            .unwrap_or((Cat::Other, usize::MAX))
+                    };
+                    let mut by_child: Vec<_> = by_child.into_iter().collect();
+                    by_child.sort_by_cached_key(|(id, _)| order(id));
+                    for (_, mates) in &mut by_child {
+                        mates.sort_by_cached_key(|(id, _)| order(id));
+                    }
+                    let empty = if p.simulation.breed[0].is_some() {
+                        1
+                    } else {
+                        0
+                    };
                     let mut grid = row().gap_2().flex_wrap().items_start();
                     for (n, (child, partners)) in by_child.iter().enumerate() {
                         let mut mates = row().gap_1().flex_wrap().w(px(232.));
-                        for (j, (m, special)) in partners.iter().take(15).enumerate() {
+                        for (j, (m, special)) in partners.iter().enumerate() {
                             let mate = m.clone();
                             let label = format!(
                                 "{}と組み合わせる{}",
@@ -1844,12 +2318,16 @@ impl Editor {
                                 if *special { "（特殊配合）" } else { "" }
                             );
                             mates = mates.child(
-                                act(("breed-mate", n * 64 + j), cx, move |e, _| {
-                                    if let Panel::Dex(p) = &mut e.panel {
-                                        p.breed[empty] = Some(mate.clone());
-                                        p.detail = ScrollHandle::new();
-                                    }
-                                })
+                                act(
+                                    SharedString::from(format!("breed-mate-{n}-{j}")),
+                                    cx,
+                                    move |e, _| {
+                                        if let Panel::Dex(p) = &mut e.panel {
+                                            p.simulation.breed[empty] = Some(mate.clone());
+                                            p.detail = ScrollHandle::new();
+                                        }
+                                    },
+                                )
                                 .relative()
                                 .rounded_full()
                                 .hover(move |d| d.bg(rgb(t.hover)))
@@ -1870,10 +2348,6 @@ impl Editor {
                                 }),
                             );
                         }
-                        if partners.len() > 15 {
-                            mates =
-                                mates.child(t.badge(format!("+{}", partners.len() - 15), t.dim));
-                        }
                         grid = grid.child(
                             col()
                                 .gap_1()
@@ -1889,6 +2363,7 @@ impl Editor {
                                         .child(self.dex_pal(
                                             &dex,
                                             child,
+                                            Some("子"),
                                             None,
                                             None,
                                             true,
@@ -1925,7 +2400,7 @@ impl Editor {
                             t.fg,
                         ))
                         .child(note(
-                            "相手の顔を選ぶと、その組み合わせを親 2 に入れて表示します。きらめきの印は特殊配合です。",
+                            format!("相手の顔を選ぶと、親 {} に入ります。きらめきの印は特殊配合です。",empty+1),
                             t.dim,
                         ))
                         .child(grid),
@@ -1957,7 +2432,7 @@ impl Editor {
             ))
             .child(slots)
             .child(t.line())
-            .child(body.child(self.breed_mutation(p, &fit, cx)))
+            .child(body.when(match &p.simulation.breed{[Some(a),Some(b)]=>!dex.children(a,b).is_empty(),_=>true},|d|d.child(self.breed_mutation(p,&fit,cx))))
     }
 
     /// A compact block of guide facts for editor screens. Lines with a link
@@ -2034,7 +2509,7 @@ impl Editor {
                         SMALL,
                         cx,
                     )
-                    .text_size(px(12.)),
+                    .text_size(font_px(12.)),
                 );
                 if lines.len() > 10 {
                     card = card.child(
@@ -2152,17 +2627,29 @@ impl Editor {
 
     fn breed_header(&self, p: &DexPage, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
-        let mut modes = row().gap_1().flex_none();
-        for (k, label) in ["親から子を調べる", "スキルの継承ルート"]
+        let mut modes = row()
+            .id("dex_ui-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("配合"))
+            .gap_1()
+            .flex_wrap()
+            .min_w_0();
+        for (k, label) in ["親と子を調べる", "スキルの継承ルート"]
             .into_iter()
             .enumerate()
         {
-            let on = p.route_mode == (k == 1);
+            let on = p.simulation.route_mode == (k == 1);
             modes = modes.child(
                 act(("breed-mode", k), cx, move |e, _| {
                     if let Panel::Dex(p) = &mut e.panel {
-                        p.route_mode = k == 1;
-                        p.slot = if k == 1 && p.target.is_some() { 1 } else { 0 };
+                        p.narrow.clear();
+                        p.order = None;
+                        p.simulation.route_mode = k == 1;
+                        p.simulation.slot = if k == 1 && p.simulation.target.is_some() {
+                            1
+                        } else {
+                            0
+                        };
                         p.detail = ScrollHandle::new();
                     }
                     e.filter.clear();
@@ -2182,7 +2669,8 @@ impl Editor {
         row()
             .gap_2()
             .flex_none()
-            .child(bold("配合シミュレーター", 20., t.fg))
+            .flex_wrap()
+            .child(bold("配合シミュレーター", 20., t.fg).whitespace_normal())
             .child(gap())
             .child(modes)
             .child(t.badge(format!("配合表 {} 組", p.dex.pairs.len()), t.dim))
@@ -2206,50 +2694,61 @@ impl Editor {
                 .map(|i| dex.entries[&cat][i].name.clone())
                 .unwrap_or_else(|| bare.to_owned())
         };
-        // How the first carrier species can be obtained.
-        let obtain = |key: &str| -> &'static str {
-            if dex.spawns.contains(key) {
-                "野生で捕獲できます"
-            } else if dex
-                .pairs
-                .iter()
-                .any(|x| x.child == key && (x.a != key || x.b != key))
-            {
-                "配合で生まれます"
-            } else {
-                "通常の野生出現・配合では入手できません（レイド・特殊なボスなど）"
-            }
+        let source = |plan: &SkillPlan, key: &str| {
+            let method = plan.carrier.unwrap_or("スキルの取得元");
+            let icon = match method {
+                "ラッキー個体" | "ラッキー個体の追加技" => Icon::Star,
+                "固定パッシブ" => Icon::Crown,
+                _ => Icon::MapPin,
+            };
+            let ways = self
+                .game
+                .as_ref()
+                .map(|g| g.acquisition().ways(key, None))
+                .unwrap_or_default();
+            let place = pal_edit::gate::acquire::Acquire::describe(&ways);
+            let sentence = match method {
+                "ラッキー個体" | "ラッキー個体の追加技" => {
+                    format!("野生で捕獲（{method}）")
+                }
+                "突然変異" => "突然変異で孵化".to_owned(),
+                _ if !place.is_empty() => format!("{method}　種族の入手方法　{place}"),
+                _ => format!("{method}　種族の入手経路は未確認"),
+            };
+            (Some((icon, method)), sentence)
         };
-        let labels = self.data.as_ref().map(|s| s.labels.clone());
         // Slots: target species and the skills list.
         let mut slots = row().gap_2().flex_none();
         for k in 0..2usize {
-            let on = p.slot == k;
+            let on = p.simulation.slot == k;
             let (title, value, set) = if k == 0 {
                 (
                     "目的のパル",
-                    p.target
+                    p.simulation
+                        .target
                         .as_deref()
                         .map(&pal)
                         .unwrap_or_else(|| "未選択".into()),
-                    p.target.is_some(),
+                    p.simulation.target.is_some(),
                 )
             } else {
                 (
                     "引き継ぐスキル",
-                    if p.skills.is_empty() {
+                    if p.simulation.skills.is_empty() {
                         "未選択".into()
                     } else {
-                        let n = p.skills.iter().filter(|s| s.1).count();
-                        format!("パッシブ {n}・技 {}", p.skills.len() - n)
+                        let n = p.simulation.skills.iter().filter(|s| s.1).count();
+                        format!("パッシブ {n}・技 {}", p.simulation.skills.len() - n)
                     },
-                    !p.skills.is_empty(),
+                    !p.simulation.skills.is_empty(),
                 )
             };
             slots = slots.child(
                 act(("route-slot", k), cx, move |e, _| {
                     if let Panel::Dex(p) = &mut e.panel {
-                        p.slot = k;
+                        p.simulation.slot = k;
+                        p.narrow.clear();
+                        p.order = None;
                         p.list.scroll_to_item(0, ScrollStrategy::Top);
                     }
                     e.filter.clear();
@@ -2293,7 +2792,7 @@ impl Editor {
             );
         }
         let mut chips = row().gap_1().flex_wrap().flex_none();
-        for (n, (id, passive)) in p.skills.iter().enumerate() {
+        for (n, (id, passive)) in p.simulation.skills.iter().enumerate() {
             let key = (id.clone(), *passive);
             chips = chips.child(
                 row()
@@ -2312,12 +2811,12 @@ impl Editor {
                     .child(t.mini(
                         ("route-skill-x", n),
                         Icon::Close,
-                        "外す",
+                        format!("{}　外す", skill_name(id, *passive)),
                         t.dim,
                         cx,
                         move |e, _| {
                             if let Panel::Dex(p) = &mut e.panel {
-                                p.skills.retain(|s| *s != key);
+                                p.simulation.skills.retain(|s| *s != key);
                             }
                             e.dex_route_refresh();
                         },
@@ -2332,13 +2831,13 @@ impl Editor {
             .follow(&p.detail)
             .gap_4()
             .pb_6();
-        if p.target.is_none() || p.skills.is_empty() {
+        if p.simulation.target.is_none() || p.simulation.skills.is_empty() {
             body = body.child(note(
                 "目的のパルを選び、引き継ぎたいパッシブ・技を一覧から追加してください。スキルが最初に現れる種族（レイド・伝説・固定パッシブのパルなど）や、所持している個体を起点に、目的のパルまでの最短の配合手順を表示します。",
                 t.dim,
             ));
         }
-        let target = p.target.clone().unwrap_or_default();
+        let target = p.simulation.target.clone().unwrap_or_default();
         // Chips of one route view are numbered from here.
         let mut c = 1usize << 20;
         let mut chip = |e: &Editor,
@@ -2349,15 +2848,23 @@ impl Editor {
                         size: f32,
                         cx: &mut Context<Self>| {
             c += 1;
-            e.dex_pal(&dex, id, male, mark, strong, c, Nav::Guide, size, cx)
+            e.dex_pal(&dex, id, None, male, mark, strong, c, Nav::Guide, size, cx)
         };
-        let raid = (Icon::Crown, "レイド・特殊なボスなど");
+
         for (k, plan) in p.plans.iter().enumerate() {
+            let explanation = plan
+                .direct
+                .iter()
+                .chain(&plan.origin)
+                .chain(&plan.problem)
+                .map(|v| pal_edit::i18n::text(v))
+                .collect::<Vec<_>>()
+                .join("　");
             let mut block = col()
                 .id(("route-plan", k))
-                .role(Role::Group)
+                .role(Role::List)
                 .aria_label(tr(format!(
-                    "{}　{}",
+                    "{}　{}　{explanation}",
                     if plan.passive { "パッシブ" } else { "技" },
                     skill_name(&plan.id, plan.passive)
                 )))
@@ -2385,7 +2892,7 @@ impl Editor {
             if let Some(o) = &plan.origin {
                 let mut faces = row().gap_1().flex_wrap().items_start();
                 for s in plan.sources.iter().take(12) {
-                    let mark = obtain(s).starts_with("通常の").then_some(raid);
+                    let mark = source(plan, s).0;
                     faces = faces.child(chip(self, s, None, mark, false, 34., cx));
                 }
                 if plan.sources.len() > 12 {
@@ -2412,7 +2919,16 @@ impl Editor {
                 );
             }
             if let Some(r) = &plan.route {
-                let who = r.owned.and_then(|i| labels.as_ref().map(|l| l[i].clone()));
+                let who = r.owned.and_then(|i| {
+                    let data = self.data.as_ref()?;
+                    let pal = data.world.pals.get(i)?;
+                    Some(format!(
+                        "{}　{} {} 番",
+                        data.labels.get(i)?,
+                        place(pal.location),
+                        pal.slot
+                    ))
+                });
                 if r.steps.is_empty() {
                     if let Some(who) = who {
                         block =
@@ -2423,8 +2939,16 @@ impl Editor {
                         block = block.child(
                             row()
                                 .gap_2()
-                                .child(chip(self, &r.start, None, None, false, 34., cx))
-                                .child(note("野生で捕獲（希少個体）", t.fg)),
+                                .child(chip(
+                                    self,
+                                    &r.start,
+                                    None,
+                                    source(plan, &r.start).0,
+                                    false,
+                                    34.,
+                                    cx,
+                                ))
+                                .child(note(source(plan, &r.start).1, t.fg)),
                         );
                     }
                 } else {
@@ -2463,10 +2987,7 @@ impl Editor {
                     );
                     let (mark, how) = match &who {
                         Some(w) => (Some((Icon::Account, "所持個体")), format!("所持個体 {w}")),
-                        None => (
-                            obtain(&r.start).starts_with("通常の").then_some(raid),
-                            obtain(&r.start).to_owned(),
-                        ),
+                        None => source(plan, &r.start),
                     };
                     line = line.child(
                         row()
@@ -2614,8 +3135,54 @@ impl Editor {
                 t.dim,
             ))
             .child(slots)
-            .when(!p.skills.is_empty(), |d| d.child(chips))
+            .when(!p.simulation.skills.is_empty(), |d| d.child(chips))
             .child(t.line())
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    #[test]
+    fn breeding_links_preserve_parent_and_route_lists_independently() {
+        use super::{BreedState, Cat, View};
+        let parents = BreedState {
+            slot: 2,
+            breed: [Some("a".into()), Some("b".into())],
+            child: Some("c".into()),
+            owned_only: true,
+            cake: 1,
+            ..Default::default()
+        };
+        let route = BreedState {
+            slot: 1,
+            route_mode: true,
+            target: Some("c".into()),
+            skills: vec![("skill".into(), true)],
+            ..Default::default()
+        };
+        for (before, after) in [(&parents, &route), (&route, &parents)] {
+            let mut active = before.clone();
+            let mut history = vec![
+                active.checkpoint(View::Breed),
+                active.checkpoint(View::Entries(Cat::Pal)),
+            ];
+            active.clone_from(after);
+            for _ in 0..2 {
+                if let Some(state) = history.pop().unwrap() {
+                    active = state;
+                }
+            }
+            assert_eq!(&active, before);
+        }
+    }
+
+    #[test]
+    fn same_species_needs_two_individuals() {
+        let mut owned = std::collections::HashMap::from([("a".to_owned(), 1), ("b".to_owned(), 1)]);
+        assert!(super::has_pair(&owned, "a", "b"));
+        assert!(!super::has_pair(&owned, "a", "a"));
+        owned.insert("a".into(), 2);
+        assert!(super::has_pair(&owned, "a", "a"));
     }
 }

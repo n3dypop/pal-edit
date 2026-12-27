@@ -33,16 +33,18 @@ pub(super) fn load(assets: &Assets, ids: &Enum) -> Result<Learn> {
     super::growth::load(assets, &mut rules, &allowed_items)?;
     let (names, body) = assets.table("BP_PalBossBattleManager")?;
     rules.boss_fruits = tower_fruits(&names, &body, &rules.fruits);
-    if let Ok((level, moves)) = high_capture(assets, &names, &body, &rules) {
-        rules.high_level = Some(level);
-        rules.high_moves = moves;
+    match high_capture(assets, &names, &body, &rules) {
+        Ok((level, moves)) => {
+            rules.high_level = Some(level);
+            rules.high_moves = moves;
+        }
+        Err(e) => rules.high_error = Some(format!("{e:#}")),
     }
     rules
         .obtainable_fruits
         .extend(rules.boss_fruits.iter().cloned());
-    if let Ok(items) = assets.decode_table("DT_ItemDataTable") {
-        farm_fruits(&items, &mut rules);
-    }
+    let items = assets.data_table("DT_ItemDataTable")?;
+    farm_fruits(&items, &mut rules);
     rules.special_cake =
         special_cake(assets, &allowed_items).context("配合アイテムの効果を確認できません")?;
     Table::open(assets, "DT_PassiveSkill_Main")?
@@ -107,7 +109,10 @@ fn high_capture(
                 == Some("BP_MonsterAIController_Wild_KingWhale_Hard_C")
     });
     let level = dword(matches.next().context("覇の出現条件がありません")?, 24)?;
-    ensure!(matches.next().is_none() && level == 80);
+    ensure!(
+        matches.next().is_none() && level == u32::from(crate::gate::limits::LEVEL),
+        "覇の捕獲レベルまたは出現条件が対応版と異なります"
+    );
     let mut moves = Vec::with_capacity(7);
     for start in (281..337).step_by(8) {
         let id = fname(&hard_names, &hard, start)?;
@@ -122,7 +127,8 @@ fn high_capture(
                     .any(|(_, entry)| entry == &id)
                 && !rules.eggs.values().any(|pool| pool.contains(&id))
                 && id.ends_with("_Ultra")
-                && !moves.contains(&id)
+                && !moves.contains(&id),
+            "覇の捕獲時に付くハイ技の構成が対応版と異なります"
         );
         moves.push(id);
     }

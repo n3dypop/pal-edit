@@ -1,6 +1,6 @@
 //! Join player, container, worker and character IDs before enabling edits.
 use super::{
-    IV, Location, Pal, SUPPORTED_REVISION, Stats,
+    IV, Location, Pal, Stats, editable,
     gvas::{self, Fields, Guid, Tag},
 };
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,9 @@ const MAP: &str = "MapProperty:StructProperty:StructProperty";
 const RAW: &str = "ArrayProperty:ByteProperty";
 const ZERO: Guid = [0; 16];
 
+#[derive(Clone)]
 pub(super) struct Profile {
+    pub source: String,
     pub user: Guid,
     pub instance: Guid,
     pub party: Guid,
@@ -25,7 +27,7 @@ const BAGS: [(&str, &str); 6] = [
     ("EssentialContainerId", "大事なもの"),
     ("PlayerEquipArmorContainerId", "防具・装飾品"),
     ("WeaponLoadOutContainerId", "装備"),
-    ("FoodEquipContainerId", "餌袋"),
+    ("FoodEquipContainerId", "エサぶくろ"),
     ("DropSlotContainerId", "一時枠"),
 ];
 
@@ -58,6 +60,7 @@ impl Profile {
             }
         }
         Ok(Self {
+            source: String::new(),
             user,
             instance: key.guid(d, "InstanceId")?,
             party: save.container(d, "OtomoCharacterContainerId")?,
@@ -130,11 +133,15 @@ impl Links {
             if value.flag("bReferenceSlot")? {
                 continue;
             }
-            let Some(array) = value.optional("Slots", "ArrayProperty:StructProperty")? else {
+            let array = value.optional("Slots", "ArrayProperty:StructProperty")?;
+            if array.is_none() && !value.map.contains_key("SlotNum") {
                 continue;
-            };
+            }
             let cap = value.integer(d, "SlotNum")?;
             caps.insert(id, cap);
+            let Some(array) = array else {
+                continue;
+            };
             let (n, mut items) = array
                 .reader(d)
                 .struct_array("Slots", "StructProperty:PalCharacterSlotSaveData")?;
@@ -167,7 +174,8 @@ impl Links {
                         && locations
                             .insert(id, (location, Some(profile.user)))
                             .is_none(),
-                    "所有者コンテナが重複しています"
+                    "所有者コンテナが重複しています　{}",
+                    profile.source
                 );
             }
         }
@@ -370,7 +378,7 @@ pub(super) fn parse(d: &[u8], profiles: &[Profile], mermaid: bool) -> Result<Par
     let mut top = gvas::open(d, "/Script/Pal.PalWorldSaveGame")?;
     let revision = top.integer(d, "Revision")?;
     let modded = top.flag("bSavedUsingMod")?;
-    let writable = mermaid && revision == SUPPORTED_REVISION && top.integer(d, "Version")? == 100;
+    let writable = mermaid && editable(top.integer(d, "Version")?, revision);
     let mut world = top
         .get("worldSaveData", "StructProperty:PalWorldSaveData")?
         .fields(d)?;
@@ -413,7 +421,9 @@ pub(super) fn parse(d: &[u8], profiles: &[Profile], mermaid: bool) -> Result<Par
             if let Some(i) = profiles.iter().position(|p| p.user == uid)
                 && let Some(t) = fields.optional("Level", "ByteProperty:None")?
             {
-                player_levels[i] = t.value::<1>(d).map(|b| b[0]).unwrap_or(1);
+                player_levels[i] = t
+                    .value::<1>(d)
+                    .context("プレイヤーのレベルを確認できません")?[0];
             }
             ensure!(
                 links.players.insert(uid, instance).is_none(),
@@ -434,7 +444,11 @@ pub(super) fn parse(d: &[u8], profiles: &[Profile], mermaid: bool) -> Result<Par
             None
         };
         let text = |key, ty| -> Result<Option<String>> {
-            fields.optional(key, ty)?.map(|t| t.text(d)).transpose()
+            Ok(fields
+                .optional(key, ty)?
+                .map(|t| t.text(d))
+                .transpose()?
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("None")))
         };
         let on_expedition = super::expedition::assigned(d, &fields);
         let pal = Pal {
@@ -474,7 +488,8 @@ pub(super) fn parse(d: &[u8], profiles: &[Profile], mermaid: bool) -> Result<Par
     for p in profiles {
         ensure!(
             links.players.get(&p.user) == Some(&p.instance),
-            "プレイヤーとワールドの個体情報が一致しません"
+            "プレイヤーとワールドの個体情報が一致しません　{}",
+            p.source
         );
     }
 
@@ -486,8 +501,11 @@ pub(super) fn parse(d: &[u8], profiles: &[Profile], mermaid: bool) -> Result<Par
     let camp_levels = super::guild_transfer::Guild::groups(d, &world)
         .map(|v| v.into_iter().map(|g| (g.id, g.level)).collect())
         .unwrap_or_default();
-    let routes =
-        super::duplicate::Routes::read(d, &world, links.caps, links.slots).unwrap_or_default();
+    let mut routes = super::duplicate::Routes::read(d, &world).unwrap_or_default();
+    // Guild parsing can disable transfers, but it does not invalidate
+    // slot counts or positions that were independently verified.
+    routes.caps = links.caps;
+    routes.slots = links.slots;
     Ok(Parsed {
         missing,
         player_levels,

@@ -1,5 +1,5 @@
 //! Rules the game keeps in code and animations rather than in its tables,
-//! read from version 1.1.0.106683 and held as the editor's own data: the
+//! read from version 1.1.1.106792 and held as the editor's own data: the
 //! element chart, how fast each weapon attacks, and how breeding mutations
 //! are drawn. Element numbers follow the game: 1 無, 2 火, 3 水, 4 草,
 //! 5 雷, 6 氷, 7 地, 8 闇, 9 竜.
@@ -74,9 +74,6 @@ enum Pace {
     },
     /// One attack every this many seconds, without stopping.
     Steady(f64),
-    /// Attacks per second with every hit landing, from the reference site:
-    /// the game decides these weapons' pace in logic not read yet.
-    Site(f64),
 }
 
 const AR_RELOAD: f64 = 2.533_333_3;
@@ -88,8 +85,6 @@ const BOW: f64 = 0.619_382_9 + 0.717_758_36;
 const SWING: f64 = (1.666_666_6 - 0.332_629_14) / 2.;
 const SPEAR: f64 = 0.733_333_35;
 
-/// Item ID or family, how it keeps attacking, and the projectiles in one
-/// shot (shotgun pellets, arrows).
 /// How many weapons and families [`PACES`] holds, for the ledger.
 pub const PACE_COUNT: usize = PACES.len();
 
@@ -414,20 +409,6 @@ const PACES: &[(&str, Pace, u32)] = &[
     ("Spear_SoldierBee", Pace::Steady(SPEAR), 1),
     ("Spear_ForestBoss", Pace::Steady(SPEAR), 1),
     ("Spear_ForestBoss2", Pace::Steady(SPEAR), 1),
-    ("OctaviaShotgun", Pace::Site(5.9603), 1),
-    ("YakushimaGun001", Pace::Site(13.265), 1),
-    ("Sword", Pace::Site(1.4528), 1),
-    ("BronzeSword", Pace::Site(1.4528), 1),
-    ("Katana", Pace::Site(2.2044), 1),
-    ("BeamSword", Pace::Site(2.1484), 1),
-    ("SkyBeamSword", Pace::Site(2.1484), 1),
-    ("YakushimaBlade", Pace::Site(6.0883), 1),
-    ("YakushimaBlade002", Pace::Site(6.006), 1),
-    ("YakushimaBlade003", Pace::Site(21.7), 1),
-    ("YakushimaBlade004", Pace::Site(5.9701), 1),
-    ("YakushimaBlade005", Pace::Site(9.8485), 1),
-    ("YakushimaLantern001", Pace::Site(21.8), 1),
-    ("DroneLauncher", Pace::Site(18.6), 1),
 ];
 
 /// A weapon's entry by item ID: its own, else its family without the tier
@@ -474,19 +455,12 @@ pub fn rate(id: &str, magazine: u32) -> Option<f64> {
             n * hits / ((n - 1.) * interval + cool)
         }
         Pace::Steady(interval) => hits / interval,
-        Pace::Site(rate) => rate,
     })
 }
 
 /// Pellets or arrows in one shot; 1 for single-projectile weapons.
 pub fn hits(id: &str) -> u32 {
     pace(id).map_or(1, |p| p.1)
-}
-
-/// Whether a weapon's pace still comes from the reference site rather
-/// than the game's own data.
-pub fn rate_from_site(id: &str) -> bool {
-    matches!(pace(id), Some((Pace::Site(_), _)))
 }
 
 /// The game's mutation rules: the values `UPalGameSetting` sets in code,
@@ -616,28 +590,22 @@ mod tests {
     }
     #[test]
     fn rates() {
-        let near = |id: &str, mag: u32, want: f64| {
-            let got = rate(id, mag).unwrap();
-            assert!((got - want).abs() < want * 5e-4, "{id}: {got} vs {want}");
-        };
-        // What the reference site measured (it rounded the seconds to
-        // three places), now from the game's data.
-        near("AssaultRifle_Default3", 26, 5.4359);
-        near("SkyShotgun_2", 14, 10.529);
-        near("PumpActionShotgun_2", 9, 6.1672);
-        near("SemiAutoShotgun_2", 11, 8.0501);
-        near("ChargeLaserRifle", 6, 0.5686);
-        near("OverheatRifle", 0, 5.1671);
-        near("BeamLauncher", 0, 0.7194);
-        near("MultiGuidedMissileLauncher", 4, 0.3461);
-        near("SingleShotRifle", 1, 0.4399);
-        near("Bow_Triple", 1, 2.2438);
-        near("Spear_2", 1, 1.3643);
-        near("Bat3_2", 1, 1.4993);
-        assert!(rate("FragGrenade", 1).is_none());
-        assert!(rate("YakushimaBlade002_3", 1).is_some());
-        assert!(rate_from_site("Katana_2"));
-        assert!(!rate_from_site("AssaultRifle_Default3"));
+        assert_eq!(PACE_COUNT, 58);
+        assert_eq!(
+            rate("AssaultRifle_Default3", 30),
+            Some(30. / (29. * 0.09 + AR_RELOAD))
+        );
+        assert_eq!(rate("Bow_Triple", 1), Some(3. / BOW));
+        assert_eq!(rate("Spear_2", 1), Some(1. / SPEAR));
+        for unknown in [
+            "FragGrenade",
+            "YakushimaBlade002_3",
+            "Katana_2",
+            "Sword",
+            "DroneLauncher",
+        ] {
+            assert!(rate(unknown, 1).is_none());
+        }
         assert_eq!(hits("PumpActionShotgun_3"), 9);
         assert_eq!(hits("SkyBow_2"), 1);
     }

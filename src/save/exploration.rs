@@ -78,13 +78,30 @@ fn sources(w: &World, player: usize) -> Result<Vec<(Source, PathBuf)>> {
         (Source::Level, "Level.sav".into()),
     ];
     if let Some(files) = w.files.as_ref() {
-        paths.retain(|(_, p)| files.contains(p));
+        paths.retain(|(source, p)| {
+            files.contains(p) && (*source != Source::Local || w.is_host(player))
+        });
     }
     Ok(paths)
 }
 
 pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<Vec<Setting>> {
     let mut out = vec![];
+    if !w.is_host(player)
+        && w.files
+            .as_ref()
+            .is_some_and(|f| f.contains(std::path::Path::new("LocalData.sav")))
+    {
+        out.push(Setting {
+            category: None,
+            key: "host_notice".into(),
+            section: LOCAL.into(),
+            name: "LocalData.sav".into(),
+            value: "ホストの端末の記録".into(),
+            detail: "マップとローカルの端末記録はホストを選ぶと編集できます。".into(),
+            control: Control::ReadOnly,
+        });
+    }
     let empty = Updates::new();
     for (source, path) in sources(w, player)? {
         let result = w.setting_read(&empty, &path).and_then(|d| {
@@ -93,8 +110,9 @@ pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<
         match result {
             Ok(items) => out.extend(items),
             Err(err) => out.push(Setting {
+                category: None,
                 key: format!("{}/error", source.schema().0),
-                section: "読込エラー".into(),
+                section: "読み込みエラー".into(),
                 name: path
                     .file_name()
                     .unwrap_or_default()
@@ -107,6 +125,34 @@ pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<
         }
     }
     Ok(out)
+}
+
+impl World {
+    /// Evaluate a proposed offline ruleset through the same serializer and
+    /// parser as Apply. Do not stage a world edit just to inspect a preset.
+    pub fn preview_rules(
+        &self,
+        player: usize,
+        g: &Game,
+        mode: Mode,
+        changes: &Changes,
+    ) -> Result<Changes> {
+        ensure!(player < self.profiles.len(), "プレイヤーが不明です");
+        let input: Changes = changes
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix("exploration/")?.to_owned(), v.clone())))
+            .collect();
+        let data = self.setting_read(&Updates::new(), std::path::Path::new("WorldOption.sav"))?;
+        let doc = parse(&data, Source::Options, g, mode, &input, self, player)?;
+        let bytes = doc.patch.finish(&data)?;
+        let empty = Changes::new();
+        let checked = parse(&bytes, Source::Options, g, mode, &empty, self, player)?;
+        Ok(checked
+            .entries
+            .into_iter()
+            .map(|f| (format!("exploration/{}", f.key), f.value))
+            .collect())
+    }
 }
 
 pub(super) fn apply(
@@ -137,7 +183,7 @@ pub(super) fn apply(
         let checked = parse(&after, source, g, mode, &empty, w, player)?;
         ensure!(
             doc.display_state == checked.display_state,
-            "提示依頼の再読込で受注・会話・報酬・完了が一致しません"
+            "提示依頼の再読み込みで受注・会話・報酬・完了が一致しません"
         );
         let xp = doc.experience;
         if !doc.exchanges.is_empty() {
@@ -154,11 +200,19 @@ pub(super) fn apply(
                 .iter()
                 .find(|s| s.key == *key)
                 .context("対象の進捗項目がありません")?;
-            let new = values.get(key).context("再読込で進捗項目が消えました")?;
-            if key == "local/pins" {
+            let new = values
+                .get(key)
+                .context("再読み込みで進捗項目が消えました")?;
+            if key == "options/Difficulty" {
+                ensure!(
+                    new.value == doc.difficulty.as_ref().unwrap_or(value).as_str(),
+                    "{} の再読み込み結果が一致しません",
+                    new.name
+                );
+            } else if key == "local/pins" {
                 ensure!(
                     doc.pins.is_some() && doc.pins == checked.pins,
-                    "追加・削除後のピンの再読込結果が一致しません"
+                    "追加・削除後のピンの再読み込み結果が一致しません"
                 );
             } else if let Control::Fog(before) = &old.control {
                 let Control::Fog(after) = &new.control else {
@@ -168,7 +222,7 @@ pub(super) fn apply(
             } else {
                 ensure!(
                     new.value == display::result(key, value),
-                    "{} の再読込結果が一致しません",
+                    "{} の再読み込み結果が一致しません",
                     new.name
                 );
             }
@@ -190,6 +244,7 @@ struct Document<'a> {
     world: &'a World,
     player: usize,
     pins: Option<Vec<u8>>,
+    difficulty: Option<String>,
     presented: Vec<usize>,
     display_state: BTreeMap<char, (usize, bool, i32)>,
     data: &'a [u8],
@@ -223,6 +278,7 @@ fn parse<'a>(
         world,
         player,
         pins: None,
+        difficulty: None,
         presented: Vec::new(),
         display_state: BTreeMap::new(),
         data: d,
@@ -274,12 +330,15 @@ fn parse<'a>(
             if let Some(time) =
                 world.optional("GameTimeSaveData", "StructProperty:PalGameTimeSaveData")?
             {
-                doc.time(&time.fields(d)?)?;
+                doc.time(&time.fields(d)?, &world)?;
             }
             // A mismatched optional section should not hide unrelated records.
             let start = doc.entries.len();
             if let Err(err) = doc.guilds(&world, actor) {
-                if changes.keys().any(|key| key.starts_with("level/")) {
+                if changes.keys().any(|key| {
+                    key.starts_with("level/")
+                        && !matches!(key.as_str(), "level/Hour" | "level/Minute")
+                }) {
                     return Err(err);
                 }
                 doc.entries.truncate(start);
@@ -362,6 +421,7 @@ impl Document<'_> {
         let key = format!("{}/{}", self.source.schema().0, id);
         let detail = detail.into();
         let field = Setting {
+            category: None,
             section: section.into(),
             key,
             name: name.into(),
@@ -416,7 +476,7 @@ impl Document<'_> {
         }
         Ok(())
     }
-    fn time(&mut self, f: &Fields) -> Result<()> {
+    fn time(&mut self, f: &Fields, world: &Fields) -> Result<()> {
         if let Some(t) = f.optional("GameDateTimeTicks", "Int64Property")? {
             const MINUTE: i64 = 600_000_000;
             let ticks = i64::from_le_bytes(t.value(self.data)?);
@@ -431,7 +491,7 @@ impl Document<'_> {
                     WORLD,
                     k,
                     label,
-                    "経過日数を維持。イベント時刻に影響するため Extended mode 専用",
+                    "経過日数とダンジョン再出現の残り時間を維持。野外イベントの待ち時間は変わります。Extended mode 専用",
                     cur,
                     self.gated(true, number(0, max)),
                 )? {
@@ -443,7 +503,17 @@ impl Document<'_> {
                 }
             }
             if delta != 0 {
-                let value = ticks.checked_add(delta).context("時刻の上限を超えました")?;
+                let value = ticks
+                    .checked_add(delta)
+                    .context("時刻の上限を超えました")?
+                    .max(1);
+                super::events::shift_dungeon_clocks(
+                    self.data,
+                    world,
+                    ticks,
+                    value,
+                    &mut self.patch,
+                )?;
                 self.patch
                     .replace(t.body.clone(), value.to_le_bytes().to_vec());
             }
@@ -550,7 +620,7 @@ impl Document<'_> {
                         format!("ピン {i}・種類"),
                         "アイコン番号",
                         val,
-                        number(0, 6),
+                        number(0, i64::from(super::atlas::pins::KINDS) - 1),
                     )? {
                         self.patch
                             .replace(t.body.clone(), v.parse::<i32>()?.to_le_bytes().to_vec());
@@ -607,6 +677,16 @@ impl Document<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let objects = self
+                .game
+                .assets
+                .texts("DT_MapObjectNameText")
+                .unwrap_or_default();
+            let ui = self
+                .game
+                .assets
+                .texts("DT_UI_Common_Text")
+                .unwrap_or_default();
             // A trigger row names the tip it shows.
             let triggers: std::collections::HashMap<String, String> = self
                 .game
@@ -632,7 +712,33 @@ impl Document<'_> {
                     let name = tips
                         .get(&low)
                         .or_else(|| tips.get(triggers.get(&low)?))
-                        .map(|t| plain_tip(t))
+                        .map(|t| {
+                            plain_tip(t, |tag, key| {
+                                let id = key.to_ascii_lowercase();
+                                match tag {
+                                    "itemName" => self.game.assets.item(key),
+                                    "MapObjectName" => {
+                                        objects.get(&format!("mapobject_name_{id}")).cloned()
+                                    }
+                                    "uiCommon" => ui.get(&id).cloned(),
+                                    "keyGuideIcon" => Some(format!(
+                                        "[{}]",
+                                        crate::i18n::text(match key {
+                                            "OpenConstructionMenu" => "建築",
+                                            "ThrowObject" => "スフィア投げ",
+                                            "Interact_1" => "調べる",
+                                            "Jump" => "ジャンプ",
+                                            "OpenCharacterMenu" => "インベントリ",
+                                            "ThrowPal" => "パル召喚",
+                                            "Reload" => "リロード",
+                                            "ChangeWeaponNext_GamePad" => "武器切替",
+                                            _ => "操作",
+                                        })
+                                    )),
+                                    _ => None,
+                                }
+                            })
+                        })
                         .filter(|t| !t.is_empty())
                         .map_or_else(
                             || format!("チュートリアル {i}"),
@@ -653,6 +759,12 @@ impl Document<'_> {
             }
             r.done()?;
         }
+        let bosses = self.game.assets.boss_species().unwrap_or_default();
+        let points = self
+            .game
+            .assets
+            .texts("DT_MapRespawnPointInfoText")
+            .unwrap_or_default();
         for (k, title, ty) in [
             ("Local_ActivateOtomoCount", "手持ちから召喚", Kind::EnumInt),
             ("Local_PalEncountFlag", "遭遇", Kind::EnumBool),
@@ -668,11 +780,22 @@ impl Document<'_> {
             } else {
                 LOCAL
             };
-            for entry in rows(d, f, k, ty)? {
+            for (seq, entry) in rows(d, f, k, ty)?.into_iter().enumerate() {
                 let label = if ty.is_enum() {
                     self.game
                         .assets
                         .character(entry.id.trim_start_matches("EPalTribeID::"), None)
+                } else if k == "Local_HiddenLocationFlagMap" || k == "Local_WarpPointUnlockFlag" {
+                    let key = entry.id.to_ascii_lowercase();
+                    points
+                        .get(&key)
+                        .cloned()
+                        .or_else(|| {
+                            bosses
+                                .get(&key)
+                                .and_then(|id| self.game.assets.character(id, None))
+                        })
+                        .or_else(|| Some(format!("地点 {}", seq + 1)))
                 } else {
                     None
                 }
@@ -685,7 +808,7 @@ impl Document<'_> {
                         if k == "Local_NewUnlockedBuilds" {
                             1
                         } else {
-                            COUNT
+                            COUNT.max(i64::from(entry.value))
                         },
                     )
                 };
@@ -775,29 +898,38 @@ fn bytes(ty: Kind, value: i32) -> Vec<u8> {
 
 /// A tutorial tip's first line with its inline tags taken out; a key
 /// picture reads as 「キー」.
-fn plain_tip(text: &str) -> String {
+fn plain_tip(text: &str, resolve: impl Fn(&str, &str) -> Option<String>) -> String {
     let mut out = String::new();
-    let mut tag = String::new();
-    let mut inside = false;
-    for c in text.chars() {
-        match c {
-            '<' => {
-                inside = true;
-                tag.clear();
-            }
-            '>' if inside => {
-                inside = false;
-                if tag.starts_with("keyGuideIcon") {
-                    out.push('\u{1}');
-                }
-            }
-            _ if inside => tag.push(c),
-            _ => out.push(c),
+    let mut rest = text;
+    while let Some((prefix, tail)) = rest.split_once('<') {
+        out.push_str(prefix);
+        let Some((tag, next)) = tail.split_once('>') else {
+            rest = tail;
+            break;
+        };
+        rest = next;
+        if let Some((kind, params)) = tag.split_once(" id=")
+            && let Some(id) = params.split('|').nth(1)
+        {
+            out.push_str(&resolve(kind, id).unwrap_or_else(|| id.to_owned()));
         }
     }
-    let out = out
-        .replace("\u{1}キー", "キー")
-        .replace('\u{1}', "キー")
-        .replace('|', "");
-    out.lines().next().unwrap_or_default().trim().to_owned()
+    out.push_str(rest);
+    out.replace('|', "")
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn tutorial_preserves_tag_contents_and_following_lines() {
+    assert_eq!(
+        plain_tip(
+            "<itemName id=|a|/> and <uiCommon id=|b|/>\r\nmore",
+            |_, id| Some(id.to_uppercase())
+        ),
+        "A and B more"
+    );
 }

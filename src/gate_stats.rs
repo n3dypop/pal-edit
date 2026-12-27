@@ -4,7 +4,39 @@
 //! before that scaling; Pal Souls and passive skills multiply the result.
 //! A temporary meal effect is not in the save and is left out.
 use super::Game;
+use crate::gate::limits;
 use crate::save::{Pal, Stats};
+
+/// CalcShotAttack and its HP and defense counterparts. Preserve the
+/// game's single-precision intermediates and the cut before condensation.
+pub(crate) fn scaled_stat(
+    index: usize,
+    species: f32,
+    iv: u8,
+    level: u8,
+    n: impl Fn(&str) -> f32,
+) -> f32 {
+    let talent = 1. + f32::from(iv) * n("StatusCalculate_Talent_PerAdd");
+    let (base, factor, offset) = match index {
+        0 => (
+            talent * species + n("StatusCalculate_TribePlus_HP"),
+            n("StatusCalculate_LevelMultiply_HP"),
+            n("StatusCalculate_ConstPlus_HP"),
+        ),
+        1 => (
+            talent * species,
+            n("StatusCalculate_LevelMultiply_Attack"),
+            n("StatusCalculate_ConstPlus_Attack"),
+        ),
+        2 => (
+            talent * species,
+            n("StatusCalculate_LevelMultiply_Defense"),
+            n("StatusCalculate_ConstPlus_Defense"),
+        ),
+        _ => unreachable!(),
+    };
+    (base * (f32::from(level) * factor) + offset).trunc()
+}
 
 /// One step from the species value to the shown value.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +68,26 @@ const KINDS: [u16; 4] = [1, 3, 4, 6];
 /// What each condensed star adds to the work speed, a constant in the
 /// game's code (CalcCraftSpeed; see `dex::facts`).
 pub const CRAFT_STAR: f32 = 0.1;
+
+// Assign each passive its effect on the unmodified base, even when
+// positive and negative rates cancel. Only the last absorbs rounding.
+fn append_effects(parts: &mut Vec<StatPart>, now: f32, total: f32, list: Vec<(String, f32)>) {
+    let mut remaining = total.round() as i64 - now.round() as i64;
+    let count = list.len();
+    for (i, (label, rate)) in list.into_iter().enumerate() {
+        let change = if i + 1 == count {
+            remaining
+        } else {
+            (now * rate * 0.01).round() as i64
+        };
+        remaining -= change;
+        parts.push(StatPart {
+            label,
+            percent: Some(rate),
+            change,
+        });
+    }
+}
 
 impl Game {
     /// The work suitability ranks the pal's passives add, in the order of
@@ -102,10 +154,9 @@ impl Game {
         let growth = self.growth(p)?;
         let t = &s.training;
         let level = s.level.unwrap_or(1);
-        if !(1..=80).contains(&level) || !(1..=5).contains(&t.rank) {
+        if !(1..=limits::LEVEL).contains(&level) || !(1..=limits::RANK).contains(&t.rank) {
             return None;
         }
-        let lv = f32::from(level);
         let rank = self.trust_rank(t.friendship).max(0);
         let trust = rank as f32;
         let n = |field: &str| self.settings.number(field) as f32;
@@ -152,30 +203,14 @@ impl Game {
                     parts.push(StatPart {
                         label: "パルソウル強化".into(),
                         percent: Some(f32::from(souls) * per_soul * 100.),
-                        change: (next.trunc() - now.trunc()) as i64,
+                        change: (next.round() - now.round()) as i64,
                     });
                     now = next;
                 }
                 let list = passives(kind);
                 let pct: f32 = list.iter().map(|(_, v)| v).sum();
                 let next = cut(now * (1. + pct * 0.01)).max(0.);
-                // Each passive's share of the combined change, by its rate;
-                // the last takes what rounding leaves, so the parts add up.
-                let whole = next.trunc() - now.trunc();
-                let mut given = 0.;
-                for (i, (name, v)) in list.iter().enumerate() {
-                    let share = if i + 1 == list.len() {
-                        whole - given
-                    } else {
-                        (whole * v / pct).round()
-                    };
-                    given += share;
-                    parts.push(StatPart {
-                        label: name.clone(),
-                        percent: Some(*v),
-                        change: share.round() as i64,
-                    });
-                }
+                append_effects(parts, now, next, list);
                 next
             };
         let per_soul = [
@@ -184,15 +219,15 @@ impl Game {
             n("AddDefencePerDefenceRank"),
             n("AddWorkSpeedPerWorkSpeedRank"),
         ];
-        let talent_per = n("StatusCalculate_Talent_PerAdd");
         let mut out: Vec<StatSheet> = Vec::with_capacity(4);
         for (i, name) in STAT_NAMES.iter().copied().enumerate().take(3) {
             // Growth stats: HP, melee, ranged (the shown attack), defense.
             let species = growth.stats[[0, 2, 3][i]] as f32;
-            if species <= 0. || s.iv[i].is_some_and(|v| v > 100) || t.souls[i] > 20 {
+            if species <= 0. || s.iv[i].is_some_and(|v| v > limits::IV) || t.souls[i] > limits::SOUL
+            {
                 return None;
             }
-            let talent = 1. + f32::from(s.iv[i].unwrap_or(0)) * talent_per;
+            let iv = s.iv[i].unwrap_or(0);
             let bonus = growth.friend[i] * trust;
             let awake = if t.awakened {
                 n("AwakeningStatusMultiply")
@@ -202,25 +237,13 @@ impl Game {
             // The level-scaled value is cut to whole points first, then the
             // stars multiply it and are cut again (the game's
             // CalcShotAttack and its HP and defense twins).
-            let scaled = |v: f32| match i {
-                0 => ((v + n("StatusCalculate_TribePlus_HP"))
-                    * n("StatusCalculate_LevelMultiply_HP")
-                    * lv
-                    + n("StatusCalculate_ConstPlus_HP"))
-                .trunc(),
-                1 => (v * n("StatusCalculate_LevelMultiply_Attack") * lv
-                    + n("StatusCalculate_ConstPlus_Attack"))
-                .trunc(),
-                _ => (v * n("StatusCalculate_LevelMultiply_Defense") * lv
-                    + n("StatusCalculate_ConstPlus_Defense"))
-                .trunc(),
-            };
+            let scaled = |v: f32, iv| scaled_stat(i, v, iv, level, n);
             let starred = |v: f32| (v * stars).trunc();
-            let a0 = scaled(species);
-            let a1 = scaled(species * talent);
+            let a0 = scaled(species, 0);
+            let a1 = scaled(species, iv);
             let a2 = starred(a1);
-            let a3 = starred(scaled((species + bonus) * talent));
-            let a4 = starred(scaled((species * awake + bonus) * talent));
+            let a3 = starred(scaled(species + bonus, iv));
+            let a4 = starred(scaled(species * awake + bonus, iv));
             let mut parts = vec![];
             for (label, change) in [
                 (format!("Lv.{level} の種族値"), a0),
@@ -250,7 +273,7 @@ impl Game {
         // (CalcCraftSpeed); Pal Souls and passives multiply that and are cut
         // once. Level does not change it.
         let craft = growth.stats[5] as f32;
-        if t.souls[3] > 20 {
+        if t.souls[3] > limits::SOUL {
             return None;
         }
         let bonus = (growth.friend[3] * trust).trunc();
@@ -303,5 +326,64 @@ impl Game {
     pub fn food(&self, p: &Pal) -> (Option<u32>, Option<u32>) {
         self.growth(p)
             .map_or((None, None), |g| (g.max_food, g.food_amount))
+    }
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::scaled_stat;
+
+    #[test]
+    fn single_precision_truncates_below_the_integer_boundary() {
+        let n = |k: &str| crate::assets::baseline(k) as f32;
+        // The level-scaled product is just below 702 in binary32.
+        assert_eq!(scaled_stat(1, 90., 100, 80, n), 801.);
+        assert_eq!(scaled_stat(2, 90., 100, 80, n), 751.);
+    }
+
+    #[test]
+    fn level_factor_is_rounded_before_scaling_the_species() {
+        let n = |k: &str| crate::assets::baseline(k) as f32;
+        for level in [1u8, 7, 25, 40, 77, 80] {
+            for iv in [0, 10, 65, 100] {
+                for v in 1..=300 {
+                    let coeff = 1.0_f32 + f32::from(iv) * 0.003;
+                    let scaled = (coeff * v as f32) * (f32::from(level) * 0.075);
+                    assert_eq!(
+                        scaled_stat(1, v as f32, iv, level, n),
+                        (scaled + 100.).trunc()
+                    );
+                    assert_eq!(
+                        scaled_stat(2, v as f32, iv, level, n),
+                        (scaled + 50.).trunc()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+    #[test]
+    fn opposing_rates_keep_their_signs_and_the_displayed_total() {
+        for rates in [vec![20., -20.], vec![20., -10., -10.], vec![20., -19.9999]] {
+            let mut parts = vec![];
+            append_effects(
+                &mut parts,
+                100.,
+                100.,
+                rates.iter().map(|v| (String::new(), *v)).collect(),
+            );
+            assert_eq!(parts[0].change, 20);
+            assert!(parts[1..].iter().all(|p| p.change < 0));
+            assert_eq!(parts.iter().map(|p| p.change).sum::<i64>(), 0);
+        }
+        for (total, delta) in [(120.4, 20), (120.5, 21), (120.6, 21)] {
+            let mut parts = vec![];
+            append_effects(&mut parts, 100., total, vec![(String::new(), 20.)]);
+            assert_eq!(parts[0].change, delta);
+        }
     }
 }

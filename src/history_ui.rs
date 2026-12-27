@@ -34,7 +34,7 @@ impl Session {
         let p = &s.world.pals[i];
         let st = s.stats(i);
         let base = &p.stats;
-        let mut changes = training_ui::summary(&base.training, &st.training);
+        let mut changes = training_ui::summary(g, &base.training, &st.training);
         if i >= s.world.original_count() {
             let from = &s.world.pals[s.world.origin(i)];
             changes.push(Change::note(format!(
@@ -43,11 +43,11 @@ impl Session {
                 s.world.slot_text(from)
             )));
             changes.push(Change::note(format!(
-                "{}　個体値 {} / {} / {}",
+                "{}　個体値（攻撃 / 防御 / HP）{} / {} / {}",
                 gender_name(&st.training.gender),
-                value(st.iv[0]),
                 value(st.iv[1]),
-                value(st.iv[2])
+                value(st.iv[2]),
+                value(st.iv[0])
             )));
         }
         if i >= s.world.original_count() {
@@ -69,7 +69,7 @@ impl Session {
                 st.exp.unwrap_or(0),
             ));
         }
-        for (j, attr) in ["HP", "攻撃", "防御"].iter().enumerate() {
+        for (j, attr) in TALENTS {
             if st.iv[j] != base.iv[j] {
                 changes.push(Change::set(
                     format!("個体値 {attr}"),
@@ -96,10 +96,18 @@ impl Session {
                     });
                 }
             }
-            if old.len() == new.len() && old.iter().all(|id| new.contains(id)) {
+            if reordered(old, new) {
                 let names = |ids: &[String]| {
                     ids.iter()
-                        .map(|id| g.name(id, f == Field::Passive))
+                        .enumerate()
+                        .map(|(n, id)| {
+                            let name = g.name(id, passive);
+                            if full {
+                                format!("{} {name}", n + 1)
+                            } else {
+                                name
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join("・")
                 };
@@ -110,7 +118,8 @@ impl Session {
                         names(new),
                     ));
                 } else {
-                    let count = old.iter().zip(new).filter(|(a, b)| a != b).count();
+                    let count = old.iter().zip(new).filter(|(a, b)| a != b).count()
+                        + old.len().abs_diff(new.len());
                     changes.push(Change::note(format!(
                         "{}の順序　{count} 枠を変更",
                         f.title()
@@ -148,7 +157,25 @@ impl Editor {
             cx,
             "変更履歴を保存しています…",
             move || world.export_history(&path, &edits, &events),
-            |e, ()| e.notice = "読込後の操作と変更内訳をJSONに保存しました".into(),
+            |e, ()| e.notice = "読み込み後の操作と変更内訳をJSONに保存しました".into(),
         );
+    }
+}
+
+fn reordered(old: &[String], new: &[String]) -> bool {
+    old.iter()
+        .filter(|id| new.contains(id))
+        .ne(new.iter().filter(|id| old.contains(id)))
+}
+#[cfg(test)]
+mod order_tests {
+    use super::reordered;
+    #[test]
+    fn order_in_the_intersection_matters() {
+        let ids = |v: &str| v.chars().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert!(!reordered(&ids("ABC"), &ids("ABD")));
+        assert!(reordered(&ids("ABC"), &ids("BAD")));
+        assert!(!reordered(&ids("AB"), &ids("CAB")));
+        assert!(reordered(&ids("AB"), &ids("BCA")));
     }
 }

@@ -17,6 +17,7 @@ pub(super) const ZOE_RETURN: &str = "Sub_Zoe04";
 pub(super) struct Plan {
     stages: Changes,
     pub blocked: HashSet<String>,
+    pub no_space: HashSet<String>,
 }
 
 impl Plan {
@@ -55,7 +56,7 @@ impl Members {
 
     fn unique(&self, world: &World, pair: &Pair) -> Result<[usize; 2]> {
         let ([person], [companion]) = (self.people.as_slice(), self.pals.as_slice()) else {
-            anyhow::bail!("本人と相棒が各 1 体必要です");
+            anyhow::bail!("NPC と相棒が各 1 体必要です");
         };
         let human = &world.pals[*person];
         let pal = &world.pals[*companion];
@@ -81,7 +82,7 @@ impl Members {
             let p = &world.pals[i];
             ensure!(
                 matches!(p.location, Location::Dimension | Location::Global) && p.editable,
-                "本人と相棒が両方とも移動可能な保管個体である必要があります"
+                "NPC と相棒が両方とも移動可能な保管個体である必要があります"
             );
         }
         ensure!(
@@ -218,7 +219,8 @@ impl Review<'_> {
                 }
                 ensure!(
                     done(key) && !active(key) && !changes.contains_key(&format!("completed/{key}")),
-                    "先に {key} をゲーム内で完了してください"
+                    "先に「{}」をゲーム内で完了してください",
+                    journal.title(key)
                 );
             }
         } else {
@@ -242,11 +244,13 @@ impl Review<'_> {
             if follow != q.id {
                 ensure!(
                     !active(&follow),
-                    "関連する覚醒・再加入依頼 {follow} が進行中です"
+                    "関連する覚醒・再加入依頼「{}」が進行中です",
+                    journal.title(&follow)
                 );
                 ensure!(
                     complete || !done(&follow),
-                    "後続の {follow} がすでに完了しています"
+                    "後続の「{}」がすでに完了しています",
+                    journal.title(&follow)
                 );
             }
         }
@@ -302,6 +306,7 @@ impl Form<'_> {
         let mut plan = Plan {
             stages: Changes::new(),
             blocked: HashSet::new(),
+            no_space: HashSet::new(),
         };
         let mut reserved = 0;
         for q in &self.rules.quests {
@@ -336,14 +341,16 @@ impl Form<'_> {
                 )
             };
             let mut can_return = false;
+
             let mut ids = String::new();
             let mut title = q.title.clone();
             let mut qualified = definitions(self.rules, q, &repeat).and_then(|pair| {
                 title.clone_from(&pair.label);
                 ids = format!("　NPC ID={}　パル ID={}", pair.npc, pair.companion);
+
                 let members = Members::find(world, player, pair);
                 detail.push_str(&format!(
-                    "　本人 {} 体・相棒 {} 体　ボックス空き {} 枠",
+                    "　NPC {} 体・相棒 {} 体　ボックス空き {} 枠",
                     members.people.len(),
                     members.pals.len(),
                     review.available
@@ -356,7 +363,7 @@ impl Form<'_> {
                 }
                 if done && members.people.is_empty() && members.pals.is_empty() && id != ZOE_RETURN
                 {
-                    detail.push_str("　本人と相棒を未所持。再加入依頼をゲーム内で確認してください");
+                    detail.push_str("　NPC と相棒を未所持。再加入依頼をゲーム内で確認してください");
                 }
                 review.requirements(q, &repeat, self.changes, done)?;
                 if done {
@@ -366,9 +373,8 @@ impl Form<'_> {
                 } else {
                     ensure!(
                         members.people.is_empty() && members.pals.is_empty(),
-                        "本人または相棒が既存です。重複加入を保護しています"
+                        "NPC または相棒が既にいるため、重複加入を防いでいます"
                     );
-                    ensure!(review.available >= 2, "ボックスに 2 枠の空きが必要です");
                 }
                 Ok(())
             });
@@ -409,11 +415,28 @@ impl Form<'_> {
                         "　最終目的は「{objective}」。段階スキップと加入の確定は Extended mode 専用"
                     ));
                 }
-                if target == Some(last) && active.is_some() {
-                    reserved += 2;
+                if !final_now && active.is_some() {
+                    if review.available < 2 {
+                        plan.no_space.insert(id.clone());
+                        detail.push_str("　加入会話へ進むにはボックスに 2 枠の空きが必要です");
+                    }
+                    if target == Some(last) {
+                        reserved += 2;
+                    }
                 }
             }
+            let can_skip = self.cheat()
+                || active.is_some_and(|a| {
+                    a.block + 1 == last && a.flags.iter().all(|(_, v, _)| *v == 1)
+                });
+            if !can_skip && active.is_some() && !final_now {
+                detail.push_str(
+                    "　Standard mode では現在の目的をすべて達成してから次の段階へ進めます",
+                );
+            }
             let ready = qualified.is_ok()
+                && can_skip
+                && review.available >= 2
                 && !done
                 && active.is_some()
                 && !final_now
@@ -433,6 +456,8 @@ impl Form<'_> {
             } else {
                 title.clone()
             };
+
+            // The map reads the companion identifier from the metadata tail.
             detail.push_str(&ids);
             self.input(
                 SECTION,
@@ -450,7 +475,7 @@ impl Form<'_> {
                 self.claim_row(&review, q)?;
             }
             if done && id != ZOE_RETURN {
-                let action = "同じ保管先にある本人・相棒の各 1 体を空き 2 枠に移動。報酬・完了記録は変更しません。";
+                let action = "同じ保管先にあるNPC・相棒の各 1 体を空き 2 枠に移動。報酬・完了記録は変更しません。";
                 self.input(
                     SECTION,
                     &format!("return/{id}"),

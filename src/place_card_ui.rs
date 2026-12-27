@@ -65,7 +65,7 @@ impl Render for PlaceCard {
                                 .shadow_md(),
                         ),
                 )
-                .child(txt(if tree { "世界樹" } else { "地上" }, 11., dim))
+                .child(txt(if tree { "世界樹" } else { "地上" }, 12., dim))
             }
             None if self.sheets.is_none() => body.child(txt("地図を読み込んでいます…", 12., dim)),
             None => body.child(txt("地図の範囲外です", 12., dim)),
@@ -85,6 +85,7 @@ impl Editor {
             return;
         }
         self.sheets_loading = true;
+        let generation = self.dex_generation;
         let task = cx.background_spawn(async move {
             pal_edit::save::atlas::sheets(&g)
                 .0
@@ -95,7 +96,11 @@ impl Editor {
         cx.spawn(async move |this, cx| {
             let maps = task.await;
             settle(&this, cx, move |e, cx| {
+                if e.dex_generation != generation {
+                    return;
+                }
                 e.sheets_loading = false;
+                e.habitat_art.borrow_mut().clear();
                 e.sheets = Some(Arc::new(maps));
                 cx.notify();
             })

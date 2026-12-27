@@ -1,5 +1,6 @@
 //! Picker and write-side rules share the same skill transitions.
 use super::{Acquisition, Game, Mode, Pal, RouteStep, Stats, includes};
+use crate::gate::limits;
 use anyhow::{Result, ensure};
 use std::{collections::HashMap, sync::Mutex};
 
@@ -29,6 +30,8 @@ pub struct SkillChoice {
     /// The breeding steps when the path is inheritance.
     pub route: Vec<RouteStep>,
     pub known: bool,
+    /// A source exists, but adding would exceed the slot limit.
+    pub full: bool,
     pub valid: bool,
 }
 
@@ -38,7 +41,38 @@ type RouteMap = HashMap<(String, String, bool), Option<(String, Vec<RouteStep>)>
 #[derive(Default)]
 pub(super) struct Routes(Mutex<RouteMap>);
 
+fn at_capacity(slot: SkillSlot, len: usize, at: Option<usize>) -> bool {
+    at.is_none()
+        && len
+            >= match slot {
+                SkillSlot::Passive => limits::PASSIVES,
+                SkillSlot::Equipped => limits::EQUIPPED,
+                SkillSlot::Learned => limits::LEARNED,
+            }
+}
+
 impl Game {
+    /// Known by level or equipment, without a saved learned row.
+    pub fn implicit_moves(&self, p: &Pal, st: &Stats) -> Vec<(String, Option<u8>)> {
+        let level = st.level.unwrap_or(1);
+        let known = |id: &str, out: &[(String, Option<u8>)]| {
+            st.learned.iter().any(|v| v.eq_ignore_ascii_case(id))
+                || out.iter().any(|(v, _)| v.eq_ignore_ascii_case(id))
+        };
+        let mut out: Vec<(String, Option<u8>)> = vec![];
+        for (lv, id) in self.native(p) {
+            if *lv <= level && self.learn.actions.contains(id) && !known(id, &out) {
+                out.push((id.clone(), Some(*lv)));
+            }
+        }
+        for id in &st.equipped {
+            if !known(id, &out) {
+                out.push((id.clone(), None));
+            }
+        }
+        out
+    }
+
     pub fn skill_group(&self, id: &str, passive: bool) -> Option<i16> {
         Some(if passive {
             i16::from(*self.learn.passive_ranks.get(id)?)
@@ -126,9 +160,32 @@ impl Game {
                 (2, 224) => ("プレイヤーのスタミナ消費", "%"),
                 _ => return None,
             };
-            stats.push(format!("{label}{:+}{unit}", slot.amount?));
+            let amount = slot.amount?;
+            if crate::i18n::active() {
+                stats.push(format!("{} {amount:+}{unit}", crate::i18n::text(label)));
+            } else {
+                stats.push(format!("{label}{amount:+}{unit}"));
+            }
         }
         (!stats.is_empty()).then(|| stats.join("　"))
+    }
+
+    // The companion shares the NPC tooltip, but its own table row
+    // supplies only the first effect. Use the same template in both views.
+    fn effect_template(&self, id: &str, passive: bool) -> Option<std::borrow::Cow<'_, str>> {
+        let text = self.assets.skill_template(id, passive)?;
+        if passive
+            && id == "GYM_LilyQueen_otomo"
+            && let Some([Some(effect), None, None, None]) = self.learn.passive_values.get(id)
+            && effect.kind == 272
+        {
+            let first = text.lines().next()?;
+            if !first.contains("{EffectValue1}") {
+                return None;
+            }
+            return Some(crate::i18n::text(&format!("{first}（他の効果は未確認）")).into());
+        }
+        Some(text.into())
     }
 
     /// The effect text as the game lays it out: one line per effect, with
@@ -139,7 +196,7 @@ impl Game {
         if passive && !self.learn.passives.contains(id) {
             return None;
         }
-        let Some(template) = self.assets.skill_template(id, passive) else {
+        let Some(template) = self.effect_template(id, passive) else {
             if !passive {
                 return None;
             }
@@ -274,13 +331,14 @@ impl Game {
         if passive && !self.learn.passives.contains(id) {
             return None;
         }
-        let Some(mut rest) = self.assets.skill_template(id, passive) else {
+        let Some(template) = self.effect_template(id, passive) else {
             return if passive {
                 self.passive_stats(id)
             } else {
                 None
             };
         };
+        let mut rest = template.as_ref();
         let mut text = String::with_capacity(rest.len());
         while let Some((plain, tag)) = rest.split_once('<') {
             text.push_str(plain);
@@ -297,16 +355,6 @@ impl Game {
             }
         }
         text.push_str(rest);
-        // This companion's tooltip also has two lines from the NPC version.
-        // Its row has only one populated effect. Never borrow the NPC values.
-        if id == "GYM_LilyQueen_otomo"
-            && passive
-            && let Some([Some(effect), None, None, None]) = self.learn.passive_values.get(id)
-            && effect.kind == 272
-            && text.lines().next()?.contains("{EffectValue1}")
-        {
-            text = format!("{}（他の効果は未確認）", text.lines().next()?);
-        }
         if passive && text.contains('{') {
             let mut out = String::with_capacity(text.len());
             let mut rest = text.as_str();
@@ -435,7 +483,7 @@ impl Game {
                     key,
                     l.levels
                         .iter()
-                        .filter(|(_, v)| v.iter().any(|(lv, s)| *lv <= 80 && s == id))
+                        .filter(|(_, v)| v.iter().any(|(lv, s)| *lv <= limits::LEVEL && s == id))
                         .map(|(k, _)| k.as_str()),
                 )
                 .map(|v| (self.recipes.route_text(&v), v))
@@ -462,7 +510,10 @@ impl Game {
         id: &str,
     ) -> Result<Acquisition, String> {
         let Some(required) = self.learn.high_level else {
-            return Err("ハイ技の捕獲条件を本体から照合できません".into());
+            return Err(self.learn.high_error.as_ref().map_or_else(
+                || "ハイ技の捕獲条件を本体から照合できません".into(),
+                |why| format!("ハイ技の捕獲条件を本体から照合できません　{why}"),
+            ));
         };
         if !includes(&self.learn.high_moves, id) {
             return Err("捕獲時に追加されるハイ技の対象外です".into());
@@ -562,7 +613,9 @@ impl Game {
                 }
             }
             ensure!(
-                next.passives.len() <= 4 && next.equipped.len() <= 3 && next.learned.len() <= 4096,
+                next.passives.len() <= limits::PASSIVES
+                    && next.equipped.len() <= limits::EQUIPPED
+                    && next.learned.len() <= limits::LEARNED,
                 "空き枠がありません。先に外すか交換してください"
             );
         }
@@ -583,7 +636,14 @@ impl Game {
         mode: Mode,
     ) -> SkillChoice {
         let passive = slot == SkillSlot::Passive;
-        let known = !passive && includes(&stats.learned, id);
+        let known = !passive
+            && (includes(&stats.learned, id)
+                || includes(&stats.equipped, id)
+                || self.native(pal).iter().any(|(lv, v)| {
+                    *lv <= stats.level.unwrap_or(1)
+                        && v.eq_ignore_ascii_case(id)
+                        && self.learn.actions.contains(v)
+                }));
         let current = at
             .and_then(|i| slot.values(stats).get(i))
             .is_some_and(|v| v == id);
@@ -612,7 +672,15 @@ impl Game {
                 }
             }
         }
-        if !current && let Ok(path) = &result {
+        let full = !current && result.is_ok() && at_capacity(slot, slot.values(stats).len(), at);
+        if !current && slot == SkillSlot::Learned && known {
+            result = Err("習得済み".to_string());
+        } else if full {
+            result = Err(format!(
+                "{}　空き枠がありません。先に外すか交換してください",
+                result.unwrap_or_default()
+            ));
+        } else if !current && let Ok(path) = &result {
             let mut proposed = stats.clone();
             if let Err(reason) = self
                 .apply_skill(&mut proposed, slot, at, Some(id))
@@ -629,6 +697,7 @@ impl Game {
             name: self.name(id, passive),
             id: id.to_owned(),
             route,
+            full,
             valid: result.is_ok(),
             known,
             source: result.unwrap_or_else(|reason| reason),
@@ -648,14 +717,25 @@ impl Game {
         } else {
             &self.learn.actions
         };
+        let implicit = if slot == SkillSlot::Learned {
+            self.implicit_moves(pal, stats)
+        } else {
+            vec![]
+        };
         let mut choices = ids
             .iter()
-            .filter(|id| !includes(slot.values(stats), id))
+            .filter(|id| {
+                !includes(slot.values(stats), id)
+                    && !implicit.iter().any(|(v, _)| v.eq_ignore_ascii_case(id))
+            })
             .map(|id| self.skill_choice(pal, stats, slot, at, id, mode))
             .collect::<Vec<_>>();
         let passive = slot == SkillSlot::Passive;
         choices.sort_by_cached_key(|c| {
             (
+                c.name.is_empty()
+                    || c.name
+                        .eq_ignore_ascii_case(c.id.trim_start_matches("EPalWazaID::")),
                 !c.valid,
                 !c.known,
                 self.skill_order(&c.id, passive),
@@ -713,4 +793,18 @@ fn worse(line: &str, value: f32) -> bool {
             && !["消費", "短縮", "クールタイム"]
                 .iter()
                 .any(|w| line.contains(w)))
+}
+
+#[cfg(test)]
+#[test]
+fn replacing_a_full_slot_does_not_add_one() {
+    for (slot, limit) in [
+        (SkillSlot::Passive, 4),
+        (SkillSlot::Equipped, 3),
+        (SkillSlot::Learned, 4096),
+    ] {
+        assert!(!at_capacity(slot, limit - 1, None));
+        assert!(at_capacity(slot, limit, None));
+        assert!(!at_capacity(slot, limit, Some(0)));
+    }
 }

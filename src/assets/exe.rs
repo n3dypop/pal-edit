@@ -91,9 +91,14 @@ impl Exe {
             "64 ビットの実行ファイルではありません"
         );
         let base = u64_at(&data, pe + 24 + 24).context("イメージベースがありません")?;
+        ensure!(
+            base <= u64::MAX - u64::from(u32::MAX),
+            "イメージベースがありません"
+        );
         let mut sections = vec![];
         let mut o = pe + 24 + optional;
         for _ in 0..count {
+            ensure!(o + 40 <= data.len(), "セクション表が途中で切れています");
             let name = data
                 .get(o..o + 8)
                 .context("セクション表が途中で切れています")?;
@@ -106,6 +111,15 @@ impl Exe {
                 rva: u32_at(&data, o + 12).unwrap_or(0),
                 raw: u32_at(&data, o + 20).unwrap_or(0),
             });
+            let section = sections.last().unwrap();
+            ensure!(
+                section
+                    .raw
+                    .checked_add(section.size)
+                    .is_some_and(|end| end as usize <= data.len())
+                    && section.rva.checked_add(section.size).is_some(),
+                "本体のセクションが範囲外です"
+            );
             o += 40;
         }
         let text = sections
@@ -127,6 +141,10 @@ impl Exe {
                 u32_at(&data, i + 4).unwrap_or(0),
             );
             if b != 0 && e > b {
+                ensure!(
+                    sections.iter().any(|s| s.rva <= b && e <= s.rva + s.size),
+                    "本体のセクションが範囲外です"
+                );
                 funcs.push((b, e));
             }
             i += 12;
@@ -152,14 +170,14 @@ impl Exe {
         self.sections
             .iter()
             .find(|s| s.rva <= rva && rva < s.rva + s.size)
-            .map(|s| (s.raw + rva - s.rva) as usize)
+            .map(|s| (s.raw + (rva - s.rva)) as usize)
     }
     fn rva_of(&self, offset: usize) -> Option<u32> {
         let o = offset as u32;
         self.sections
             .iter()
             .find(|s| s.raw <= o && o < s.raw + s.size)
-            .map(|s| s.rva + o - s.raw)
+            .map(|s| s.rva + (o - s.raw))
     }
 
     fn text_bytes(&self) -> &[u8] {
@@ -184,7 +202,7 @@ impl Exe {
         let (Some(a), Some(b)) = (self.offset(f.0), self.offset(f.1 - 1)) else {
             return &[];
         };
-        &self.data[a..=b]
+        self.data.get(a..=b).unwrap_or_default()
     }
 
     /// Direct calls and tail jumps from each function to function starts.
@@ -767,23 +785,31 @@ impl Found {
     }
 }
 
-impl Exe {
-    /// The raw parameter records named `name`, for private checks only.
-    #[doc(hidden)]
-    pub fn debug_record(&self, name: &str) {
-        let mut needle = vec![0];
-        needle.extend_from_slice(name.as_bytes());
-        needle.push(0);
-        for p in find_all(&self.data, &needle) {
-            let Some(r) = self.rva_of(p + 1) else {
-                continue;
-            };
-            for f in find_all(&self.data, &self.va(r).to_le_bytes()) {
-                let words: Vec<String> = (0..10)
-                    .map(|k| format!("{:016X}", u64_at(&self.data, f + k * 8).unwrap_or(0)))
-                    .collect();
-                println!("{name} rec {}", words.join(" "));
-            }
-        }
+impl Exe {}
+
+#[cfg(test)]
+#[test]
+fn incomplete_sections_and_out_of_range_functions_are_rejected() {
+    let mut d = vec![0u8; 384];
+    d[..2].copy_from_slice(b"MZ");
+    d[60] = 64;
+    d[64..68].copy_from_slice(b"PE\0\0");
+    d[70] = 2;
+    d[84] = 64;
+    d[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+    for (at, name, pos) in [(152, ".text", 240), (192, ".pdata", 252)] {
+        d[at..at + name.len()].copy_from_slice(name.as_bytes());
+        d[at + 12] = pos;
+        d[at + 16] = 12;
+        d[at + 20] = pos;
     }
+    d[252] = 240;
+    d[256] = 252;
+    assert!(Exe::parse(d.clone()).is_ok());
+    assert!(Exe::parse(d[..212].to_vec()).is_err());
+    d[256] = 253;
+    assert!(Exe::parse(d.clone()).is_err());
+    d[256] = 252;
+    d[173] = 2;
+    assert!(Exe::parse(d).is_err());
 }

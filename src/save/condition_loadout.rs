@@ -7,7 +7,7 @@ const GROUP: &str = "StructProperty:PalOtomoLoadoutData";
 const ROW: &str = "StructProperty:PalOtomoLoadoutElementData";
 const HANDLE: &str = "StructProperty:PalInstanceID";
 const GUID: &str = "StructProperty:Guid";
-const MAX_SETS: usize = 30; // MaxOtomoLoadoutCount (Steam revision 106683).
+const MAX_SETS: usize = 30; // MaxOtomoLoadoutCount.
 const LEN: usize = 5;
 type Slots = [Option<usize>; LEN];
 
@@ -247,7 +247,14 @@ pub(super) fn manage(
         if let Some(v) = form.add(
             PRESET,
             &format!("preset/manage/{j}"),
-            &format!("セット {j}　{}　{n} 体", c.title),
+            &format!(
+                "セット {j}　{}　{n} 体",
+                if c.title.is_empty() {
+                    "名称未設定"
+                } else {
+                    &c.title
+                }
+            ),
             detail,
             EMPTY,
             control,
@@ -336,6 +343,7 @@ pub(crate) fn deploy(w: &World, g: &Game, player: usize, mode: Mode, n: usize) -
         .fields(&local)?;
     let menu = super::food_buffs::Menu::load(g)?;
     let form = Form {
+        box_cap: super::box_cap(w, player, &parsed),
         mode,
         game: g,
         food: &menu,

@@ -75,6 +75,8 @@ pub(super) type TableMaps<'a> = (
 );
 
 pub(super) struct Pak {
+    pub(super) language: String,
+    issues: Mutex<BTreeSet<String>>,
     source: Source,
     tables: HashMap<String, String>,
     /// Translated tables by (lower-case culture, stem).
@@ -131,7 +133,16 @@ fn keeping() -> bool {
 }
 
 fn read_at(file: &mut File, pos: u64, size: u64) -> Result<Vec<u8>> {
-    ensure!(size <= LIMIT, "PAK の読み込みサイズが上限を超えました");
+    read_at_with_limit(file, pos, size, LIMIT)
+}
+
+const LARGE_LIMIT: u64 = 512 << 20;
+
+fn read_at_with_limit(file: &mut File, pos: u64, size: u64, limit: u64) -> Result<Vec<u8>> {
+    ensure!(
+        size <= limit.min(LARGE_LIMIT),
+        "PAK の読み込みサイズが上限を超えました"
+    );
     file.seek(SeekFrom::Start(pos))?;
     let mut data = vec![0; size as usize];
     file.read_exact(&mut data)?;
@@ -154,13 +165,37 @@ fn index(file: &mut File, r: &mut Reader, end: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn table_mount(mount: &str, extra: bool) -> Option<&str> {
+    let rest = mount.strip_prefix("../../../")?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    (extra
+        && rest.ends_with('/')
+        && rest.to_ascii_lowercase().starts_with("pal/content/")
+        && rest
+            .split_terminator('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', char::from(92)])))
+    .then_some(rest)
+}
+
 impl Pak {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, language: String) -> Result<Self> {
         ensure!(
             path.file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case("Pal-Windows.pak")),
             "ゲーム本体の Pal-Windows.pak を選んでください"
         );
+        Self::indexed(path, language, false)
+    }
+
+    // Extra packs may be untrusted. Return names from the directory index
+    // only. Never ask them for cooked objects, DLLs, fonts or decompression.
+    pub(super) fn extra_tables(path: &Path) -> Result<Vec<(String, String)>> {
+        let pack = Self::indexed(path, String::new(), true)?;
+        Ok(pack.tables.into_iter().collect())
+    }
+    fn indexed(path: &Path, language: String, extra: bool) -> Result<Self> {
         let mut file = File::open(path)?;
         let end = file
             .metadata()?
@@ -179,10 +214,8 @@ impl Pak {
         let main = index(&mut file, &mut r, end)?;
         r.expect(b"Oodle\0")?;
         let mut r = Reader::new(&main);
-        ensure!(
-            r.string()? == "../../../",
-            "本体 PAK のマウント先が一致しません"
-        );
+        let mount = r.string()?;
+        let prefix = table_mount(&mount, extra).context("本体 PAK のマウント先が一致しません")?;
         let count = r.u32()? as usize;
         ensure!(count <= 500_000, "PAK の登録件数が上限を超えました");
         r.take(8)?; // PathHashSeed
@@ -204,7 +237,7 @@ impl Pak {
             let dir = r.string()?;
             for _ in 0..r.u32()? {
                 let file = r.string()?;
-                path_bytes += dir.len() + file.len();
+                path_bytes += prefix.len() + dir.len() + file.len();
                 total += 1;
                 ensure!(
                     total <= count && path_bytes <= 96 << 20,
@@ -215,7 +248,12 @@ impl Pak {
                     (offset as usize) < encoded.len(),
                     "PAK の位置情報が範囲外です"
                 );
-                let path = format!("{dir}{file}").to_ascii_lowercase();
+                let dir = if prefix.is_empty() {
+                    dir.as_str()
+                } else {
+                    dir.trim_start_matches('/')
+                };
+                let path = format!("{prefix}{dir}{file}").to_ascii_lowercase();
                 if let Some(rest) = path.strip_prefix(L10N)
                     && let Some((culture, inner)) = rest.split_once('/')
                     && inner.starts_with("pal/datatable/")
@@ -256,6 +294,8 @@ impl Pak {
             }),
             tables,
             l10n,
+            language,
+            issues: Default::default(),
             seen: Default::default(),
             sized: Default::default(),
             listed: Default::default(),
@@ -263,12 +303,14 @@ impl Pak {
     }
 
     /// The kept copy at `path`, read instead of the game.
-    pub fn kept(path: &Path) -> Result<Self> {
+    pub fn kept(path: &Path, language: String) -> Result<Self> {
         let (kept, (tables, l10n)) = super::kept::Kept::open(path)?;
         Ok(Self {
             source: Source::Kept(kept),
             tables,
             l10n,
+            language,
+            issues: Default::default(),
             seen: Default::default(),
             sized: Default::default(),
             listed: Default::default(),
@@ -340,6 +382,22 @@ impl Pak {
     }
 
     /// Notes a file read from the game for the kept copy.
+    pub(super) fn issue(&self, problem: String) {
+        self.issues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(problem);
+    }
+
+    pub(super) fn issues(&self) -> Vec<String> {
+        self.issues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     fn note(&self, path: &str) {
         if matches!(self.source, Source::Game(_)) && keeping() {
             self.seen
@@ -363,7 +421,7 @@ impl Pak {
     /// The translated table `stem` for the chosen language, if the game
     /// ships one.
     pub fn l10n_path(&self, stem: &str) -> Option<&str> {
-        let culture = language().to_ascii_lowercase();
+        let culture = self.language.to_ascii_lowercase();
         if culture == "ja" {
             return None;
         }
@@ -374,7 +432,7 @@ impl Pak {
 
     pub fn table_path(&self, stem: &str) -> Result<&str> {
         let stem = stem.to_ascii_lowercase();
-        let culture = language().to_ascii_lowercase();
+        let culture = self.language.to_ascii_lowercase();
         if culture != "ja"
             && let Some(path) = self.l10n.get(&(culture, stem.clone()))
         {
@@ -410,18 +468,11 @@ impl Pak {
         Ok((pos, raw, flags))
     }
 
-    /// A file's size in the game's PAK, however large, for checks.
-    pub(super) fn game_size(&self, path: &str) -> Result<u64> {
-        match &self.source {
-            Source::Game(g) => Ok(Self::location(g, path)?.1),
-            Source::Kept(_) => anyhow::bail!("保存したゲームデータには大きなファイルがありません"),
-        }
-    }
-
     pub fn raw_size(&self, path: &str) -> Result<u64> {
         let size = match &self.source {
             Source::Game(g) => {
                 let size = Self::location(g, path)?.1;
+                ensure!(size <= LIMIT, "PAK の展開サイズが上限を超えました");
                 if keeping() {
                     self.sized
                         .lock()
@@ -450,14 +501,14 @@ impl Pak {
     /// not checked; callers read only display data this way.
     pub fn load_range(&self, path: &str, start: u64, len: u64) -> Result<Vec<u8>> {
         ensure!(len <= LIMIT, "PAK の読み込みサイズが上限を超えました");
-        self.read(path, Some((start, len)), u64::MAX)
+        self.read(path, Some((start, len)), LARGE_LIMIT)
     }
 
     fn read(&self, path: &str, range: Option<(u64, u64)>, limit: u64) -> Result<Vec<u8>> {
         let g = match &self.source {
             Source::Game(g) => g,
             Source::Kept(k) => {
-                let data = k.read(path, limit.max(range.map_or(0, |_| u64::MAX)))?;
+                let data = k.read(path, limit)?;
                 return match range {
                     None => Ok(data),
                     Some((start, len)) => {
@@ -470,15 +521,20 @@ impl Pak {
                 };
             }
         };
+        let data = Self::read_game(g, path, range, limit).inspect_err(|e| {
+            if keeping() {
+                self.issue(format!("{path}: {e}"));
+            }
+        })?;
         self.note(path);
-        Self::read_game(g, path, range, limit)
+        Ok(data)
     }
 
     /// The whole file, from the game, for the kept copy.
     pub(super) fn game_bytes(&self, path: &str) -> Result<Vec<u8>> {
         match &self.source {
-            Source::Game(g) => Self::read_game(g, path, None, u64::MAX),
-            Source::Kept(k) => k.read(path, u64::MAX),
+            Source::Game(g) => Self::read_game(g, path, None, LARGE_LIMIT),
+            Source::Kept(k) => k.read(path, LARGE_LIMIT),
         }
     }
 
@@ -522,6 +578,7 @@ impl Pak {
             "PAK 索引とファイルヘッダが一致しません"
         );
         let hash = r.take(20)?;
+        check_sizes(method, size, raw, range.is_some(), limit)?;
         let mut lengths = Vec::new();
         if method != 0 {
             ensure!(r.u32()? == blocks, "PAK 圧縮ブロック数が一致しません");
@@ -540,6 +597,10 @@ impl Pak {
         r.expect(&[0])?;
         let chunk = r.u32()? as usize;
         if let Some((start, len)) = range {
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            ensure!(chunk as u64 <= LIMIT, "PAK の展開サイズが上限を超えました");
             if method == 0 {
                 return read_at(&mut file, pos + header_len + start, len);
             }
@@ -571,11 +632,10 @@ impl Pak {
             let at = (start - first as u64 * chunk as u64) as usize;
             return Ok(plain[at..at + len as usize].to_vec());
         }
-        let data = read_at(&mut file, pos + header_len, size)?;
+        let data = read_at_with_limit(&mut file, pos + header_len, size, limit)?;
         drop(file);
         check_hash(&data, hash)?;
         if method == 0 {
-            ensure!(size == raw, "非圧縮サイズが一致しません");
             return Ok(data);
         }
         ensure!(
@@ -595,4 +655,62 @@ impl Pak {
         }
         Ok(plain)
     }
+}
+
+fn check_sizes(method: u32, stored: u64, raw: u64, partial: bool, limit: u64) -> Result<()> {
+    ensure!(method != 0 || stored == raw, "非圧縮サイズが一致しません");
+    if !partial {
+        ensure!(
+            raw <= limit.min(LARGE_LIMIT),
+            "PAK の展開サイズが上限を超えました"
+        );
+        ensure!(
+            stored <= limit.min(LARGE_LIMIT),
+            "PAK の読み込みサイズが上限を超えました"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pak_sizes_match_the_callers_limit_and_storage_method() {
+    for max in [LIMIT, 96 << 20, LARGE_LIMIT] {
+        for method in [0, 1] {
+            for size in [max - 1, max, max + 1] {
+                assert_eq!(
+                    check_sizes(method, size, size, false, max).is_ok(),
+                    size <= max
+                );
+            }
+        }
+        for partial in [false, true] {
+            assert_eq!(
+                check_sizes(0, max - 1, max, partial, max)
+                    .unwrap_err()
+                    .to_string(),
+                "非圧縮サイズが一致しません"
+            );
+        }
+    }
+}
+
+#[test]
+fn extra_mounts_are_virtual_and_cannot_replace_the_game_root() {
+    for prefix in [
+        "../../../Pal/Content/Pal/",
+        "../../../Pal/Content/Mods/Test/",
+    ] {
+        assert!(table_mount(prefix, true).is_some());
+        assert!(table_mount(prefix, false).is_none());
+    }
+    for bad in [
+        "../../../Pal/Content/../",
+        "../../../Pal/Content//",
+        "../../../../",
+        "file:///",
+    ] {
+        assert!(table_mount(bad, true).is_none())
+    }
+    assert_eq!(table_mount("../../../", false), Some(""));
 }

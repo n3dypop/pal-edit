@@ -9,8 +9,8 @@
 //! or by 入れ替え and then a click or Enter on the other tile; key items
 //! list everything the game has, carried or not, and add one with a click.
 use super::*;
-use pal_edit::save::RESERVED_NOTE;
 use pal_edit::save::atlas::Atlas;
+use pal_edit::save::{RESERVED_NOTE, WITHDRAW_NOTE};
 use std::collections::HashSet;
 
 /// The tab, which gathers the sections below.
@@ -64,7 +64,7 @@ const SPENT: &str = "player/GotStatusPointList/";
 const UNUSED: &str = "player/UnusedStatusPoint";
 const LEVEL: &str = "player/Level";
 /// The drags staged so far, as `bag/n>bag/m` pairs.
-const SWAP: &str = "inventory/swap";
+pub(super) const SWAP: &str = "inventory/swap";
 /// A container and a slot number.
 pub(super) type At = (String, usize);
 
@@ -81,12 +81,15 @@ struct Slot {
 /// What a tile may take in a drag: each slot's item list (none when it is
 /// read-only or edited by hand), what it shows now, and the lists of each
 /// container's empty slots, which take any class of item.
-struct Accept {
+pub(super) struct Accept {
     slots: HashMap<At, (Option<Choices>, String)>,
     spare: HashMap<String, Vec<Choices>>,
     /// Places now holding a quest reward: read-only, but it may move
     /// within its own container.
     pinned: std::collections::HashSet<At>,
+    withdraw: HashSet<At>,
+    reserved: HashSet<At>,
+    edited: HashSet<At>,
 }
 
 /// A slot's item list: ids and names.
@@ -107,30 +110,40 @@ impl Accept {
                     .get(&at.0)
                     .is_some_and(|l| l.iter().any(|l| l.iter().any(|(v, _)| v == id)))
     }
-    /// Whether the content of `from` and of `to` may trade places.
-    fn swaps(&self, from: &At, to: &At) -> bool {
-        let (Some((la, a)), Some((lb, b))) = (self.slots.get(from), self.slots.get(to)) else {
-            return false;
+    fn rejection(&self, from: &At, to: &At) -> Option<&'static str> {
+        let (Some((_, a)), Some((_, b))) = (self.slots.get(from), self.slots.get(to)) else {
+            return Some("使用できない枠です");
         };
-        let pinned = |at: &At| self.pinned.contains(at);
-        // What sits at `origin` may land at `at`.
+        if self.edited.contains(from) || self.edited.contains(to) {
+            return Some("個別の変更予定がある枠です。先に反映するか変更を戻してください");
+        }
+        if !self.movable(from) || !self.movable(to) {
+            return Some("読み取り専用の枠です");
+        }
+        if from == to || (matches!(a.as_str(), "-" | "") && matches!(b.as_str(), "-" | "")) {
+            return Some("別の枠を選んでください。空き枠同士は入れ替えられません");
+        }
+        if from.0 != to.0 && (self.pinned.contains(from) || self.pinned.contains(to)) {
+            return Some("報酬の品は同じ入れ物の中でのみ移動できます");
+        }
+        // The reward follows the content. The bag's acceptance rules stay
+        // with the physical slot even after the reward has left it.
         let fits = |at: &At, id: &str, origin: &At| {
-            if pinned(origin) {
-                at.0 == origin.0
+            if self.withdraw.contains(at) {
+                matches!(id, "-" | "")
             } else {
-                self.holds(at, id)
+                self.pinned.contains(origin)
+                    || self.holds(at, id)
+                    || (at.0 == "bag" && at.0 == origin.0 && self.reserved.contains(at))
             }
         };
-        from != to
-            && (la.is_some() || pinned(from))
-            && (lb.is_some() || pinned(to) || matches!(b.as_str(), "-" | ""))
-            && !(matches!(a.as_str(), "-" | "") && matches!(b.as_str(), "-" | ""))
-            && fits(to, a, from)
-            && fits(from, b, to)
+        (!fits(to, a, from) || !fits(from, b, to)).then_some("品の種類が枠に合いません")
     }
     /// Whether the content at `at` may be picked up.
     fn movable(&self, at: &At) -> bool {
-        self.pinned.contains(at) || self.slots.get(at).is_some_and(|(list, _)| list.is_some())
+        self.withdraw.contains(at)
+            || self.reserved.contains(at)
+            || self.slots.get(at).is_some_and(|(list, _)| list.is_some())
     }
 }
 
@@ -199,6 +212,14 @@ impl Console {
             .filter_map(|n| self.slot_at(bag, n))
             .collect()
     }
+    pub(super) fn needs_item(&self, i: usize) -> bool {
+        let key = &self.fields[i].key;
+        key.starts_with("inventory/")
+            && key
+                .strip_suffix("/count")
+                .and_then(|base| self.at(&format!("{base}/item")))
+                .is_some_and(|item| self.value(item) == "-")
+    }
     fn slot_at(&self, bag: &str, n: usize) -> Option<Slot> {
         let base = format!("inventory/{bag}/{n}");
         Some(Slot {
@@ -218,15 +239,18 @@ impl Console {
     }
     /// Where each slot's content comes from after the drags staged so far.
     fn moved(&self) -> HashMap<At, At> {
+        self.at(SWAP)
+            .map(|i| Self::moves(self.value(i)))
+            .unwrap_or_default()
+    }
+
+    fn moves(value: &str) -> HashMap<At, At> {
         let mut map: HashMap<At, At> = HashMap::new();
-        let Some(i) = self.at(SWAP) else {
-            return map;
-        };
         let at = |s: &str| -> Option<At> {
             let (bag, n) = s.split_once('/')?;
             Some((bag.to_owned(), n.parse().ok()?))
         };
-        for token in self.value(i).split_whitespace() {
+        for token in value.split_whitespace() {
             let Some((a, b)) = token
                 .split_once('>')
                 .and_then(|(a, b)| Some((at(a)?, at(b)?)))
@@ -252,13 +276,27 @@ impl Console {
         item_id(&self.fields[s.item], self.value(s.item))
     }
     fn accept(&self) -> Arc<Accept> {
+        if let Some(cached) = self.acceptance.borrow().as_ref() {
+            return cached.clone();
+        }
         let moved = self.moved();
         let mut slots = HashMap::new();
         let mut spare: HashMap<String, Vec<Choices>> = HashMap::new();
         let mut pinned = std::collections::HashSet::new();
+        let mut withdraw = HashSet::new();
+        let mut reserved = HashSet::new();
+        let mut edited = HashSet::new();
         for (bag, _) in BAGS {
             for s in self.slots(bag) {
                 let at = (bag.to_owned(), s.index);
+                if self.edited(s) {
+                    edited.insert(at.clone());
+                }
+                if self.fields[s.item].key.ends_with("/view")
+                    && self.fields[s.item].detail.starts_with(RESERVED_NOTE)
+                {
+                    reserved.insert(at.clone());
+                }
                 let list = match &self.fields[s.item].control {
                     Control::Choice(list) if !self.edited(s) => Some(list.clone()),
                     _ => None,
@@ -272,6 +310,9 @@ impl Console {
                 {
                     spare.entry(bag.to_owned()).or_default().push(list.clone());
                 }
+                if self.fields[s.item].detail.starts_with(WITHDRAW_NOTE) {
+                    withdraw.insert(at.clone());
+                }
                 let content = self.content(&moved, &at, s);
                 let f = &self.fields[content.item];
                 if f.key.ends_with("/view") && f.detail.starts_with(RESERVED_NOTE) {
@@ -281,11 +322,16 @@ impl Console {
                 slots.insert(at, (list, shown));
             }
         }
-        Arc::new(Accept {
+        let accept = Arc::new(Accept {
             slots,
             spare,
             pinned,
-        })
+            withdraw,
+            reserved,
+            edited,
+        });
+        *self.acceptance.borrow_mut() = Some(accept.clone());
+        accept
     }
     /// The unused status points once the staged level and points apply:
     /// the editor stages only the points, and the save works this out.
@@ -298,12 +344,9 @@ impl Console {
         if let Some(l) = self.at(LEVEL) {
             left += self.number(l) - self.fields[l].value.parse::<i64>().unwrap_or_default();
         }
-        for f in self
-            .fields
-            .iter()
-            .filter(|f| f.section == "能力値" && f.key.starts_with(SPENT))
-        {
-            if let Some(i) = self.at(&f.key) {
+        for &i in self.player_keys.values() {
+            let f = &self.fields[i];
+            if f.section == "能力値" && f.key.starts_with(SPENT) {
                 left -= self.number(i) - f.value.parse::<i64>().unwrap_or_default();
             }
         }
@@ -327,19 +370,36 @@ impl Console {
     }
     /// The highest value field `i` may take now. Outside Extended mode a
     /// status's normal and extra points share one limit (50).
-    fn point_cap(&self, i: usize, cheat: bool) -> Option<i64> {
+    pub(super) fn point_cap(&self, i: usize, cheat: bool) -> Option<i64> {
         let (_, max) = bounds(&self.fields[i])?;
-        match self.point_partner(i) {
-            Some(j) if !cheat && self.fields[i].section == "能力値" => {
-                Some(max.min(point_limit() - self.number(j)))
-            }
-            _ => Some(max),
+        if cheat || self.fields[i].section != "能力値" {
+            return Some(max);
         }
+        let partner = self.point_partner(i).map(|j| self.number(j));
+        let unused = if self.fields[i].key.starts_with(SPENT) {
+            self.unused_points()
+        } else {
+            None
+        };
+        Some(status_cap(max, self.number(i), partner, unused))
     }
+
     pub(super) fn changed(&self, i: usize) -> bool {
-        self.value(i) != self.fields[i].value
+        let field = &self.fields[i];
+        self.changes.contains_key(&field.key) || self.value(i) != field.value
     }
     /// The slot whose item, count or wear field `i` is.
+    pub(super) fn moved_slot(&self, i: usize) -> bool {
+        self.swapped(i).is_some()
+    }
+
+    fn swapped(&self, i: usize) -> Option<Slot> {
+        let slot = self.slot_of(i)?;
+        let bag = self.fields[i].key.split('/').nth(1)?;
+        let (src, n) = self.moved().remove(&(bag.to_owned(), slot.index))?;
+        self.slot_at(&src, n)
+    }
+
     fn slot_of(&self, i: usize) -> Option<Slot> {
         let key = self.fields[i].key.strip_prefix("inventory/")?;
         let mut parts = key.split('/');
@@ -353,6 +413,48 @@ impl Console {
 
 /// The item a slot field holds: its value, or for a read-only view the ID
 /// its note ends with.
+pub(super) fn swap_label(value: &str) -> String {
+    let name = |token: &str| {
+        let (key, index) = token.split_once('/')?;
+        let (_, title) = BAGS.iter().find(|(bag, _)| *bag == key)?;
+        Some(format!(
+            "{title} {:02}",
+            index.parse::<usize>().ok()?.checked_add(1)?
+        ))
+    };
+    value
+        .split_whitespace()
+        .filter_map(|op| {
+            let (a, b) = op.split_once('>')?;
+            Some(format!("{} ⇄ {}", name(a)?, name(b)?))
+        })
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn next_swap(value: &str, from: &At, to: &At) -> String {
+    let a = format!("{}/{}", from.0, from.1);
+    let b = format!("{}/{}", to.0, to.1);
+    let mut ops: Vec<_> = value.split_whitespace().collect();
+    let adds = format!("{a}>{b}");
+    let touches = ops
+        .iter()
+        .rposition(|op| op.split('>').any(|v| v == a || v == b));
+    if let Some(i) = touches
+        && (ops[i] == adds || ops[i] == format!("{b}>{a}"))
+    {
+        ops.remove(i);
+    } else {
+        ops.push(&adds);
+    }
+    let plan = ops.join(" ");
+    if Console::moves(&plan).is_empty() {
+        String::new()
+    } else {
+        plan
+    }
+}
+
 pub(super) fn item_id(f: &Setting, value: &str) -> String {
     if f.key.ends_with("/view") {
         f.detail.rsplit('　').next().unwrap_or_default().to_owned()
@@ -374,9 +476,24 @@ fn bounds(f: &Setting) -> Option<(i64, i64)> {
     }
 }
 
+pub(super) fn slot_bounds(
+    field: &Setting,
+    changes: &Values,
+    limits: &pal_edit::save::ItemLimits,
+) -> Option<(i64, i64)> {
+    let (min, max) = bounds(field)?;
+    Some((
+        min,
+        field.pending_limit(changes, limits, &[]).unwrap_or(max),
+    ))
+}
+
 impl Editor {
     /// Picks field `i` for the panel on the right.
     pub(super) fn pick_field(&mut self, i: usize) {
+        if matches!(&self.panel,Panel::Settings(c) if c.picking) {
+            self.stop_setting_input();
+        }
         if self.filter.naming {
             self.stage_input();
             if self.filter.naming {
@@ -440,19 +557,23 @@ impl Editor {
         let Panel::Settings(c) = &mut self.panel else {
             return;
         };
-        c.swap_from = None;
         let Some(i) = c.at(SWAP) else {
             return self.warn("このワールドでは持ち物を入れ替えられません".into());
         };
-        if !c.accept().swaps(&from, &to) {
-            return self.warn("その組み合わせでは入れ替えられません".into());
+        if let Some(reason) = c.accept().rejection(&from, &to) {
+            return self.warn(reason.into());
         }
-        let next = format!("{} {}/{}>{}/{}", c.value(i), from.0, from.1, to.0, to.1)
-            .trim()
-            .to_owned();
+        c.swap_from = None;
+        let next = next_swap(c.value(i), &from, &to);
+        let cleared = next.is_empty();
         self.setting_value(i, next);
         if !self.warning {
-            self.notice = "入れ替えを変更予定に入れました。「検査して反映」で書き込みます".into();
+            self.notice = if cleared {
+                "入れ替えを元に戻しました"
+            } else {
+                "入れ替えを変更予定に入れました。「検査して反映」で書き込みます"
+            }
+            .into();
         }
     }
 
@@ -490,19 +611,16 @@ impl Editor {
             }
             return self.swap_items(from, at);
         }
-        if moved && movable {
-            if let Panel::Settings(c) = &mut self.panel {
-                c.swap_from = Some(at);
-            }
-            return;
-        }
-        match c.at(SWAP).filter(|_| moved) {
-            Some(i) => self.pick_field(i),
-            None => self.pick_field(field),
+        self.pick_field(field);
+        if moved
+            && movable
+            && !self.filter.naming
+            && let Panel::Settings(c) = &mut self.panel
+        {
+            c.swap_from = Some(at);
         }
     }
 
-    /// Adds key item `id` to the first empty key slot that takes it.
     fn add_key_item(&mut self, id: String, cx: &mut Context<Self>) {
         let Panel::Settings(c) = &self.panel else {
             return;
@@ -728,6 +846,7 @@ impl Editor {
                         .left_0()
                         .right(px(keys_ui::GUTTER))
                         .bottom(px(8.))
+                        .occlude()
                         .child(bar.shadow(vec![gpui::BoxShadow {
                             color: gpui::hsla(0., 0., 0., 0.35),
                             offset: point(px(0.), px(4.)),
@@ -796,7 +915,7 @@ impl Editor {
                     earned as f32 / required as f32,
                     false,
                     format!(
-                        "レベル {level}　次のレベルまで {}%　あと {}",
+                        "レベル {level}　次のレベルまでの進捗 {}%　残り経験値 {}",
                         earned * 100 / required,
                         grouped((required - earned) as usize)
                     ),
@@ -967,11 +1086,19 @@ impl Editor {
     fn weight_sum(&self, c: &Console, moved: &HashMap<At, At>) -> Option<WeightSum> {
         let game = self.game.as_ref()?;
         let known = game.item_weights_known();
+        let rate = c
+            .at("exploration/options/ItemWeightRate")
+            .or_else(|| c.at("options/ItemWeightRate"))
+            .and_then(|i| c.value(i).parse::<f64>().ok())
+            .unwrap_or(100.)
+            / 100.;
         let mut carried = 0.;
         let mut unknown = 0;
         let mut parts: Vec<(&str, f64)> = vec![];
         let mut heavy: Vec<(String, f64)> = vec![];
-        for (bag, heading) in BAGS.into_iter().filter(|(b, _)| *b != "key") {
+        // The inventory weight pass visits all six personal containers,
+        // including essential items and the transient drop slot.
+        for (bag, heading) in BAGS.into_iter().chain([("drop", "一時枠")]) {
             let mut sum = 0.;
             for slot in c.slots(bag) {
                 let at = (bag.to_owned(), slot.index);
@@ -987,6 +1114,8 @@ impl Editor {
                 };
                 match (game.item_weight(&id), count) {
                     (Some(w), Some(n)) => {
+                        // World scaling happens before per-stack multiplication.
+                        let w = f64::from(w as f32 * rate as f32);
                         sum += w * n;
                         if w * n > 0. {
                             // The item's name, without the stack limit its
@@ -1014,7 +1143,6 @@ impl Editor {
         let rule = setting("DefaultMaxInventoryWeight")
             .zip(setting("AddMaxInventoryWeightPerStatusPoint"));
         let limit = rule.map(|(base, per)| base + per * points as f64);
-        // Judged on what is shown: 300.04 of 300 reads 300 / 300, not over.
         heavy.sort_by(|a, b| b.1.total_cmp(&a.1));
         let tenth = |w: f64| (w * 10.).round() / 10.;
         // Judged on what is shown: 300.04 of 300 reads 300 / 300, not over.
@@ -1165,7 +1293,13 @@ impl Editor {
         if staged {
             said.push_str("　変更予定");
         }
-        let up_tip = if v >= cap && shared.is_some() && cap < max {
+        let up_tip = if !cheat
+            && v >= cap
+            && f.key.starts_with(SPENT)
+            && c.unused_points().is_some_and(|n| n <= 0)
+        {
+            format!("{}　未使用ポイントが足りません", f.name)
+        } else if v >= cap && shared.is_some() && cap < max {
             format!("{}を 1 上げる（通常分と追加分の合計が上限）", f.name)
         } else {
             format!("{}を 1 上げる", f.name)
@@ -1218,28 +1352,37 @@ impl Editor {
                     ),
             )
             .when(editable, |d| {
-                d.child(
+                let down = format!("{}を 1 下げる", f.name);
+                let minus = if v > min {
                     t.tool(
                         ("point-down", i),
                         Icon::Minus,
-                        format!("{}を 1 下げる", f.name),
-                        if v > min { t.fg } else { t.disabled },
+                        down,
+                        t.fg,
                         cx,
                         move |e, _| e.step_field(i, -1),
                     )
-                    .size(px(26.)),
-                )
-                .child(
+                } else {
+                    inactive_tool(("point-down", i), Icon::Minus, format!("{down}　最小"), t)
+                };
+                let plus = if v < cap {
                     t.tool(
                         ("point-up", i),
                         Icon::Plus,
                         up_tip,
-                        if v < cap { t.fg } else { t.disabled },
+                        t.fg,
                         cx,
                         move |e, _| e.step_field(i, 1),
                     )
-                    .size(px(26.)),
-                )
+                } else {
+                    inactive_tool(
+                        ("point-up", i),
+                        Icon::Plus,
+                        format!("{up_tip}　変更できません"),
+                        t,
+                    )
+                };
+                d.child(minus.size(px(26.))).child(plus.size(px(26.)))
             })
     }
 
@@ -1502,18 +1645,21 @@ impl Editor {
             .iter()
             .map(|(id, ..)| id.to_ascii_lowercase())
             .collect::<HashSet<_>>();
-        let mut catalog: Vec<(String, String)> = vec![];
-        let mut seen = HashSet::new();
-        for slot in &slots {
-            if let Control::Choice(list) = &c.fields[slot.item].control {
-                for (id, label) in list.iter().filter(|(id, _)| id != "-") {
-                    if seen.insert(id.to_ascii_lowercase()) {
-                        let name = label.split('　').next().unwrap_or(label).to_owned();
-                        catalog.push((id.clone(), name));
+        let catalog = c.key_catalog.get_or_init(|| {
+            let mut catalog: Vec<(String, String)> = vec![];
+            let mut seen = HashSet::new();
+            for slot in &slots {
+                if let Control::Choice(list) = &c.fields[slot.item].control {
+                    for (id, label) in list.iter().filter(|(id, _)| id != "-") {
+                        if seen.insert(id.to_ascii_lowercase()) {
+                            let name = label.split('　').next().unwrap_or(label).to_owned();
+                            catalog.push((id.clone(), name));
+                        }
                     }
                 }
             }
-        }
+            catalog
+        });
         let missing = catalog
             .iter()
             .filter(|(id, _)| !have.contains(&id.to_ascii_lowercase()))
@@ -1584,7 +1730,10 @@ impl Editor {
         act(("key-missing", n), cx, move |e, cx| {
             e.add_key_item(add.clone(), cx)
         })
-        .hint(t, format!("{name}　未所持　クリックで追加"))
+        .hint(
+            t,
+            pal_edit::i18n::format("{0}　未所持　クリックで追加", &[&name]),
+        )
         .relative()
         .flex_none()
         .size(px(size))
@@ -1597,11 +1746,7 @@ impl Editor {
         .justify_center()
         .map(|d| match face {
             Some(face) => d.child(face),
-            None => d.child(
-                txt(name.chars().take(2).collect::<String>(), 13., t.disabled)
-                    .text_center()
-                    .px_1(),
-            ),
+            None => d.child(Icon::Tag.view(22., t.disabled)),
         })
         .child(
             div()
@@ -1650,7 +1795,7 @@ impl Editor {
         let pal = taught(&id).and_then(|p| c.items.get(&format!("pal:{p}")));
         let count = slot.count.map(|i| c.number(i));
         let wear = slot.wear.and_then(|i| {
-            let (_, max) = bounds(&c.fields[i])?;
+            let (_, max) = slot_bounds(&c.fields[i], &c.changes, &c.limits)?;
             (max > 0).then(|| (c.number(i) as f32 / max as f32).clamp(0., 1.))
         });
         let parts = [Some(place.item), place.count, place.wear];
@@ -1677,7 +1822,14 @@ impl Editor {
             .swap_from
             .as_ref()
             .filter(|from| **from != at)
-            .map(|from| accept.swaps(from, &at));
+            .map(|from| {
+                if let Some(reason) = accept.rejection(from, &at) {
+                    tip.push_str(&format!("　{reason}"));
+                    false
+                } else {
+                    true
+                }
+            });
         if goal == Some(true) {
             tip.push_str("　ここと入れ替えできます");
         }
@@ -1702,6 +1854,11 @@ impl Editor {
             e.tile_pressed(target.clone(), field, is_moved, movable)
         })
         .hint(t, tip)
+        .when(!is_moved && c.swap_from.is_none(), |d| {
+            d.when_some(choice_note(&c.fields[field], None), |d, note| {
+                d.aria_description(note)
+            })
+        })
         .aria_selected(picked)
         .relative()
         .flex_none()
@@ -1740,7 +1897,7 @@ impl Editor {
             .can_drop(move |value, _, _| {
                 value
                     .downcast_ref::<ItemDrag>()
-                    .is_some_and(|d| d.accept.swaps(&d.from, &to))
+                    .is_some_and(|d| d.accept.rejection(&d.from, &to).is_none())
             })
             .drag_over::<ItemDrag>(move |style, _, _, _| {
                 style.bg(rgb(t.drop_bg)).border_color(rgb(t.border_hover))
@@ -1870,13 +2027,54 @@ impl Editor {
 
     /// Under the panel on the right, for a slot: its count and its wear
     /// beside the item, with steps.
+    pub(super) fn swapped_detail(
+        &self,
+        c: &Console,
+        i: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let shown = c.swapped(i)?;
+        let t = self.colors;
+        let id = c.shown_id(shown);
+        let name = if matches!(id.as_str(), "-" | "") {
+            "空き".into()
+        } else {
+            label(&c.fields[shown.item], &id)
+        };
+        let title = &c.fields[c.slot_of(i)?.item].name;
+        Some(
+            col()
+                .gap_2()
+                .child(note(format!("{title}　入れ替え予定"), t.fg))
+                .when_some(c.items.get(&id), |d, pic| {
+                    d.child(
+                        img(fitted(pic, 52.))
+                            .size(px(52.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                })
+                .child(note(name, t.fg))
+                .when_some(
+                    shown.count.filter(|_| !matches!(id.as_str(), "-" | "")),
+                    |d, n| d.child(note(format!("{} 個", c.value(n)), t.dim)),
+                )
+                .child(note(
+                    "入れ替え予定の枠です。編集するには先に反映するか、入れ替えを戻してください",
+                    t.dim,
+                ))
+                .child(t.button("undo-one-slot", "1 件戻す", t.fg, cx, |e, _| {
+                    e.undo_swap(false)
+                })),
+        )
+    }
+
     pub(super) fn slot_detail(&self, c: &Console, i: usize, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.colors;
         let slot = c.slot_of(i)?;
         let others = [Some(slot.item), slot.count, slot.wear]
             .into_iter()
             .flatten()
-            .filter(|&j| j != i)
+            .filter(|&j| j != i && (j == slot.item || c.value(slot.item) != "-"))
             .collect::<Vec<_>>();
         let mut out = col().flex_none().gap_2().child(t.line());
         // Trading places without a mouse: pick this tile, then the other.
@@ -1914,7 +2112,7 @@ impl Editor {
         }
         for j in others {
             let f = &c.fields[j];
-            let Some((min, max)) = bounds(f) else {
+            let Some((min, max)) = slot_bounds(f, &c.changes, &c.limits) else {
                 out = out.child(
                     act(("slot-item", j), cx, move |e, _| e.pick_field(j))
                         .aria_label(tr(format!("{}　{}", f.name, label(f, c.value(j)))))
@@ -2134,7 +2332,7 @@ fn change_dot(t: Palette) -> Div {
 /// A count that fits a tile: up to 99,999 whole; past it cut to one
 /// decimal of 万 in Japanese, of K or M in the other languages, never
 /// rounded up (the tip has the whole count).
-fn short_count(n: i64) -> String {
+pub(crate) fn short_count(n: i64) -> String {
     let cut = |x: i64, unit: i64, mark: &str| {
         let tenths = x / (unit / 10);
         // A tenth only while the whole part is short, so it fits the tile.
@@ -2190,13 +2388,16 @@ fn exp_progress(level: i64, exp: Option<i64>, table: &[i64], top: i64) -> ExpPro
 }
 
 /// The most points one status takes, normal and extra together.
+fn status_cap(max: i64, now: i64, partner: Option<i64>, left: Option<i64>) -> i64 {
+    let cap = partner.map_or(max, |v| max.min(point_limit().saturating_sub(v)));
+    left.map_or(cap, |n| cap.min(now.saturating_add(n.max(0))))
+        .max(0)
+}
 fn point_limit() -> i64 {
     pal_edit::assets::baseline_int("MaxUseablePoint_SumStatusPointAndExStatusPoint_PerParameter")
 }
 
 impl Editor {
-    /// The game's emblem for the arena rank a point total reaches. The
-    /// chip beside it names the rank, so the picture carries no name.
     /// The arena rank the points reach, by the game's name, and the points
     /// to the next one.
     fn arena_rank(&self, points: &str) -> Option<String> {
@@ -2214,6 +2415,8 @@ impl Editor {
         })
     }
 
+    /// The game's emblem for the arena rank a point total reaches. The
+    /// chip beside it names the rank, so the picture carries no name.
     fn arena_emblem(&self, points: &str) -> Option<Arc<RenderImage>> {
         let points: i64 = points.trim().parse().ok()?;
         let ranks = &self.game.as_ref()?.settings.arena_ranks;
@@ -2224,8 +2427,40 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpProgress, exp_progress, short_count};
+    use super::{
+        Accept, Arc, ExpProgress, HashMap, HashSet, exp_progress, next_swap, short_count,
+        swap_label,
+    };
 
+    #[test]
+    fn raising_a_stat_uses_both_limits() {
+        assert_eq!(super::status_cap(50, 3, Some(2), Some(0)), 3);
+        assert_eq!(super::status_cap(50, 3, Some(2), Some(4)), 7);
+        assert_eq!(super::status_cap(50, 3, Some(46), Some(4)), 4);
+        assert_eq!(super::status_cap(50, 3, Some(50), None), 0);
+    }
+    #[test]
+    fn trades_cancel_without_losing_independent_changes() {
+        let a = ("bag".to_owned(), 0);
+        let b = ("bag".to_owned(), 1);
+        assert_eq!(swap_label("bag/0>bag/1"), "バッグ 01 ⇄ バッグ 02");
+        assert_eq!(next_swap("bag/1>bag/0 bag/2>bag/3", &a, &b), "bag/2>bag/3");
+        assert!(next_swap("bag/0>bag/2 bag/1>bag/2 bag/0>bag/2", &a, &b).is_empty());
+        let mut accept = Accept {
+            slots: HashMap::from([
+                (a.clone(), (None, "prize".into())),
+                (b.clone(), (Some(Arc::default()), "ore".into())),
+            ]),
+            spare: HashMap::new(),
+            reserved: HashSet::from([a.clone()]),
+            pinned: HashSet::from([a.clone()]),
+            withdraw: HashSet::new(),
+            edited: HashSet::new(),
+        };
+        assert_eq!(accept.rejection(&a, &b), None);
+        accept.edited.insert(b.clone());
+        assert!(accept.rejection(&a, &b).is_some());
+    }
     #[test]
     fn counts_fit_a_tile() {
         assert_eq!(short_count(99_999), "99999");

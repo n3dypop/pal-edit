@@ -85,7 +85,7 @@ impl Assets {
             !cases.is_empty(),
             "パートナースキルのアイコンの対応がありません"
         );
-        Ok(table
+        let mut icons: IconMap = table
             .rows
             .iter()
             .map(|(k, r)| {
@@ -94,7 +94,20 @@ impl Assets {
                 let name = cases.get(&id).map_or(FALLBACK, String::as_str);
                 (k.to_ascii_lowercase(), (format!("{FOLDER}/{name}"), square))
             })
-            .collect())
+            .collect();
+        // Resolve variants by the same Tribe field as the name and
+        // description. A species with no entry uses the game's default.
+        let monsters = self.data_table("DT_PalMonsterParameter")?;
+        let own = icons.clone();
+        for (id, row) in &monsters.rows {
+            let base = crate::dex::partner_species(id, row).to_ascii_lowercase();
+            icons.entry(id.to_ascii_lowercase()).or_insert_with(|| {
+                own.get(&base)
+                    .cloned()
+                    .unwrap_or_else(|| (format!("{FOLDER}/{FALLBACK}"), false))
+            });
+        }
+        Ok(icons)
     }
 
     /// Draws every partner badge once, so no page makes one later.
@@ -142,8 +155,12 @@ fn badge(raw: &RgbaImage, square: bool) -> RgbaImage {
         };
         (r - d + 0.5).clamp(0., 1.)
     };
-    let shape = if square { 0.4 } else { 0.435 } * S as f32;
-    let rim = if square { 0.46 } else { 0.49 } * S as f32;
+    let shape = if square { 0.31 } else { 0.435 } * S as f32;
+    let rim = if square {
+        0.49 / std::f32::consts::SQRT_2
+    } else {
+        0.49
+    } * S as f32;
     let mut out = RgbaImage::from_fn(S, S, |x, y| {
         // The frame: white at 8% between the shape and the rim.
         let frame = inside(x, y, rim) * (1. - inside(x, y, rim - 2.)) * 0.08;
@@ -191,4 +208,18 @@ fn white(image: &RgbaImage) -> RgbaImage {
             (f32::from(p[3]) * lum.clamp(0., 1.)).round() as u8,
         ])
     })
+}
+
+#[cfg(test)]
+#[test]
+fn diamond_has_four_complete_tips() {
+    let image = badge(&RgbaImage::new(8, 8), true);
+    for x in 0..128 {
+        for (i, j) in [(x, 0), (x, 127), (0, x), (127, x)] {
+            assert_eq!(image.get_pixel(i, j)[3], 0);
+        }
+    }
+    for (x, y) in [(64, 2), (64, 125), (2, 64), (125, 64)] {
+        assert!(image.get_pixel(x, y)[3] > 0);
+    }
 }

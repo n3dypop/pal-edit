@@ -40,11 +40,27 @@ use std::{
     sync::Arc,
 };
 
+pub type ItemLimits = BTreeMap<String, (u32, u32)>;
+
+pub fn item_limits(g: &Game) -> Result<ItemLimits> {
+    Ok(catalog::read(g)?
+        .into_iter()
+        .map(|(key, item)| (key, (item.limit(), item.durability)))
+        .collect())
+}
+
 /// Every item ID of the game's item table.
 pub(crate) fn item_ids(g: &Game) -> Result<Vec<String>> {
     Ok(catalog::read(g)?
         .into_values()
         .map(|item| item.id)
+        .collect())
+}
+
+pub(crate) fn item_order(g: &Game) -> Result<BTreeMap<String, (u8, u8, i32)>> {
+    Ok(catalog::read(g)?
+        .into_iter()
+        .map(|(key, item)| (key, item.order()))
         .collect())
 }
 
@@ -73,6 +89,7 @@ enum Kind {
     Chest,
 }
 struct Target {
+    category: Option<&'static str>,
     kind: Kind,
     key: String,
     label: String,
@@ -87,6 +104,63 @@ impl Target {
             Kind::Chest => "拠点倉庫",
         }
     }
+}
+
+fn shared_personal(w: &World, player: usize, id: Guid) -> bool {
+    w.profiles
+        .iter()
+        .enumerate()
+        .any(|(other, profile)| other != player && profile.bags.iter().any(|(_, bag)| *bag == id))
+}
+
+// A unique container map key can still be linked as both somebody's bag
+// and shared storage. Never expose the bag through its shared alias.
+fn exclude_shared_aliases(
+    targets: &mut HashMap<Guid, Target>,
+    profiles: &[super::roster::Profile],
+) {
+    for (_, id) in profiles.iter().flat_map(|p| &p.bags) {
+        if targets
+            .get(id)
+            .is_some_and(|t| matches!(t.kind, Kind::Chest | Kind::Guild))
+        {
+            targets.remove(id);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn another_players_bag_cannot_be_edited_as_shared_storage() {
+    let target = |kind| Target {
+        category: None,
+        kind,
+        key: String::new(),
+        label: String::new(),
+    };
+    let mut targets = HashMap::from([
+        ([1; 16], target(Kind::Backpack)),
+        ([2; 16], target(Kind::Chest)),
+        ([3; 16], target(Kind::Guild)),
+        ([4; 16], target(Kind::Chest)),
+    ]);
+    let profile = |bags| super::roster::Profile {
+        source: String::new(),
+        user: ZERO,
+        instance: ZERO,
+        party: ZERO,
+        storage: ZERO,
+        bags,
+    };
+    exclude_shared_aliases(
+        &mut targets,
+        &[
+            profile(vec![("バッグ", [1; 16])]),
+            profile(vec![("バッグ", [2; 16]), ("装備", [3; 16])]),
+        ],
+    );
+    assert_eq!(targets.len(), 2);
+    assert!(targets.contains_key(&[1; 16]) && targets.contains_key(&[4; 16]));
 }
 
 fn targets(
@@ -126,19 +200,20 @@ fn targets(
             "PlayerEquipArmorContainerId",
         ),
         (Kind::Loadout, "loadout", "装備", "WeaponLoadOutContainerId"),
-        (Kind::Food, "food", "餌袋", "FoodEquipContainerId"),
+        (Kind::Food, "food", "エサぶくろ", "FoodEquipContainerId"),
         (Kind::Drop, "drop", "一時枠", "DropSlotContainerId"),
     ] {
         if !inv.map.contains_key(name) {
             continue;
         }
         let id = inv.container(&p, name)?;
-        if id != ZERO {
+        if id != ZERO && !shared_personal(w, player, id) {
             ensure!(
                 targets
                     .insert(
                         id,
                         Target {
+                            category: None,
                             kind,
                             key: key.into(),
                             label: label.into()
@@ -179,6 +254,7 @@ fn targets(
                                 .insert(
                                     cid,
                                     Target {
+                                        category: None,
                                         kind: Kind::Guild,
                                         key: "guild".into(),
                                         label: "ギルド共有".into()
@@ -259,12 +335,21 @@ fn targets(
             }
             let ordinal = counts.entry(number).or_insert(0usize);
             *ordinal += 1;
-            let label = format!("拠点{number} {kind}{ordinal}");
+            let label = if crate::i18n::active() {
+                format!(
+                    "{} {} {ordinal}",
+                    crate::i18n::text(&format!("拠点{number}")),
+                    crate::i18n::text(kind)
+                )
+            } else {
+                format!("拠点{number} {kind}{ordinal}")
+            };
             ensure!(
                 targets
                     .insert(
                         id,
                         Target {
+                            category: Some(kind),
                             kind: Kind::Chest,
                             key: format!("chest-{number}-{ordinal}"),
                             label
@@ -416,6 +501,7 @@ impl Inventory {
             .get("worldSaveData", "StructProperty:PalWorldSaveData")?
             .fields(d)?;
         let mut selected = targets(w, player, updates, d, &fields)?;
+        exclude_shared_aliases(&mut selected, &w.profiles);
         let guild = w
             .index
             .routes
@@ -618,6 +704,22 @@ impl Inventory {
             && tail_valid(&d[rec.tail.clone()], item.class)
     }
 
+    fn equipment_version<'a>(
+        &self,
+        d: &'a [u8],
+        catalog: &Catalog,
+        class: Class,
+    ) -> Option<&'a [u8]> {
+        self.items.values().find_map(|v| {
+            if !tail_valid(&d[v.tail.clone()], class)
+                || catalog.get(&v.id.to_ascii_lowercase())?.class != class
+            {
+                return None;
+            }
+            Some(&d[v.version.as_ref()?.clone()])
+        })
+    }
+
     fn settings(
         &self,
         d: &[u8],
@@ -627,6 +729,16 @@ impl Inventory {
     ) -> Vec<Setting> {
         let mut out = Vec::new();
         let mut choices = HashMap::new();
+        let gear = self.equipment_version(d, catalog, Class::Gear).is_some();
+        let tool = self.equipment_version(d, catalog, Class::Tool).is_some();
+        let supported = |class| match class {
+            Class::Gear => gear,
+            Class::Tool => tool,
+            Class::Stack => true,
+            Class::Other => false,
+        };
+        let mut ordered: Vec<_> = catalog.values().collect();
+        ordered.sort_by_key(|i| (i.order(), i.label.as_str(), i.id.as_str()));
         for bag in self.bags.values() {
             let kind = bag.target.kind;
             if set_target.is_some_and(|key| key != bag.target.key) {
@@ -651,6 +763,7 @@ impl Inventory {
                 let mut push =
                     |suffix: &str, name: String, detail: String, value: String, control| {
                         out.push(Setting {
+                            category: bag.target.category.map(Arc::from),
                             section: bag.target.section().into(),
                             key: format!("{key}/{suffix}"),
                             name,
@@ -663,13 +776,16 @@ impl Inventory {
                 let item = catalog.get(&id.to_ascii_lowercase());
                 let display = item.map_or(id, |i| &i.label);
                 let count = slot.map_or(0, |s| s.count);
-                let locked = slot.is_some_and(|s| {
-                    item.is_none_or(|i| {
-                        !i.enabled(mode)
-                            || !self.valid(d, kind, s, i)
-                            || kind == Kind::Key && !unrestricted_key(&s.id)
+                let unavailable = !self.can_add(bag, index);
+                let locked = unavailable
+                    || slot.is_some_and(|s| {
+                        item.is_none_or(|i| {
+                            !i.enabled(mode)
+                                || !self.valid(d, kind, s, i)
+                                || kind == Kind::Key && !unrestricted_key(&s.id)
+                        })
                     })
-                }) || kind == Kind::Drop
+                    || kind == Kind::Drop
                     || (slot.is_none() && self.version.is_none());
                 let class = item.map_or(Class::Stack, |i| i.class);
                 let mut changed = false;
@@ -692,10 +808,12 @@ impl Inventory {
                         let mut options = Vec::new();
                         options.push((EMPTY.to_owned(), "空き枠（既存の品を削除）".to_owned()));
                         options.extend(
-                            catalog
-                                .values()
+                            ordered
+                                .iter()
+                                .copied()
                                 .filter(|i| {
                                     filter.accepts(i, mode)
+                                        && (class != Class::Stack || supported(i.class))
                                         && (!bag.restricted
                                             || bag
                                                 .slots
@@ -719,7 +837,7 @@ impl Inventory {
                                     "追加時は数量 1・耐久最大".into()
                                 }
                             } else {
-                                format!("{id}　{count} 個　変更時は数量 1・耐久最大")
+                                format!("{display}　{count} 個　変更時は数量 1・耐久最大")
                             },
                             item.map_or_else(|| EMPTY.into(), |i| i.id.clone()),
                             Control::Choice(list.clone()),
@@ -775,6 +893,19 @@ impl Inventory {
                 if !changed {
                     let detail = if super::egg::reserved(id) {
                         RESERVED_NOTE
+                    } else if unavailable
+                        && kind != Kind::Drop
+                        && slot
+                            .zip(item)
+                            .is_some_and(|(s, i)| i.enabled(mode) && self.valid(d, kind, s, i))
+                    {
+                        WITHDRAW_NOTE
+                    } else if item.is_some_and(|i| !i.enabled(mode) && i.enabled(Mode::Cheat)) {
+                        "Extended mode 専用"
+                    } else if slot.is_none()
+                        && (kind == Kind::Armor && !gear || kind == Kind::Loadout && !tool)
+                    {
+                        "同じ種類の装備形式を確認できません"
                     } else if locked {
                         "保護中・未確認の品または参照"
                     } else {
@@ -795,6 +926,20 @@ impl Inventory {
             }
         }
         if set_target.is_none() {
+            for (available, key, title) in [(tool, "tool", "武器"), (gear, "gear", "防具・装飾品")]
+            {
+                if !available {
+                    out.push(Setting {
+                        category: None,
+                        section: "診断".into(),
+                        key: format!("diagnosis/{key}"),
+                        name: title.into(),
+                        detail: "同じ種類の装備形式を確認できないため新規追加できません".into(),
+                        value: "保護".into(),
+                        control: Control::ReadOnly,
+                    });
+                }
+            }
             out.extend(self.swap_field());
         }
         out
@@ -803,6 +948,7 @@ impl Inventory {
 
 /// The note of a quest reward's read-only slot. The reward cannot be
 /// edited, but it may move within its own container.
+pub const WITHDRAW_NOTE: &str = "未解放の枠です。空き枠への移動のみ可能です";
 pub const RESERVED_NOTE: &str = "「星の終わり」の報酬・個別編集不可";
 
 pub(super) fn equipped_accessories(
@@ -831,10 +977,24 @@ pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<
     let inv = Inventory::read(w, player, &updates, &d)?;
     let catalog = catalog::read(g)?;
     let mut fields = inv.settings(&d, &catalog, mode, None);
+    for (i, (label, id)) in w.profiles[player].bags.iter().enumerate() {
+        if shared_personal(w, player, *id) {
+            fields.push(Setting {
+                category: None,
+                section: "診断".into(),
+                key: format!("diagnosis/owner/{i}"),
+                name: (*label).into(),
+                detail: "複数のプレイヤーが同じ個人用収納を参照しています".into(),
+                value: "保護".into(),
+                control: Control::ReadOnly,
+            });
+        }
+    }
     fields.extend(capacity::fields(&inv, &d, &catalog, mode));
     let unknown = unknown_items(&inv, &catalog);
     if !unknown.is_empty() {
         fields.push(Setting {
+            category: None,
             section: "診断".into(),
             key: "diagnosis/dynamic".into(),
             name: "アイテム表にない個別アイテム".into(),
@@ -1003,17 +1163,7 @@ impl Equipment {
         }
         if uid == ZERO {
             let version = inv
-                .items
-                .values()
-                .find_map(|v| {
-                    if !tail_valid(&d[v.tail.clone()], item.class)
-                        || catalog.get(&v.id.to_ascii_lowercase())?.class != item.class
-                    {
-                        return None;
-                    }
-                    let range = v.version.as_ref()?;
-                    Some(&d[range.clone()])
-                })
+                .equipment_version(d, catalog, item.class)
                 .context("同じ種類の装備形式を確認できません")?;
             self.new.extend(row(&data, version));
         } else {
@@ -1045,7 +1195,16 @@ impl Inventory {
         let mut checked = 0;
         for field in self.settings(d, catalog, mode, set_target) {
             if let Some(v) = changes.get(&field.key) {
-                field.check(v)?;
+                let limit = field.key.rsplit_once('/').and_then(|(slot, kind)| {
+                    let item =
+                        catalog.get(&changes.get(&format!("{slot}/item"))?.to_ascii_lowercase())?;
+                    match kind {
+                        "count" => Some(i64::from(item.limit())),
+                        "wear" => Some(i64::from(item.durability)),
+                        _ => None,
+                    }
+                });
+                field.check_with_limit(v, limit)?;
                 checked += 1;
             }
         }
@@ -1278,6 +1437,9 @@ pub(super) fn exchange(
                 .map_or((EMPTY, 0), |s| (s.id.as_str(), s.count))
         })
         .collect::<Vec<_>>();
+    let available = (0..bag.cap)
+        .map(|i| inv.can_add(bag, i))
+        .collect::<Vec<_>>();
     let before = slots.clone();
     for request in exchanges {
         for (taking, (id, qty)) in request
@@ -1320,7 +1482,11 @@ pub(super) fn exchange(
                 );
             }
             let mut left = *qty;
-            for slot in slots.iter_mut().filter(|s| s.0.eq_ignore_ascii_case(id)) {
+            for (_, slot) in slots
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, s)| available[*i] && s.0.eq_ignore_ascii_case(id))
+            {
                 if taking {
                     let amount = slot.1.min(left);
                     left -= amount;
@@ -1344,9 +1510,10 @@ pub(super) fn exchange(
                 left
             );
             if left > 0 {
-                let slot = slots
+                let (_, slot) = slots
                     .iter_mut()
-                    .find(|s| s.0 == EMPTY)
+                    .enumerate()
+                    .find(|(i, s)| available[*i] && s.0 == EMPTY)
                     .context("報酬を受け取るにはバッグに空きが必要です")?;
                 *slot = (&item.id, left);
             }
@@ -1388,6 +1555,20 @@ pub(super) fn apply(
     verify_and_write(w, player, updates, inv, after, checks, &catalog)
 }
 
+// Index two-byte prefixes once per operation. Match full GUIDs even
+// inside opaque modules, without scanning the level once per deletion.
+pub(super) fn no_references(removed: &HashSet<Guid>) -> impl Fn(&[u8]) -> bool + '_ {
+    let mut prefixes = vec![false; 1 << 16];
+    for uid in removed {
+        prefixes[u16::from_le_bytes([uid[0], uid[1]]) as usize] = true;
+    }
+    move |bytes| {
+        !bytes
+            .windows(16)
+            .any(|b| prefixes[u16::from_le_bytes([b[0], b[1]]) as usize] && removed.contains(b))
+    }
+}
+
 fn verify_and_write(
     w: &World,
     player: usize,
@@ -1411,7 +1592,7 @@ fn verify_and_write(
     }
     ensure!(
         checked.bags.keys().eq(inv.bags.keys()),
-        "収納先の再読込結果が一致しません"
+        "収納先の再読み込み結果が一致しません"
     );
     for test in &checks {
         test.check(&checked, &after)?;
@@ -1423,16 +1604,7 @@ fn verify_and_write(
         .collect::<HashSet<_>>();
     if !removed.is_empty() {
         // Unknown references in other structures must not become dangling IDs.
-        // Index two-byte prefixes so large, multi-slot edits scan each file once.
-        let mut prefixes = vec![false; 1 << 16];
-        for uid in &removed {
-            prefixes[u16::from_le_bytes([uid[0], uid[1]]) as usize] = true;
-        }
-        let clean = |bytes: &[u8]| {
-            !bytes
-                .windows(16)
-                .any(|b| prefixes[u16::from_le_bytes([b[0], b[1]]) as usize] && removed.contains(b))
-        };
+        let clean = no_references(&removed);
         ensure!(clean(&after), "削除対象を参照するワールド情報があります");
         let files = w.files.as_ref().context("ワールドがありません")?;
         let local = Path::new("LocalData.sav");

@@ -174,6 +174,7 @@ fn initial(q: &Quest) -> Vec<u8> {
     row
 }
 struct Journal<'a> {
+    titles: &'a [Quest],
     outer: Option<&'a Tag>,
     inner: Option<Tag>,
     active: HashMap<String, Active>,
@@ -184,6 +185,18 @@ struct Journal<'a> {
     count: usize,
 }
 impl<'a> Journal<'a> {
+    fn with_titles(mut self, quests: &'a [Quest]) -> Self {
+        self.titles = quests;
+        self
+    }
+
+    fn title(&self, id: &str) -> &str {
+        self.titles
+            .iter()
+            .find(|q| q.id.eq_ignore_ascii_case(id))
+            .map_or("関連する依頼", |q| q.title.as_str())
+    }
+
     fn read(d: &[u8], f: &'a Fields) -> Result<Self> {
         let done = NameList::read(d, f, COMPLETED)?;
         let mut active = HashMap::new();
@@ -210,6 +223,7 @@ impl<'a> Journal<'a> {
         Ok(Self {
             outer,
             inner,
+            titles: &[],
             count: active.len(),
             active,
             done,
@@ -321,8 +335,9 @@ fn prerequisites(
             journal.done.keys.contains(&key)
                 && !journal.active.contains_key(&key)
                 && !changes.contains_key(&format!("completed/{parent}")),
-            "{} には {parent} の完了が必要です",
-            q.title
+            "{} には「{}」の完了が必要です",
+            q.title,
+            journal.title(parent)
         );
     }
     if let Some((_, tower)) = q.prerequisite {
@@ -343,7 +358,7 @@ fn tower_proof(d: &[u8], f: &Fields, q: &Quest, tower: &str) -> Result<()> {
     ensure!(
         flags.contains(&format!("boss_battle_name_{tower}").to_ascii_lowercase())
             && wins.contains(&format!("{tower}_normal").to_ascii_lowercase()),
-        "{} には {tower} の通常討伐記録が必要です",
+        "{} には該当する塔の通常討伐記録が必要です",
         q.title
     );
     Ok(())
@@ -358,7 +373,7 @@ impl Form<'_> {
         world: &World,
         player: usize,
     ) -> Result<()> {
-        let mut journal = Journal::read(d, f)?;
+        let mut journal = Journal::read(d, f)?.with_titles(&self.rules.quests);
         if self.changes.keys().any(|key| {
             key.starts_with("stage/")
                 || key.starts_with("active/")
@@ -434,7 +449,7 @@ impl Form<'_> {
                     .parent
                     .as_deref()
                     .or(q.prerequisite.map(|v| v.0))
-                    .map(|v| format!("前提 {v} ・ "))
+                    .map(|v| format!("前提「{}」 ・ ", journal.title(v)))
                     .unwrap_or_default();
                 self.input(
                     QUEST,
@@ -484,7 +499,7 @@ impl Form<'_> {
                     QUEST,
                     &format!("stage/{name}"),
                     &q.title,
-                    &format!("{name}　条件形式が未確認または受注・完了が重複しています"),
+                    "条件形式が未確認または受注・完了が重複しています",
                     "保護",
                     Control::ReadOnly,
                 )?;
@@ -514,19 +529,18 @@ impl Form<'_> {
                         QUEST,
                         &key,
                         &q.title,
-                        &format!("{name}　後続クエストまたは特殊な進行を保護"),
+                        "後続クエストまたは特殊な進行を保護",
                         u8::from(completed),
                         Control::ReadOnly,
                     )?;
                     continue;
                 }
-                let next = self.flag(
-                    QUEST,
-                    &key,
-                    &q.title,
-                    &format!("{name}　完了記録のみ ・ 報酬なし ・  Extended mode 専用"),
-                    completed,
-                )?;
+                let next = self.input(
+                    QUEST,&key,&q.title, if completed {
+                        "完了記録のみ。解除するとゲーム内で再受注・報酬の再取得が可能になる場合があります。Extended mode 専用"
+                    } else {"完了記録のみ ・ 報酬なし ・ Extended mode 専用"},
+                    u8::from(completed), if self.cheat() {Control::Toggle} else {Control::ReadOnly},
+                )? == "1";
                 if completed != next {
                     ensure!(self.cheat(), "クエストの完了記録は Extended mode 専用です");
                     if next {
@@ -556,9 +570,30 @@ impl Form<'_> {
                 && !npc::delivery(name)
                 && !joined.blocked.contains(name)
                 && (name != joins::ZOE_RETURN || active.is_some());
-            if active.is_some() && available {
+            let blocked = if !completed && available {
+                if side && active.is_none() && !self.cheat() {
+                    Some("未受注のNPC依頼の追加は Extended mode 専用です".to_owned())
+                } else {
+                    prerequisites(d, f, &journal, q, self.changes)
+                        .err()
+                        .map(|e| e.to_string())
+                }
+            } else {
+                None
+            };
+            let available = available && blocked.is_none();
+            let can_advance = active.is_some_and(|a| a.flags.iter().all(|(_, v, _)| *v == 1));
+            if let Some(current) = active
+                && available
+            {
                 for (i, block) in q.blocks.iter().enumerate() {
-                    if name == npc::DRAGON && active.is_some_and(|a| i < a.block)
+                    if !self.cheat()
+                        && i != current.block
+                        && !(can_advance && i == current.block + 1)
+                        || joined.no_space.contains(name)
+                            && i == q.blocks.len() - 1
+                            && i != current.block
+                        || name == npc::DRAGON && i < current.block
                         || name == "Sub_BossCapture_Saya"
                             && (i > 1 || active.is_some_and(|a| a.block > 1))
                     {
@@ -595,8 +630,14 @@ impl Form<'_> {
             } else {
                 old.clone()
             };
-            let detail = if completed {
+            let detail = if let Some(reason) = &blocked {
+                reason.as_str()
+            } else if completed {
                 "完了済み。報酬の二重取得防止のため再受注不可"
+            } else if available && !self.cheat() && active.is_some() && !can_advance {
+                "Standard mode では現在の目的をすべて達成してから次の段階へ進めます"
+            } else if joined.no_space.contains(name) {
+                "加入会話へ進むにはボックスに 2 枠の空きが必要です"
             } else if q.npc.join.is_some() && active.is_some() {
                 "最終報告の条件と Extended mode での受取は「NPC加入」で確認できます"
             } else if !available {
@@ -617,14 +658,7 @@ impl Form<'_> {
                 "段階変更で目的をリセット。スキップは Extended mode 専用。報酬はゲーム内で受領"
             };
             let key = format!("stage/{name}");
-            let mut next = self.input(
-                QUEST,
-                &key,
-                &q.title,
-                &format!("{name}　{detail}"),
-                &value,
-                ctl,
-            )?;
+            let mut next = self.input(QUEST, &key, &q.title, detail, &value, ctl)?;
             if let Some(stage) = joined.get(name) {
                 let field = self.fields.last().context("段階を確認できません")?;
                 field.check(stage)?;
@@ -685,13 +719,18 @@ impl Form<'_> {
                         )?;
                         continue;
                     }
-                    let next = self.flag(
+                    let next = self.input(
                         QUEST,
                         &format!("active/{name}/{CAN}{i}"),
                         label,
                         &format!("{}　目的 {}　Extended mode 専用", q.title, i + 1),
-                        old,
-                    )?;
+                        u8::from(old),
+                        if self.cheat() {
+                            Control::Toggle
+                        } else {
+                            Control::ReadOnly
+                        },
+                    )? == "1";
                     if old != next {
                         ensure!(self.cheat(), "目的の達成状態は Extended mode 専用です");
                         prerequisites(d, f, &journal, q, self.changes)?;

@@ -4,14 +4,38 @@ use super::*;
 use pal_edit::save::ItemSetPlan;
 
 pub(super) struct Preview {
-    plan: ItemSetPlan,
+    pub(super) plan: ItemSetPlan,
     page: usize,
 }
 
+fn set_question(title: &str, shared: bool, reductions: usize) -> String {
+    let mut lines = vec![title.to_owned()];
+    if shared {
+        lines.push("ギルドで共有する収納先です。".into());
+    }
+    lines.push(format!(
+        "品目の置換または数量の減少がある枠は {reductions} 枠です。反映しますか？"
+    ));
+    lines.join("\n")
+}
 impl Preview {
     fn reductions(&self) -> usize {
         self.plan.rows.iter().filter(|r| r.3).count()
     }
+}
+
+fn destination(f: &Setting) -> Option<(&str, String)> {
+    let key = f.key.strip_prefix("inventory/")?.split_once('/')?.0;
+    if !matches!(key, "bag" | "guild" | "food") && !key.starts_with("chest-") {
+        return None;
+    }
+    let container = f
+        .name
+        .split_whitespace()
+        .take(if key.starts_with("chest-") { 2 } else { 1 })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((key, container))
 }
 
 impl Editor {
@@ -29,21 +53,55 @@ impl Editor {
         if c.picking || self.filter.naming {
             return None;
         }
-        let key = f.key.strip_prefix("inventory/")?.split_once('/')?.0;
-        if !matches!(key, "bag" | "guild" | "food") && !key.starts_with("chest-") {
+        let (_, container) = destination(f)?;
+        let t = self.colors;
+        let title = format!("{container}のプリセット");
+        let open = self.popup.is(PopupKind::Items);
+        let button = t
+            .labeled(
+                "open-item-sets",
+                Icon::Clipboard,
+                ("プリセット", title.clone()),
+                t.fg,
+                cx,
+                |e, _| e.open_popup(PopupKind::Items),
+            )
+            .popup_trigger(PopupKind::Items)
+            .aria_label(tr(title))
+            .aria_expanded(open)
+            .when(open, |d| d.bg(rgb(t.soft)))
+            .h(px(24.));
+        Some(
+            col().flex_none().gap_2().child(t.line()).child(
+                row()
+                    .gap_2()
+                    .child(bold(container, 13., t.fg).min_w_0().truncate())
+                    .child(gap())
+                    .child(button),
+            ),
+        )
+    }
+
+    pub(in crate::ui) fn item_destination(&self) -> Option<(&str, String)> {
+        let Panel::Settings(c) = &self.panel else {
+            return None;
+        };
+        if c.picking || self.filter.naming || c.item_preview.is_some() {
             return None;
         }
+        destination(c.fields.get(c.active?)?)
+    }
+
+    pub(in crate::ui) fn item_set_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Panel::Settings(c) = &self.panel else {
+            return None;
+        };
+        let (key, container) = self.item_destination()?;
         let t = self.colors;
-        let container = f
-            .name
-            .split_whitespace()
-            .take(if key.starts_with("chest-") { 2 } else { 1 })
-            .collect::<Vec<_>>()
-            .join(" ");
         let mut bar = row()
             .flex_none()
             .gap_1()
-            .child(bold(format!("{container}のプリセット"), 13., t.fg).truncate())
+            .child(bold(container, 13., t.fg).min_w_0().truncate())
             .child(gap());
         for (i, (icon, tip)) in [
             (Icon::Plus, "この収納先の中身をプリセットに登録"),
@@ -66,12 +124,18 @@ impl Editor {
             .as_ref()
             .map(|s| s.items.clone())
             .unwrap_or_default();
-        let mut list = col().flex_none().gap_1();
+        let mut list = col()
+            .id("item-set-list")
+            .flex_1()
+            .min_h_0()
+            .scroll_y(("item-set-list", key))
+            .pr_2()
+            .gap_1();
         for (n, set) in sets.iter().enumerate() {
             let name = skill_preset_ui::label(set, n);
             let mut tools = row().flex_none().gap_1();
             for (k, (icon, tip)) in [
-                (Icon::Download, "不足分を補充"),
+                (Icon::Recharge, "不足分を補充"),
                 (Icon::ArrowLeftArrowRight, "番号どおりに配置"),
                 (Icon::Trash, "削除"),
             ]
@@ -95,6 +159,7 @@ impl Editor {
             list = list.child(
                 row()
                     .id(("item-preset-row", n))
+                    .flex_none()
                     .gap_2()
                     .py(px(6.))
                     // A row of the section, divided by a rule rather than
@@ -118,7 +183,7 @@ impl Editor {
                 t.dim,
             ));
         }
-        Some(col().flex_none().gap_1().child(t.line()).child(bar).child(list)
+        Some(col().flex_1().min_h_0().gap_2().child(bar).child(list)
             .child(t.help("item-set-help","所持品プリセットの使い方","選択中の収納先にある一般品をプリセットに登録します。補充は品目ごとの不足分だけを足します。番号どおりに配置すると指定枠の中身を置き換えます。装備・タマゴ・保護中の品は対象外です。名前の変更はエディタ設定で行えます。",cx)))
     }
 
@@ -149,7 +214,7 @@ impl Editor {
     fn add_item_preset(&mut self, stacks: Vec<pal_edit::save::ItemStack>, omitted: usize) {
         let n = stacks.len();
         let mut known = false;
-        self.edit_presets(|store| {
+        if !self.edit_presets(|store| {
             if store.items.iter().any(|s| s.stacks == stacks) {
                 known = true;
                 return;
@@ -159,8 +224,7 @@ impl Editor {
                 game: pal_edit::gate::SUPPORTED_GAME.into(),
                 ..Default::default()
             });
-        });
-        if self.warning {
+        }) {
             return;
         }
         self.notice = if known {
@@ -222,6 +286,7 @@ impl Editor {
                 e.notice = "セットの差分を確認してから反映してください".into();
                 c.changes = plan.changes.clone();
                 c.item_preview = Some(Preview { plan, page: 0 });
+                e.close_popup();
             },
         );
     }
@@ -245,15 +310,10 @@ impl Editor {
         };
         let lost = preview.reductions();
         if (lost > 0 || preview.plan.shared)
-            && !confirm(&format!(
-                "{}\n{}品目の置換・数量減少が {} 枠あります。反映しますか？",
-                preview.plan.title,
-                if preview.plan.shared {
-                    "ギルドで共有する収納先です。\n"
-                } else {
-                    ""
-                },
-                lost
+            && !confirm(&set_question(
+                &preview.plan.title,
+                preview.plan.shared,
+                lost,
             ))
         {
             return;
@@ -262,7 +322,10 @@ impl Editor {
         c.changes.clear();
         let s = self.data.as_ref().unwrap();
         let dir = s.dir.clone();
-        let focus = (!s.world.pals.is_empty()).then_some(s.selected);
+        let focus = s.selection();
+        let player = s.player;
+        let mode = self.mode;
+        let view = self.player_view().unwrap();
         let g = self.game.clone().unwrap();
         self.run(
             cx,
@@ -279,15 +342,22 @@ impl Editor {
                         .collect::<Vec<_>>()
                         .into(),
                 };
-                Ok((
-                    Session::from_world(Some(&g), &dir, plan.finish(), false)?,
-                    entry,
-                ))
+                let next = Session::from_world(Some(&g), &dir, plan.finish(), false)?;
+                let page = view.reload(&next, &g, player, mode)?;
+                Ok((next, entry, page))
             },
-            move |e, (next, entry)| e.finish_action(next, focus, entry),
+            move |e, (next, entry, page)| {
+                e.finish_action(next, focus, entry);
+                e.resume_player(page);
+            },
         );
     }
-    pub(super) fn item_set_preview(&self, preview: &Preview, cx: &mut Context<Self>) -> Div {
+    pub(super) fn item_set_preview(
+        &self,
+        c: &Console,
+        preview: &Preview,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.colors;
         let plan = &preview.plan;
         let reductions = preview.reductions();
@@ -340,10 +410,27 @@ impl Editor {
             .min_h_0()
             .scroll_y(("items-preview", preview.page));
         for (slot, old, new, loss) in plan.rows.iter().skip(preview.page * CHUNK).take(CHUNK) {
+            let icons = plan.icons.get(slot);
+            let icon = |id: &String| {
+                c.item_picture(id).map(|pic| {
+                    img(fitted(pic, 32.))
+                        .size(px(32.))
+                        .object_fit(ObjectFit::Contain)
+                })
+            };
+            let warning = if *loss { "交換・減少" } else { "" };
             list = list.child(
                 row()
+                    .id(("preview-item", *slot as usize))
+                    .role(Role::Group)
+                    .aria_label(tr(format!("{slot} 番　{warning}　{old} から {new}")))
                     .flex_none()
                     .gap_3()
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .when(*loss, |d| d.child(Icon::Warning.view(16., t.gold))),
+                    )
                     .py_3()
                     .border_b_1()
                     .border_color(rgb(t.line))
@@ -356,11 +443,21 @@ impl Editor {
                         .w(px(56.)),
                     )
                     .child(
+                        div()
+                            .size(px(32.))
+                            .children(icons.and_then(|(old, _)| old.as_ref()).and_then(icon)),
+                    )
+                    .child(
                         note(old.clone(), if *loss { t.gold } else { t.dim })
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(Icon::ChevronRight.view(16., t.dim))
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .children(icons.and_then(|(_, new)| icon(new))),
+                    )
                     .child(note(new.clone(), t.fg).flex_1().min_w_0()),
             );
         }
@@ -396,5 +493,22 @@ impl Editor {
                         e.accept_item_set(cx)
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_warning_is_separate_from_slot_count() {
+        for n in [0, 1, 12] {
+            let local = super::set_question("Bag", false, n);
+            let shared = super::set_question("Bag", true, n);
+            assert_eq!(local.lines().count(), 2);
+            assert_eq!(shared.lines().count(), 3);
+            assert_eq!(shared.lines().last(), local.lines().last());
+            assert!(local.contains(&format!(" {n} ")));
+            assert!(shared.contains("ギルド"));
+            assert!(!local.contains("ギルド"));
+        }
     }
 }

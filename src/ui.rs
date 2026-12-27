@@ -1,14 +1,19 @@
 use super::*;
+use crate::typography::font_px;
 use pal_edit::assets::PalIcon;
 #[path = "change_ui.rs"]
 mod change_ui;
 #[path = "history_ui.rs"]
 mod history_ui;
 #[path = "keys_ui.rs"]
-mod keys_ui;
+pub(crate) mod keys_ui;
 use keys_ui::{Checked, Follow, Press, Region};
 #[path = "label_ui.rs"]
 mod label_ui;
+#[path = "popup_ui.rs"]
+mod popup_ui;
+use popup_ui::PopupTrigger;
+pub(crate) use popup_ui::{Popup, PopupKind};
 #[path = "pal_mark_ui.rs"]
 mod pal_mark_ui;
 #[path = "skill_drag_ui.rs"]
@@ -21,6 +26,16 @@ mod restore_ui;
 #[path = "review_ui.rs"]
 pub(crate) mod review_ui;
 pub(super) use card_menu_ui::CardMenu;
+#[path = "header_ui.rs"]
+mod header_ui;
+use header_ui::FileAction;
+pub(super) use header_ui::{FileMenu, HeaderLights};
+#[path = "footer_ui.rs"]
+mod footer_ui;
+#[path = "lighting.rs"]
+mod lighting;
+pub(super) use footer_ui::FooterLights;
+pub(crate) use lighting::{Cue, Effects};
 #[path = "sheet_ui.rs"]
 mod sheet_ui;
 #[path = "skill_ui.rs"]
@@ -29,6 +44,10 @@ mod skill_ui;
 mod slider_ui;
 pub(super) use skill_ui::SkillImages;
 use skill_ui::{ELEMENT_BUTTON, ELEMENT_INLINE, ELEMENT_ROW, PLATE_INK, Rim, SkillHint};
+#[path = "interaction.rs"]
+mod interaction;
+pub(crate) use interaction::Interaction;
+use interaction::PalTarget;
 #[path = "compare_ui.rs"]
 mod compare_ui;
 #[path = "glass.rs"]
@@ -87,6 +106,9 @@ mod habitat_ui;
 #[path = "place_card_ui.rs"]
 mod place_card_ui;
 pub(crate) use habitat_ui::HabitatArt;
+#[path = "studio_ui.rs"]
+mod studio_ui;
+pub(crate) use studio_ui::Studio;
 #[path = "roster_ui.rs"]
 mod roster_ui;
 pub(super) use duplicate_ui::Draft;
@@ -147,7 +169,7 @@ fn dot(c: u32) -> Div {
 fn mono(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
     txt(s, size, color).font_family("Geist Mono")
 }
-fn sans() -> Font {
+pub(crate) fn sans() -> Font {
     let mut f = font("Geist");
     f.fallbacks = Some(FontFallbacks::from_fonts(vec![
         "Yu Gothic UI".into(),
@@ -164,25 +186,61 @@ fn col() -> Div {
 /// Text in the editor's language: the Japanese source, or its translation.
 pub(crate) fn tr(s: impl Into<SharedString>) -> SharedString {
     let s = s.into();
-    match pal_edit::i18n::tr(&s) {
+    let shown: SharedString = match pal_edit::i18n::tr(&s) {
         Some(t) => t.into(),
         None => s,
+    };
+    if shown.contains(['〜', '～']) {
+        let mut out = String::with_capacity(shown.len());
+        let mut chars = shown.chars().peekable();
+        let mut after_number = false;
+        while let Some(c) = chars.next() {
+            out.push(
+                if after_number
+                    && matches!(c, '〜' | '～')
+                    && chars.peek().is_some_and(|ch| {
+                        ch.is_ascii_digit() || matches!(ch, '★' | '+' | '−' | '-')
+                    })
+                {
+                    '–'
+                } else {
+                    c
+                },
+            );
+            after_number = c.is_ascii_digit() || c == '%';
+        }
+        out.into()
+    } else {
+        shown
     }
 }
 fn txt(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
-    div()
-        .text_size(px(size))
+    verbatim(tr(s), size, color)
+}
+
+/// Player-entered text is data, even when it matches a translated command.
+fn verbatim(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    let s = s.into();
+    // Small Latin captions and numeric badges can be narrower than CJK glyphs.
+    let size = if size < 12.
+        && s.chars().any(
+            |c| matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{ff66}'..='\u{ff9f}'),
+        ) {
+        12.
+    } else {
+        size
+    };
+    crate::typography::block(s)
+        .text_size(font_px(size))
         .line_height(px(size + 7.))
         .text_color(rgb(color))
         .whitespace_nowrap()
-        .child(tr(s))
 }
 fn note(s: impl Into<SharedString>, color: u32) -> Div {
-    div()
-        .text_size(px(13.))
+    crate::typography::block(tr(s))
+        .text_size(font_px(13.))
         .line_height(px(21.))
         .text_color(rgb(color))
-        .child(tr(s))
         .flex_none()
 }
 fn bold(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
@@ -199,9 +257,37 @@ fn heading_line(t: Palette, title: &str) -> Div {
         .child(div().flex_1().h(px(1.)).bg(rgb(t.line)))
 }
 
-/// A resampled picture by its source's address and side, with the source
-/// held so that address is not reused.
-type Fitted = std::collections::HashMap<(usize, u32), [Arc<RenderImage>; 2]>;
+/// Two generations avoid a full cold cache at the size limit. A weak
+/// reference reserves the key without keeping the full-size master alive.
+type ImageKey = (usize, u32);
+type ImageSet =
+    std::collections::HashMap<ImageKey, (std::sync::Weak<RenderImage>, Arc<RenderImage>)>;
+#[derive(Default)]
+struct Fitted {
+    recent: ImageSet,
+    previous: ImageSet,
+}
+impl Fitted {
+    fn get(&mut self, key: ImageKey) -> Option<Arc<RenderImage>> {
+        if let Some((_, image)) = self.recent.get(&key) {
+            return Some(image.clone());
+        }
+        let (source, image) = self.previous.remove(&key)?;
+        self.insert(key, source, image.clone());
+        Some(image)
+    }
+    fn insert(
+        &mut self,
+        key: ImageKey,
+        source: std::sync::Weak<RenderImage>,
+        image: Arc<RenderImage>,
+    ) {
+        if self.recent.len() >= 2048 {
+            self.previous = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key, (source, image));
+    }
+}
 
 thread_local! {
     /// Device pixels per logical pixel in the frame being built.
@@ -223,7 +309,7 @@ pub(super) fn fitted(source: &Arc<RenderImage>, size: f32) -> Arc<RenderImage> {
         return source.clone();
     }
     let key = (Arc::as_ptr(source) as usize, side);
-    if let Some(image) = FITTED.with(|m| m.borrow().get(&key).map(|[_, i]| i.clone())) {
+    if let Some(image) = FITTED.with(|m| m.borrow_mut().get(key)) {
         return image;
     }
     let Some(pixels) = source
@@ -237,17 +323,59 @@ pub(super) fn fitted(source: &Arc<RenderImage>, size: f32) -> Arc<RenderImage> {
         pal_edit::assets::icon_art::fit(&pixels, side),
     )]));
     FITTED.with(|m| {
-        let mut map = m.borrow_mut();
-        if map.len() > 4096 {
-            map.clear();
-        }
-        map.insert(key, [source.clone(), made.clone()]);
+        m.borrow_mut()
+            .insert(key, Arc::downgrade(source), made.clone());
     });
     made
 }
 
+enum SkillKey {
+    Other,
+    Boundary,
+    Swap(usize, keys_ui::Step),
+}
+
+fn skill_key(key: &str, row: usize, count: usize) -> SkillKey {
+    match key {
+        "up" | "left" if row > 0 => SkillKey::Swap(row, keys_ui::Step::Up),
+        "down" | "right" if row + 1 < count => SkillKey::Swap(row + 1, keys_ui::Step::Down),
+        "up" | "left" | "down" | "right" => SkillKey::Boundary,
+        _ => SkillKey::Other,
+    }
+}
+
+#[::core::prelude::v1::test]
+fn skill_arrows_at_the_edge_never_fall_through_to_roster_history() {
+    for key in ["left", "up"] {
+        assert!(matches!(skill_key(key, 0, 2), SkillKey::Boundary));
+        assert!(matches!(skill_key(key, 0, 1), SkillKey::Boundary));
+        assert!(matches!(
+            skill_key(key, 1, 2),
+            SkillKey::Swap(1, keys_ui::Step::Up)
+        ));
+    }
+    for key in ["right", "down"] {
+        assert!(matches!(skill_key(key, 1, 2), SkillKey::Boundary));
+        assert!(matches!(skill_key(key, 0, 1), SkillKey::Boundary));
+        assert!(matches!(
+            skill_key(key, 0, 2),
+            SkillKey::Swap(1, keys_ui::Step::Down)
+        ));
+    }
+    assert!(matches!(skill_key("escape", 0, 2), SkillKey::Other));
+}
+
 fn gap() -> Div {
     div().flex_1()
+}
+// Save fields use HP first. Show attack and defense before HP throughout the editor.
+const TALENTS: [(usize, &str); 3] = [(1, "攻撃"), (2, "防御"), (0, "HP")];
+fn mode_name(cheat: bool) -> &'static str {
+    if cheat {
+        "Extended mode"
+    } else {
+        "Standard mode"
+    }
 }
 fn place(loc: Location) -> String {
     match loc {
@@ -328,9 +456,9 @@ impl Editor {
         );
         self.run(
             cx,
-            "読込時と現在の個体を照合しています…",
+            "読み込み時と現在の個体を照合しています…",
             move || game.export_audit(&path, &initial, &world.pals, &edits),
-            |e, ()| e.notice = "全個体の判定と読込時からの差分を JSON に保存しました".into(),
+            |e, ()| e.notice = "全個体の判定と読み込み時からの差分を JSON に保存しました".into(),
         );
     }
 }
@@ -374,6 +502,15 @@ fn focus_card(item: Stateful<Div>, card: Option<AnyView>) -> Div {
             .with_priority(2),
         )
     })
+}
+
+fn header_group(id: &'static str, label: &'static str) -> Stateful<Div> {
+    row()
+        .id(id)
+        .flex_none()
+        .gap_1()
+        .role(Role::Group)
+        .aria_label(tr(label))
 }
 
 /// The buttons the main top bar shows; see `Editor::top_bar`.
@@ -473,7 +610,7 @@ impl Palette {
         id: impl Into<ElementId>,
         (label, count): (String, usize),
         on: bool,
-        lead: Option<Img>,
+        lead: Option<AnyElement>,
         cx: &mut Context<Editor>,
         f: impl Fn(&mut Editor, &mut Context<Editor>) + 'static,
     ) -> Stateful<Div> {
@@ -528,18 +665,21 @@ impl Palette {
             "一覧に戻る",
             self.fg,
             cx,
-            |e, _| {
-                e.panel = Panel::Roster;
-                e.filter.clear()
-            },
+            Editor::back_to_roster,
         )
     }
 }
 
 impl Editor {
-    fn top(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn back_to_roster(&mut self, _: &mut Context<Self>) {
+        self.panel = Panel::Roster;
+        self.filter.clear();
+    }
+
+    fn top(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        self.header_lights
+            .observe(self.active_header_icon(), self.animate);
         let t = self.colors;
-        let cheat = self.mode == Mode::Cheat;
         let mut top = row()
             .w_full()
             .h(px(54.))
@@ -549,7 +689,7 @@ impl Editor {
             .bg(rgb(t.surface))
             .border_b_1()
             .border_color(rgb(t.line))
-            .children(self.app_icon(32.))
+            .child(self.header_logo())
             .child(bold("Pal Edit", 20., t.fg).flex_none());
         if let Some(s) = &self.data {
             if f32::from(window.viewport_size().width) >= 870. {
@@ -565,15 +705,40 @@ impl Editor {
                 );
             }
             if s.world.modded {
-                top = top.child(t.badge("MOD", t.gold));
+                top = top.child(self.mod_badge(cx));
             }
         }
-        top = top.child(gap());
+        // Keep the trailing navigation at a fixed distance from the window
+        // edge, independent of the title, pending count and page actions.
+        let mut top = self.page_actions(top.child(gap()), cx);
+        if self.has_workspace() {
+            if !matches!(self.panel, Panel::Studio) {
+                // Separate actions on this save from navigation and app tools.
+                top = top.child(t.rule(10., 10.));
+            }
+            top = top.child(self.workspace_tools(cx));
+        }
+        top
+    }
+
+    fn page_actions(&self, top: Div, cx: &mut Context<Self>) -> Div {
+        let t = self.colors;
+        let cheat = self.mode == Mode::Cheat;
+        if matches!(self.panel, Panel::Studio) {
+            return top;
+        }
         if matches!(self.panel, Panel::Compare(_)) {
-            return top.child(t.back(cx));
+            return top.child(self.header_tool(
+                "back",
+                Icon::ArrowLeft,
+                "一覧に戻る",
+                t.fg,
+                cx,
+                Self::back_to_roster,
+            ));
         }
         if matches!(self.panel, Panel::Transform(_)) {
-            return top.child(t.tool(
+            return top.child(self.header_tool(
                 "leave-transform",
                 Icon::ArrowLeft,
                 "一覧に戻る",
@@ -583,7 +748,7 @@ impl Editor {
             ));
         }
         if matches!(self.panel, Panel::Parents(_)) {
-            return top.child(t.tool(
+            return top.child(self.header_tool(
                 "parents-close",
                 Icon::ArrowLeft,
                 "戻る",
@@ -593,34 +758,19 @@ impl Editor {
             ));
         }
         if matches!(self.panel, Panel::Create(_)) {
-            return top
-                .child(t.badge(
-                    if cheat {
-                        "Extended mode"
-                    } else {
-                        "Standard mode"
-                    },
-                    if cheat { t.gold } else { t.dim },
-                ))
-                .child(t.tool(
-                    "close-create",
-                    Icon::Close,
-                    "キャンセル",
-                    t.dim,
-                    cx,
-                    |e, _| {
-                        e.filter.clear();
-                        e.panel = Panel::Roster;
-                        e.warning = false;
-                        e.notice = "個体生成を閉じました".into();
-                    },
-                ));
-        }
-        if matches!(self.panel, Panel::Dex(_)) {
-            return self.dex_top(top, cx);
+            return top.child(self.header_tool(
+                "close-create",
+                Icon::Close,
+                "キャンセル",
+                t.dim,
+                cx,
+                |e, _| {
+                    e.go_back();
+                },
+            ));
         }
         if matches!(self.panel, Panel::Shops(_)) {
-            return top.child(t.tool(
+            return top.child(self.header_tool(
                 "leave-shop",
                 Icon::ArrowLeft,
                 "パル一覧に戻る",
@@ -633,8 +783,11 @@ impl Editor {
             ));
         }
         if matches!(&self.panel, Panel::Preferences(_)) {
+            if self.busy {
+                return top.child(txt("処理中…", 13., t.dim));
+            }
             return top
-                .child(t.tool(
+                .child(self.header_tool(
                     "preferences-cancel",
                     Icon::Close,
                     "キャンセル",
@@ -647,10 +800,10 @@ impl Editor {
                 }));
         }
         if matches!(&self.panel, Panel::Backups(_)) {
-            return top.child(t.tool(
+            return top.child(self.header_tool(
                 "close-backups",
                 Icon::ArrowLeft,
-                if self.data.is_some() {
+                if self.data.is_some() && self.file_origin().is_none() {
                     "パル一覧に戻る"
                 } else {
                     "戻る"
@@ -658,263 +811,94 @@ impl Editor {
                 t.fg,
                 cx,
                 |e, _| {
-                    e.panel = Panel::Roster;
+                    if !e.return_from_file_page() {
+                        e.panel = Panel::Roster;
+                    }
                     e.notice = "バックアップ画面を閉じました".into();
                     e.warning = false;
                 },
             ));
         }
-        if let Panel::Settings(c) = &self.panel {
-            return top
-                .child(t.badge(
-                    if self.mode == Mode::Cheat {
-                        "Extended mode"
-                    } else {
-                        "Standard mode"
-                    },
-                    if self.mode == Mode::Cheat {
-                        t.gold
-                    } else {
-                        t.dim
-                    },
-                ))
-                .child(t.tool(
-                    "close-settings",
-                    Icon::ArrowLeft,
-                    "パル一覧に戻る",
-                    t.fg,
-                    cx,
-                    |e, _| e.close_settings(),
-                ))
-                .child(
-                    t.tool(
-                        "apply-settings",
-                        Icon::Check,
-                        format!("検査して反映  {}", c.changes.len()),
-                        t.surface,
-                        cx,
-                        |e, cx| e.apply_settings(cx),
-                    )
-                    .w_auto()
-                    .gap_1()
-                    .px_2()
-                    .child(mono(c.changes.len().to_string(), 12., t.surface))
-                    .bg(rgb(t.fg)),
-                );
-        }
         let bar = self.top_bar();
-        // Groups in the order of the work: look up and change, the files
-        // (open, backups), review and save, then the editor itself (its
-        // mode and settings) at the far end, as settings usually sit. Each
-        // group is named for a screen reader; the arrow keys run along the
-        // whole bar.
-        let group = |id: &'static str, label: &'static str| {
-            row()
-                .id(id)
-                .flex_none()
-                .gap_1()
-                .role(Role::Group)
-                .aria_label(tr(label))
-        };
         let mut groups: Vec<Stateful<Div>> = Vec::new();
-        let dex_tool = |cx: &mut Context<Self>| {
-            t.tool(
-                "dex",
-                Icon::Paldex,
-                "ゲーム図鑑　パル・アイテム・スキル・全データ表（Ctrl+G）",
-                t.fg,
-                cx,
-                |e, cx| e.open_dex(cx),
-            )
-            .aria_keyshortcuts("Control+G")
-        };
-        if bar.edit {
-            // The guide sits right after the world, the screens it explains.
-            let mut edit = group("top-edit", "パルと世界")
-                .child(
-                    t.tool(
-                        "create",
-                        Icon::Plus,
-                        "個体を生成（Ctrl+N）",
+        let pending = self.pending_console();
+        let guide = matches!(self.panel, Panel::Dex(_));
+        if guide {
+            if let Some(actions) = self.dex_header(header_group("dex-tools", "ゲーム図鑑"), cx)
+            {
+                groups.push(actions);
+            }
+        } else if let Panel::Settings(c) = &self.panel
+            && pending.is_some()
+        {
+            groups.push(
+                header_group("world-edit", "プレイヤー・世界")
+                    .child(self.header_tool(
+                        "close-settings",
+                        Icon::ArrowLeft,
+                        "パル一覧に戻る",
                         t.fg,
                         cx,
-                        |e, cx| e.open_create(cx),
-                    )
-                    .aria_keyshortcuts("Control+N"),
-                )
-                .child(t.tool(
-                    "restore-all",
-                    Icon::Heal,
-                    if cheat {
-                        "全個体を回復（HP・満腹度・SAN）"
-                    } else {
-                        "全個体を回復（満腹度・SAN）"
-                    },
-                    t.fg,
-                    cx,
-                    |e, cx| e.restore(None, cx),
-                ))
-                .child(t.tool(
-                    "settings",
-                    Icon::Globe,
-                    "プレイヤー・世界",
-                    t.fg,
-                    cx,
-                    |e, cx| e.open_settings(cx),
-                ));
-            if bar.dex {
-                edit = edit.child(dex_tool(cx));
-            }
-            groups.push(edit);
-        } else if bar.dex {
-            groups.push(group("top-look", "調べる").child(dex_tool(cx)));
-        }
-        let mut files = group("top-files", "ファイル");
-        if self.data.is_some() {
-            files = files.child(
-                t.tool(
-                    "load",
-                    Icon::Folder,
-                    "セーブを開く（Ctrl+O）",
-                    t.fg,
-                    cx,
-                    pick_save,
-                )
-                .aria_keyshortcuts("Control+O"),
+                        |e, _| e.close_settings(),
+                    ))
+                    .child(
+                        self.header_tool(
+                            "apply-settings",
+                            Icon::Check,
+                            format!("検査して反映  {}", c.apply_count()),
+                            t.surface,
+                            cx,
+                            |e, cx| e.apply_settings(cx),
+                        )
+                        .bg(rgb(t.fg)),
+                    ),
             );
         }
-        groups.push(files.child(t.tool(
-            "backups",
-            Icon::Archive,
-            "バックアップと復元",
-            t.fg,
-            cx,
-            |e, cx| e.open_backups(cx),
-        )));
-        let mut save_group = group("top-save", "変更と保存");
-        let mut saving = false;
-        // Its first cell is a text badge, at its box edge, where the other
-        // groups end on icons inside their buttons' 6 px padding.
-        let mut editor = group("top-editor", "エディタ").pl(px(6.));
-        if let Some(s) = &self.data {
-            if bar.review {
-                saving = true;
-                let total = s.edits.len() + s.journal.len();
-                editor = editor.child(t.badge(
-                    if cheat {
-                        "Extended mode"
-                    } else {
-                        "Standard mode"
-                    },
-                    if cheat { t.gold } else { t.dim },
-                ));
-                save_group = save_group.child(
-                    t.tool(
-                        "changes",
-                        Icon::List,
-                        format!("変更の確認・取り消し　{total} 件（Ctrl+E）"),
+        if self.data.is_some() || guide {
+            groups.push(self.save_controls(&bar, cx));
+        } else {
+            let mut start = header_group("top-files", "セーブデータ").child(self.header_tool(
+                "backups",
+                Icon::Archive,
+                "バックアップと復元",
+                t.fg,
+                cx,
+                |e, cx| e.open_backups(cx),
+            ));
+            if bar.dex {
+                start = start.child(
+                    self.header_tool(
+                        "dex",
+                        Icon::Paldex,
+                        "ゲーム図鑑　パル・アイテム・スキル・全データ表（Ctrl+G）",
                         t.fg,
                         cx,
-                        |e, _| e.panel = Panel::Summary,
+                        |e, cx| e.open_dex(cx),
                     )
-                    .aria_keyshortcuts("Control+E")
-                    .w_auto()
-                    .px_2()
-                    .gap_1()
-                    .child(mono(total.to_string(), 12., t.fg)),
+                    .aria_keyshortcuts("Control+G"),
                 );
-                let enabled = bar.save;
-                let ink = if enabled { t.surface } else { t.disabled };
-                // Both saves in the same 32 px box with a 1 px edge; the
-                // filled one is the primary action.
-                let save = row()
-                    .h(px(32.))
-                    .w(px(32.))
-                    .justify_center()
-                    .rounded(px(6.))
-                    .flex_none()
-                    .border_1()
-                    .border_color(rgb(if enabled { t.fg } else { t.soft }))
-                    .bg(rgb(if enabled { t.fg } else { t.soft }))
-                    .child(Icon::Download.view(18., ink));
-                let save_as = row()
-                    .h(px(32.))
-                    .w(px(32.))
-                    .justify_center()
-                    .rounded(px(6.))
-                    .flex_none()
-                    .border_1()
-                    .border_color(rgb(if enabled { t.line } else { t.soft }))
-                    .child(Icon::SaveAs.view(18., if enabled { t.fg } else { t.disabled }));
-                save_group = if enabled {
-                    save_group
-                        .child(
-                            save.id("save")
-                                .press("save", cx)
-                                .hint(t, "上書き保存・保存前に自動バックアップ（Ctrl+S）")
-                                .aria_keyshortcuts("Control+S")
-                                .cursor_pointer()
-                                .hover(move |d| {
-                                    d.bg(rgb(t.primary_hover))
-                                        .border_color(rgb(t.primary_hover))
-                                })
-                                .on_click(cx.listener(|e, _, _, cx| {
-                                    if !e.busy {
-                                        e.save(cx);
-                                        cx.notify()
-                                    }
-                                })),
-                        )
-                        .child(
-                            save_as
-                                .id("save-as")
-                                .press("save-as", cx)
-                                .hint(t, "別名で保存・新しいフォルダに書き出し（Ctrl+Shift+S）")
-                                .aria_keyshortcuts("Control+Shift+S")
-                                .cursor_pointer()
-                                .hover(move |d| d.bg(rgb(t.hover)))
-                                .on_click(cx.listener(|e, _, _, cx| {
-                                    if !e.busy {
-                                        e.save_as(cx);
-                                        cx.notify()
-                                    }
-                                })),
-                        )
-                } else {
-                    save_group
-                        .child(
-                            save.id("save")
-                                .cursor_not_allowed()
-                                .hint(t, "上書き保存　変更なし"),
-                        )
-                        .child(
-                            save_as
-                                .id("save-as")
-                                .cursor_not_allowed()
-                                .hint(t, "別名で保存　変更なし"),
-                        )
-                };
-            } else {
-                editor = editor.child(t.badge("読み取り専用", t.gold));
             }
-        } else {
-            // Before a world is open the language sits at the top right.
-            groups.push(group("top-language", "言語").child(self.language_menu(
-                "language-first",
-                &self.language,
-                cx,
-                |e, code, cx| e.switch_language(code, cx),
-            )));
-            editor = editor.child(if cheat {
-                t.badge("Extended mode", t.gold)
-            } else {
-                mono("LOCAL EDITOR", 11., t.dim)
-            });
+            groups.push(start);
         }
-        if saving {
-            groups.push(save_group);
+        if self.data.is_none() {
+            groups.push(
+                header_group("top-language", "言語").child(self.language_menu(
+                    "language-first",
+                    &self.language,
+                    cx,
+                    |e, code, cx| e.switch_language(code, cx),
+                )),
+            );
         }
-        groups.push(editor.child(self.preference_button(cx)));
+        if !self.has_workspace() {
+            groups.push(
+                header_group("top-editor", "エディタ")
+                    .when(self.data.is_none() && !cheat, |g| {
+                        g.child(mono("LOCAL EDITOR", 11., t.dim))
+                    })
+                    .child(self.preference_button(cx)),
+            );
+        }
         let mut tools = row()
             .id("toolbar")
             .flex_none()
@@ -930,11 +914,36 @@ impl Editor {
         top.child(tools)
     }
 
+    // A guide opened through a field link can cover a draft or item preview.
+    fn pending_console(&self) -> Option<&Console> {
+        let panel = match &self.panel {
+            Panel::Dex(p) => p.origin()?,
+            other => other,
+        };
+        match panel {
+            Panel::Settings(c) if self.filter.naming || c.has_unapplied_input() => Some(c),
+            _ => None,
+        }
+    }
+
+    fn review_changes(&mut self, cx: &mut Context<Self>) {
+        if self.pending_console().is_some() {
+            if matches!(self.panel, Panel::Dex(_)) {
+                self.close_dex();
+            }
+            self.review_pending_fields();
+            return;
+        }
+        self.enter_file_page(cx);
+        self.panel = Panel::Summary;
+    }
+
     /// The main top bar is up: not one of the screens with a bar of their own.
     pub(super) fn standard_top(&self) -> bool {
         !matches!(
             self.panel,
-            Panel::Compare(_)
+            Panel::Studio
+                | Panel::Compare(_)
                 | Panel::Transform(_)
                 | Panel::Parents(_)
                 | Panel::Create(_)
@@ -967,32 +976,136 @@ impl Editor {
         }
     }
 
+    fn go_back(&mut self) -> bool {
+        if self.language_open.take().is_some() {
+            return true;
+        }
+        if self.preset_rename.take().is_some() {
+            self.filter.clear();
+            return true;
+        }
+        if self.return_from_file_page() {
+            return true;
+        }
+        match &self.panel {
+            Panel::Studio => self.studio_back(),
+            Panel::Roster => return self.preset_view.take().is_some(),
+            Panel::Preferences(_) => self.close_preferences(),
+            Panel::Settings(_) => self.close_settings(),
+            Panel::Parents(_) => self.close_parents(),
+            Panel::Transform(_) => self.close_transform(),
+            Panel::Dex(_) => self.dex_back(),
+            Panel::Impact(..) => self.panel = Panel::Summary,
+            Panel::Review if self.resolve.take().is_some() => (),
+            _ => {
+                if matches!(
+                    self.panel,
+                    Panel::Create(_) | Panel::Backups(_) | Panel::Shops(_)
+                ) {
+                    self.warning = false;
+                    self.notice = match self.panel {
+                        Panel::Create(_) => "個体生成を閉じました",
+                        Panel::Backups(_) => "バックアップ画面を閉じました",
+                        _ => "パル一覧に戻りました",
+                    }
+                    .into();
+                }
+                self.panel = Panel::Roster;
+                self.filter.clear();
+            }
+        }
+        true
+    }
     /// The top bar's shortcuts, while it shows the button: Ctrl+G the game
     /// guide, Ctrl+N a new pal, Ctrl+O a save, Ctrl+, the editor settings,
     /// Ctrl+E the changes, Ctrl+S saving over the save and Ctrl+Shift+S
     /// saving as a new folder.
-    pub(super) fn top_key(&mut self, k: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn top_key(
+        &mut self,
+        k: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let m = k.keystroke.modifiers;
-        let bar = self.top_bar();
-        // Ctrl+Shift+S: save as a new folder.
-        if m.control
-            && m.shift
-            && m.number_of_modifiers() == 2
-            && k.keystroke.key.eq_ignore_ascii_case("s")
-            && bar.save
-            && !self.busy
-            && self.standard_top()
-            && self.menu.is_none()
-        {
-            self.save_as(cx);
+        if k.keystroke.key == "escape" && self.interaction.destination.is_some() {
+            self.cancel_destination();
             cx.stop_propagation();
             cx.notify();
             return;
         }
+        if k.keystroke.key == "escape" && self.interaction.picked_skill.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.interaction.slider.take().is_some() {
+            cx.notify();
+            if k.keystroke.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if !self.busy
+            && self.menu.is_none()
+            && !self.filter.composing()
+            && !self.roster_filter.composing()
+        {
+            if self.studio_keys(k, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if m.control
+                && !m.alt
+                && !m.platform
+                && !self.filter.naming
+                && !self.roster_filter.focus.is_focused(window)
+                && matches!(
+                    self.panel,
+                    Panel::Roster | Panel::Training(Page::Basic | Page::Work) | Panel::Summary
+                )
+                && matches!(k.keystroke.key.as_str(), "z" | "y")
+            {
+                self.time_step(m.shift || k.keystroke.key == "y");
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if k.keystroke.key == "escape" && m == Modifiers::default() && self.go_back() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if m.control
+                && m.number_of_modifiers() == 1
+                && k.keystroke.key == "f"
+                && matches!(
+                    self.panel,
+                    Panel::Studio
+                        | Panel::Dex(_)
+                        | Panel::Picker(..)
+                        | Panel::Settings(_)
+                        | Panel::Create(_)
+                        | Panel::Transform(_)
+                        | Panel::Shops(_)
+                        | Panel::Parents(_)
+                )
+            {
+                window.focus(&self.filter.focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        let file_tab = matches!(
+            self.panel,
+            Panel::Settings(_) | Panel::Dex(_) | Panel::Studio
+        );
         if !m.control
-            || m.number_of_modifiers() != 1
+            || m.number_of_modifiers() != if m.shift { 2 } else { 1 }
             || self.busy
-            || !self.standard_top()
+            || !(file_tab || self.standard_top())
+            || self.filter.composing()
             || self.roster_filter.composing()
             || self.menu.is_some()
         {
@@ -1000,12 +1113,22 @@ impl Editor {
         }
         let bar = self.top_bar();
         match k.keystroke.key.as_str() {
-            "g" if bar.dex => self.open_dex(cx),
-            "n" if bar.edit => self.open_create(cx),
-            "o" if self.data.is_some() => pick_save(self, cx),
-            "," => self.open_preferences(),
-            "e" if bar.review => self.panel = Panel::Summary,
-            "s" if bar.save => self.save(cx),
+            "s" | "S" => self.run_file(
+                if m.shift {
+                    FileAction::SaveAs
+                } else {
+                    FileAction::Save
+                },
+                cx,
+            ),
+            _ if m.shift => return,
+            "g" if !file_tab && bar.dex => self.open_dex(cx),
+            "n" if self.can_add_pal() => self.add_pal(cx),
+            "o" if self.data.is_some() || matches!(self.panel, Panel::Dex(_)) => {
+                self.run_file(FileAction::Open, cx)
+            }
+            "," if !file_tab => self.open_preferences(),
+            "e" if bar.review => self.run_file(FileAction::Review, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1015,7 +1138,7 @@ impl Editor {
     fn start(&self, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let ready = self.game.is_some();
-        let mut group = col().w(px(530.)).gap_3();
+        let mut group = col().w(px(648.)).gap_3();
         for i in 0..2 {
             let game = i == 0;
             let color = if game && ready { t.success } else { t.fg };
@@ -1029,9 +1152,7 @@ impl Editor {
                 .child(
                     div()
                         .size(px(36.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(t.line))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1050,6 +1171,7 @@ impl Editor {
                 .child(
                     col()
                         .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .child(bold(
                             if game {
@@ -1060,19 +1182,22 @@ impl Editor {
                             15.,
                             t.fg,
                         ))
-                        .child(txt(
-                            if game {
-                                if ready {
-                                    "本体の名前・スキル・配合表を読み込みました"
+                        .child(
+                            txt(
+                                if game {
+                                    if ready {
+                                        "本体の名前・スキル・配合表を読み込みました"
+                                    } else {
+                                        "インストール先の Palworld フォルダ"
+                                    }
                                 } else {
-                                    "インストール先の Palworld フォルダ"
-                                }
-                            } else {
-                                "Level.sav・次元保管・グローバル保管"
-                            },
-                            13.,
-                            t.dim,
-                        )),
+                                    "Level.sav・パル次元ストレージ・グローバルパルボックス"
+                                },
+                                13.,
+                                t.dim,
+                            )
+                            .whitespace_normal(),
+                        ),
                 );
             line = if game && !ready {
                 line.child(t.primary("game-start", "設定を開く", cx, pick_game))
@@ -1098,6 +1223,7 @@ impl Editor {
                     .child(
                         div()
                             .size(px(36.))
+                            .flex_none()
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(t.line))
@@ -1109,9 +1235,13 @@ impl Editor {
                     .child(
                         col()
                             .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(bold("ゲーム図鑑", 15., t.fg))
-                            .child(txt("パル・アイテム・スキル・配合・火力計算", 13., t.dim)),
+                            .child(
+                                txt("パル・アイテム・スキル・配合・火力計算", 13., t.dim)
+                                    .whitespace_normal(),
+                            ),
                     )
                     .child(t.button("dex-start", "図鑑を開く", t.fg, cx, |e, cx| {
                         e.open_dex(cx)
@@ -1124,7 +1254,7 @@ impl Editor {
             .justify_center()
             .child(
                 col()
-                    .w(px(530.))
+                    .w(px(648.))
                     .gap_2()
                     .mb_6()
                     .child(bold("ワールドを開く", 26., t.fg))
@@ -1146,11 +1276,112 @@ impl Editor {
                     )),
             )
     }
-    /// The bar along the window's foot, all in short English like the
-    /// build facts: the state (the latest message in full on hover, and in
-    /// a dialog on click), the pal and change counts, the versions. A rule
-    /// stands only between two cells that are both shown.
-    fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+    /// Put the cause next to the active view even when the status bar
+    /// is collapsed. The button opens the full, possibly multiline report.
+    fn recovery_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let recovery = self.feedback.recovery.as_ref()?;
+        if self.busy || !matches!(self.panel, Panel::Roster) {
+            return None;
+        }
+        let path = recovery.path.clone();
+        let source = recovery.source.clone();
+        let archive = recovery.archive.clone();
+        let t = self.colors;
+        let details = recovery.message.clone();
+        Some(
+            row()
+                .mx_3()
+                .py_1()
+                .gap_2()
+                .flex_none()
+                .child(
+                    act("recovery-detail", cx, move |_, _| {
+                        MessageDialog::new()
+                            .set_title("Pal Edit")
+                            .set_description(&details)
+                            .show();
+                    })
+                    .min_w_0()
+                    .flex_1()
+                    .gap_2()
+                    .py_1()
+                    .hover(move |d| d.bg(rgb(t.hover)))
+                    .aria_label(tr(recovery.message.clone()))
+                    .child(Icon::InfoCircle.view(16., t.gold))
+                    .child(txt("保存済み・再読込に失敗しました", 12., t.gold).whitespace_normal())
+                    .hint(t, recovery.message.clone()),
+                )
+                .child(t.button(
+                    "reopen-saved",
+                    "読み込み直す",
+                    t.fg,
+                    cx,
+                    move |e, cx| e.load_source(path.clone(), source.clone(), cx),
+                ))
+                .child(t.button(
+                    "inspect-before-save",
+                    "バックアップと復元",
+                    t.fg,
+                    cx,
+                    move |e, cx| {
+                        e.panel = Panel::Backups(Box::default());
+                        e.check_archive(archive.clone(), cx);
+                    },
+                )),
+        )
+    }
+
+    fn warning_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let startup = self.settings_error.iter().chain(self.labels_error.iter());
+        let mut lines = startup.cloned().collect::<Vec<_>>();
+        if self.warning
+            && !self.notice.is_empty()
+            && !self
+                .feedback
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.message == self.notice && matches!(self.panel, Panel::Roster))
+        {
+            lines.push(self.notice.clone());
+        }
+        if self.busy || lines.is_empty() || matches!(self.panel, Panel::Preferences(_)) {
+            return None;
+        }
+        let t = self.colors;
+        let text = lines
+            .iter()
+            .map(|s| pal_edit::i18n::text(s))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = text.clone();
+        let first = text
+            .lines()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or(&text)
+            .to_owned();
+        Some(
+            act("warning-detail", cx, move |_, _| {
+                MessageDialog::new()
+                    .set_title("Pal Edit")
+                    .set_description(detail.clone())
+                    .show();
+            })
+            .mx_3()
+            .my_1()
+            .px_3()
+            .py_2()
+            .flex_none()
+            .min_w_0()
+            .rounded_md()
+            .bg(rgb(t.warn_bg))
+            .aria_label(tr(text.clone()))
+            .hint(t, text)
+            .child(txt(first, 13., t.gold).min_w_0().truncate()),
+        )
+    }
+
+    /// The footer keeps its layout while the status, counts and theme change.
+    fn status_bar(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let fact = |label: &str, value: String| {
             row()
@@ -1159,18 +1390,82 @@ impl Editor {
                 .child(txt(label.to_owned(), 11., t.dim))
                 .child(mono(value, 11., t.fg))
         };
-        let (word, ink) = if self.busy {
-            ("Working…", t.dim)
+        let light = self.light_ground();
+        let pending = self.pending_console().is_some();
+        let unsaved = self.data.as_ref().is_some_and(Session::dirty);
+        let (word, ink, tint) = if self.busy {
+            use pal_edit::gate::SavePhase;
+            let phase = self.feedback.phase.as_ref().map(|p| *p.lock().unwrap());
+            let text = match phase {
+                Some(SavePhase::Check) => "変更を検査中",
+                Some(SavePhase::Backup) => "バックアップ",
+                Some(SavePhase::Write) => "書き込み中",
+                Some(SavePhase::Reload) => "再読み込み中",
+                None => "処理中…",
+            };
+            (text, t.dim, if light { 0x4681d1 } else { 0x94c9ff })
         } else if self.warning {
-            ("Warning", t.gold)
+            ("警告", t.gold, if light { 0xc67509 } else { 0xffbf56 })
+        } else if pending {
+            ("変更予定", t.fg, t.dim)
+        } else if unsaved {
+            ("未保存", t.fg, t.dim)
+        } else if self.feedback.receipt.as_ref() == Some(&self.notice) {
+            (
+                "保存しました",
+                t.fg,
+                if light { 0x21866f } else { 0x86e9c9 },
+            )
         } else {
-            ("Ready", t.dim)
+            ("準備完了", t.dim, if light { 0x607997 } else { 0xe0edff })
         };
-        let state = row()
-            .gap_1p5()
-            .child(div().size(px(6.)).rounded_full().bg(rgb(ink)))
-            .child(txt(word, 12., if self.warning { t.gold } else { t.fg }));
-        let state = if self.notice.is_empty() {
+        let counts = self.data.as_ref().map_or([0; 3], |s| {
+            [
+                s.world.pals.len(),
+                s.edits.len() + s.journal.len(),
+                if s.multi { s.marked.len() } else { 0 },
+            ]
+        });
+        self.footer_lights
+            .observe(word, self.theme, counts, self.animate);
+        let (dot, phase) = self.status_light(ink, tint);
+        let complete = self.cue_phase(Cue::Saved);
+        let phase = complete.or(phase);
+        let sheen = if complete.is_some() { t.fg } else { tint };
+        let state = row().gap_1p5().child(dot).child(txt(
+            word,
+            12.,
+            if self.warning { t.gold } else { t.fg },
+        ));
+        let state = if (pending || unsaved)
+            && !self.busy
+            && !self.warning
+            && matches!(
+                self.panel,
+                Panel::Roster | Panel::Settings(_) | Panel::Dex(_)
+            )
+            && self.top_bar().review
+        {
+            let hint = format!(
+                "{}　Ctrl+E",
+                pal_edit::i18n::text(FileAction::Review.label(pending).0)
+            );
+            act("status-review", cx, |e, cx| {
+                e.run_file(FileAction::Review, cx)
+            })
+            .h(px(25.))
+            .px_1p5()
+            .mx(px(-6.))
+            .child(state)
+            .hover(move |d| d.bg(rgb(t.soft)))
+            .aria_label(if pending {
+                hint.clone()
+            } else {
+                format!("{}　{hint}", pal_edit::i18n::text(word))
+            })
+            .hint(t, hint)
+            .into_any_element()
+        } else if self.notice.is_empty() {
             state.flex_none().into_any_element()
         } else {
             act("status", cx, |e, _| {
@@ -1179,30 +1474,34 @@ impl Editor {
                     .set_description(pal_edit::i18n::text(&e.notice))
                     .show();
             })
-            .h(px(23.))
+            .h(px(25.))
             .px_1p5()
             // The hover fill spills past the text; the text keeps its place.
             .mx(px(-6.))
             .child(state)
             .hover(move |d| d.bg(rgb(t.soft)))
-            .hint(t, self.notice.clone())
-            .aria_label(tr(format!("{word}　{}", self.notice)))
+            .notice_hint(cx)
+            .aria_label(format!(
+                "{}　{}",
+                pal_edit::i18n::text(word),
+                pal_edit::i18n::text(&self.notice)
+            ))
             .into_any_element()
         };
         let mut left: Vec<AnyElement> = vec![state];
-        if let Some(s) = &self.data {
-            left.push(fact("Pals", grouped(s.world.pals.len())).into_any_element());
-            let total = s.edits.len() + s.journal.len();
-            if total > 0 {
-                left.push(fact("Changes", grouped(total)).into_any_element());
-            }
-            if s.multi && !s.marked.is_empty() {
-                left.push(fact("Selected", grouped(s.marked.len())).into_any_element());
+        if self.data.is_some() || self.mode == Mode::Cheat {
+            left.push(self.mode_status(cx).into_any_element());
+        }
+        if self.data.is_some() {
+            for (i, name) in ["パル", "変更", "選択数"].iter().enumerate() {
+                if i == 0 || counts[i] > 0 {
+                    left.push(self.count_light(i, name, counts[i]).into_any_element());
+                }
             }
         }
         let right: Vec<AnyElement> = vec![
             fact("Pal Edit", format!("v{}", env!("CARGO_PKG_VERSION"))).into_any_element(),
-            fact("Supports Palworld", format!("v{SUPPORTED_GAME}")).into_any_element(),
+            fact("対応するPalworld", format!("v{SUPPORTED_GAME}")).into_any_element(),
         ];
         let ruled = |cells: Vec<AnyElement>| {
             let mut out = row().flex_none().gap_2();
@@ -1221,11 +1520,43 @@ impl Editor {
             .pl(px(12.))
             .pr_4()
             .gap_2()
-            .border_t_1()
-            .border_color(rgb(t.line))
+            .pt(px(1.))
             .bg(rgb(t.surface))
+            .relative()
+            // GPUI paints borders over their children. Give the reflection
+            // the same one-pixel strip as the rule, below the controls.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(t.line))
+                    .when_some(phase, |d, p| d.child(footer_ui::reflection(sheen, p))),
+            )
             .child(ruled(left).min_w_0())
             .child(gap())
+            .when(self.roster_wide.get() && !self.busy, |d| {
+                let keys = if self.interaction.destination.is_some() {
+                    "Esc"
+                } else if matches!(self.panel, Panel::Compare(_)) {
+                    "↑ ↓  ·  Esc"
+                } else if matches!(self.panel, Panel::Roster)
+                    && self.data.as_ref().is_some_and(|s| s.multi)
+                {
+                    "Ctrl+M  ·  Ctrl+D  ·  Shift+F10"
+                } else if matches!(self.panel, Panel::Studio) {
+                    "Ctrl+F  ·  ↑ ↓  ·  Esc"
+                } else {
+                    ""
+                };
+                if keys.is_empty() {
+                    d
+                } else {
+                    d.child(mono(keys, 11., t.dim).min_w_0().truncate())
+                }
+            })
             .child(ruled(right))
     }
 
@@ -1233,43 +1564,40 @@ impl Editor {
     /// runs the status bar's full height to the window edge, its cells
     /// parted by the bar's own lines, the chosen one filled and marked by a
     /// line along the bar's top edge, with no frame of its own.
-    fn theme_switcher(&self, cx: &mut Context<Self>) -> Div {
+    fn theme_switcher(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.colors;
         // The bar's gap and 2 px put the last fact as far from the line as
         // the first icon sits inside its cell.
         let mut group = row()
+            .id("ui-group")
+            .role(Role::RadioGroup)
+            .aria_label(tr("外観"))
             .flex_none()
             .h_full()
-            .ml(px(2.))
-            .border_l_1()
-            .border_color(rgb(t.line));
-        for (n, (id, theme, path)) in [
+            .ml(px(2.));
+        for (id, theme, path) in [
             ("system", Theme::System, Icon::ThemeSystem),
             ("light", Theme::Light, Icon::Sun),
             ("dark", Theme::Dark, Icon::ThemeDark),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ] {
             let selected = self.theme == theme;
             let option = row()
                 .id(id)
                 .h_full()
                 .w(px(36.))
+                .flex_none()
                 .justify_center()
                 .cursor_pointer()
-                .when(n > 0, |d| d.border_l_1().border_color(rgb(t.line)))
                 .when(selected, |d| {
                     d.bg(rgb(t.soft)).shadow(vec![
                         BoxShadow::new(px(0.), px(2.), rgb(t.fg).into()).inset(),
                     ])
                 })
                 .when(!selected, |d| d.hover(move |d| d.bg(rgb(t.soft))))
-                .child(path.view(16., if selected { t.fg } else { t.dim }))
+                .child(self.theme_light(theme, path))
                 .press(id, cx)
-                .role(Role::RadioButton)
+                .checked(Role::RadioButton, selected)
                 .aria_label(tr(theme.label()))
-                .aria_selected(selected)
                 .hint(t, theme.label())
                 .on_click(cx.listener(move |e, _, window, cx| {
                     e.theme = theme;
@@ -1285,7 +1613,10 @@ impl Editor {
                     }
                     cx.notify();
                 }));
-            group = group.child(option);
+            // Keep the separators outside the three identical hit boxes.
+            group = group
+                .child(div().flex_none().w(px(1.)).h_full().bg(rgb(t.line)))
+                .child(option);
         }
         group
     }
@@ -1326,27 +1657,36 @@ impl Editor {
         s: &Session,
         i: usize,
         narrow: bool,
+        tile_height: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.colors;
-        let card = self
-            .pal_card(s, i, true, cx)
+        let (card, icon) = self.pal_card(s, i, None, if narrow { 39. } else { 49. }, cx);
+        let card = card
             .w_full()
-            .h(px(72.))
+            .h(px(tile_height))
             .px_2()
             .gap(px(if narrow { 5. } else { 8. }))
+            // Leave space for five full-width glyphs next to the portrait.
+            .when(narrow && font_px(13.) > px(13.), |d| d.px_1().gap_1())
             .justify_start()
             .child(mono(s.world.slot_text(&s.world.pals[i]), 11., t.dim))
-            .child(self.icon(s, i, if narrow { 39. } else { 49. }))
+            .child(icon)
             .child(
                 col()
                     .gap_1()
                     .flex_1()
                     .min_w_0()
                     .child(
-                        bold(s.labels[i].clone(), if narrow { 13. } else { 14. }, t.fg).truncate(),
+                        bold(s.labels[i].clone(), if narrow { 13. } else { 14. }, t.fg)
+                            .when(narrow, |d| d.text_size(font_px(13.).min(px(14.5))))
+                            .truncate(),
                     )
-                    .child(txt(format!("Lv.{}", value(s.stats(i).level)), 13., t.dim)),
+                    .child(txt(
+                        format!("Lv.{}", s.stats(i).level.unwrap_or(1)),
+                        13.,
+                        t.dim,
+                    )),
             );
         let card = card.child(self.markers(s, i).absolute().top_1().right_1());
         let p = &s.world.pals[i];
@@ -1356,7 +1696,11 @@ impl Editor {
         };
         self.pal_target(self.pal_source(card, s, i), spot, cx)
     }
-    fn party(&self, s: &Session, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn party(&self, s: &Session, window: &Window, cx: &mut Context<Self>) -> Div {
+        let narrow = f32::from(window.viewport_size().width) < 1120.;
+        // Keep five slots visible on short screens. Additional members
+        // and expanded effects can still be reached by scrolling.
+        let tile_height = ((f32::from(window.viewport_size().height) - 328.) / 5.).clamp(54., 72.);
         let t = self.colors;
         let ids = s
             .world
@@ -1379,11 +1723,19 @@ impl Editor {
             .gap_2()
             .child(
                 row()
-                    .h(px(53.))
+                    .min_h(px(53.))
                     .flex_none()
                     .px_1()
-                    .gap_2()
-                    .child(bold("手持ちパル", 16., t.fg))
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_0()
+                    .when(narrow, |d| d.gap_x_1().px(px(3.)))
+                    .child(
+                        bold("手持ちパル", 16., t.fg)
+                            .min_w_0()
+                            .max_w_full()
+                            .whitespace_normal(),
+                    )
                     .child(t.badge(format!("{} 体", ids.len()), t.dim)),
             );
         if s.world.players.len() > 1 {
@@ -1403,8 +1755,11 @@ impl Editor {
                         e.select(idx);
                         e.first_page();
                     } else {
+                        s.selection_active = false;
+                        e.report = Report::default();
                         e.panel = Panel::Roster;
-                        e.warn("このプレイヤーには手持ち・ボックスの個体がありません".into());
+                        e.warning = false;
+                        e.notice = "このプレイヤーには手持ち・ボックスの個体がありません".into();
                     }
                 })
                 .aria_label(tr(format!(
@@ -1415,7 +1770,7 @@ impl Editor {
                 .gap_2()
                 .h(px(30.))
                 .bg(rgb(t.soft))
-                .child(txt(s.world.players[s.player].clone(), 13., t.fg).truncate())
+                .child(verbatim(s.world.players[s.player].clone(), 13., t.fg).truncate())
                 .child(symbol(NEXT, 14., t.dim)),
             );
         }
@@ -1436,13 +1791,48 @@ impl Editor {
             },
             cx,
         );
-        let effects = self.party_effects(s, &ids);
+        let effects = self.party_effects(s, &ids, cx);
         pane = pane.child(
-            team.id("team").scroll_y("team").children(
-                ids.into_iter()
-                    .map(|i| self.party_tile(s, i, narrow, cx))
-                    .collect::<Vec<_>>(),
-            ),
+            team.id("team")
+                .role(Role::List)
+                .aria_label(tr("手持ちパル"))
+                .scroll_y("team")
+                .children(
+                    (1..=5)
+                        .map(|slot| {
+                            if let Some(&i) = ids.iter().find(|&&i| s.world.pals[i].slot == slot) {
+                                return self.party_tile(s, i, narrow, tile_height, cx);
+                            }
+                            let empty = row()
+                                .id(("empty-party", slot as usize))
+                                .w_full()
+                                .h(px(tile_height))
+                                .flex_none()
+                                .rounded(px(9.))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .px_2()
+                                .gap_2()
+                                .child(mono(format!("{slot:03}"), 11., t.dim))
+                                .child(txt("空き", 13., t.dim));
+                            self.pal_target(
+                                empty,
+                                Spot {
+                                    location: Location::Party,
+                                    slot,
+                                },
+                                cx,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .chain(
+                            ids.iter()
+                                .copied()
+                                .filter(|&i| !(1..=5).contains(&s.world.pals[i].slot))
+                                .map(|i| self.party_tile(s, i, narrow, tile_height, cx)),
+                        ),
+                ),
         );
         pane = pane.when_some(effects, |d, e| d.child(e));
         pane = pane.child(div().flex_1().min_h_0());
@@ -1459,70 +1849,74 @@ impl Editor {
                     e.resolve = None;
                     e.filter.clear();
                 })
-                .aria_label(tr(if n > 0 {
+                .aria_label(tr(if n > 0 && restricted > 0 {
+                    format!("要確認　{n} 体　Extended mode 専用　{restricted} 体　内訳を開く")
+                } else if n > 0 {
                     format!("要確認　{n} 体　内訳を開く")
                 } else if restricted > 0 {
                     format!("Extended mode 専用　{restricted} 体　内訳を開く")
                 } else {
                     "判定内訳を開く".to_string()
                 }))
-                .px_2()
-                .py(px(10.))
+                .px(px(if narrow { 5. } else { 8. }))
+                .py_2()
                 .w_full()
                 .min_w_0()
                 .flex_none()
-                .overflow_hidden()
+                .flex_col()
                 .border_1()
                 .border_color(rgb(t.line))
                 .hover(move |d| d.bg(rgb(t.base)))
-                .gap_2()
-                .justify_start()
-                .child(symbol(
-                    if n > 0 {
-                        ALERT
-                    } else if restricted > 0 {
-                        LOCK
-                    } else {
-                        CHECK
-                    },
-                    16.,
-                    color,
-                ))
+                .gap_1()
                 .child(
-                    // Shrinks with the narrow column; long lines end in an
-                    // ellipsis, the whole text stays in the name above.
-                    col()
-                        .flex_1()
-                        .min_w_0()
+                    row()
+                        .w_full()
                         .gap_1()
-                        // The words give way before the counts, which
-                        // stay whole in any language.
+                        .child(symbol(
+                            if n > 0 {
+                                ALERT
+                            } else if restricted > 0 {
+                                LOCK
+                            } else {
+                                CHECK
+                            },
+                            16.,
+                            color,
+                        ))
                         .child(
-                            row()
-                                .gap_2()
+                            bold("要確認", 13., color)
                                 .min_w_0()
-                                .child(bold("要確認", 13., color).min_w_0().truncate())
-                                .child(bold(format!("{n} 体"), 13., color).flex_none()),
+                                .flex_1()
+                                .whitespace_normal(),
                         )
-                        .child(if restricted > 0 {
-                            row()
-                                .gap_2()
-                                .min_w_0()
-                                .child(txt("Extended 専用", 12., t.dim).min_w_0().truncate())
-                                .child(txt(format!("{restricted} 体"), 12., t.dim).flex_none())
-                        } else {
-                            row().min_w_0().child(
-                                txt(
-                                    format!("全 {} 体の判定内訳", s.world.pals.len()),
-                                    12.,
-                                    t.dim,
-                                )
-                                .min_w_0()
-                                .truncate(),
-                            )
+                        .child(bold(format!("{n} 体"), 13., color).flex_none())
+                        .when(!narrow, |d| {
+                            d.child(div().flex_none().child(symbol(NEXT, 12., t.dim)))
                         }),
                 )
-                .child(div().flex_none().child(symbol(NEXT, 12., t.dim))),
+                // Use the space beneath the icon for the full status.
+                // Align both counts, giving up the chevron on narrow panes.
+                .child(if restricted > 0 {
+                    row()
+                        .w_full()
+                        .gap_1()
+                        .when(!narrow, |d| d.pr(px(16.)))
+                        .child(
+                            txt("Extended mode 専用", 12., t.dim)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        )
+                        .child(txt(format!("{restricted} 体"), 12., t.dim).flex_none())
+                } else {
+                    txt(
+                        format!("全 {} 体の判定内訳", s.world.pals.len()),
+                        12.,
+                        t.dim,
+                    )
+                    .whitespace_normal()
+                    .w_full()
+                }),
             );
         }
         pane
@@ -1547,7 +1941,7 @@ impl Editor {
         }
         bar
     }
-    fn detail(&self, s: &Session, cx: &mut Context<Self>) -> Div {
+    fn detail(&self, s: &Session, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let p = s.pal();
         let stats = s.current();
@@ -1580,7 +1974,7 @@ impl Editor {
         if cheat_only(p) && allowed && self.mode == Mode::Normal {
             title = title.child(t.badge("Extended mode 専用", t.gold));
         } else if !allowed {
-            title = title.child(t.badge("読み取り専用", t.dim));
+            title = title.child(t.badge("閲覧のみ", t.dim));
         } else if s.selected >= s.world.original_count() {
             if stats == &p.stats {
                 title = title.child(t.badge("複製", t.blue));
@@ -1588,10 +1982,14 @@ impl Editor {
                 title = title.child(t.tool(
                     "reset-copy",
                     Icon::Reset,
-                    "複製時に戻す",
+                    "複製した時点の値に戻す",
                     t.fg,
                     cx,
                     |e, _| {
+                        if !confirm("この個体の保存していない変更をすべて取り消しますか？")
+                        {
+                            return;
+                        }
                         let initial = e.data.as_ref().unwrap().pal().stats.clone();
                         e.change(initial);
                     },
@@ -1611,6 +2009,7 @@ impl Editor {
                     }
                     let s = e.data.as_mut().unwrap();
                     let id = s.selected;
+                    e.timeline.fields(s, [id]);
                     s.edits.remove(&id);
                     if let Some(issues) = s.original_issues.get(&id) {
                         s.issues.insert(id, issues.clone());
@@ -1618,7 +2017,7 @@ impl Editor {
                         s.issues.remove(&id);
                     }
                     e.select(id);
-                    e.notice = "選択個体を読込時の値に戻しました".into();
+                    e.notice = "選択個体を読み込み時の値に戻しました".into();
                     e.warning = false;
                 },
             ));
@@ -1707,29 +2106,35 @@ impl Editor {
                         |e, _| e.arrange(0, None),
                     ));
             }
-            actions = actions.child(t.labeled(
-                "tags",
-                Icon::LockClosed,
-                (if protected { "保護中" } else { "保護" }, "タグ・削除保護"),
-                if protected { t.blue } else { t.fg },
-                cx,
-                |e, _| e.open_labels(),
-            ));
-            if editable {
-                actions = actions.child(gap()).child(t.labeled(
-                    "remove",
-                    Icon::Trash,
-                    ("削除", "削除（Delete）"),
-                    t.fg,
+            actions = actions.child(
+                t.labeled(
+                    "tags",
+                    Icon::LockClosed,
+                    (if protected { "保護中" } else { "保護" }, "タグ・削除保護"),
+                    if protected { t.blue } else { t.fg },
                     cx,
-                    |e, _| e.arrange(2, None),
-                ));
+                    |e, _| e.open_labels(),
+                )
+                .popup_trigger(PopupKind::Labels),
+            );
+            if editable {
+                actions = actions.child(
+                    t.labeled(
+                        "remove",
+                        Icon::Trash,
+                        ("削除", "削除（Delete）"),
+                        t.fg,
+                        cx,
+                        |e, _| e.arrange(2, None),
+                    )
+                    .ml_auto(),
+                );
             }
             list = list.child(actions);
         }
         if matches!(p.location, Location::Global | Location::Dimension) {
             let msg = if !p.editable {
-                "閲覧のみ　対応形式と個体ID、次元保管では所有者とロッカーの照合が必要です"
+                "閲覧のみ　対応形式と個体ID、パル次元ストレージでは所有者とロッカーの照合が必要です"
             } else if p.location == Location::Global {
                 "グローバルパルボックス　変更はアカウント側の保管ファイルに保存します"
             } else {
@@ -1742,8 +2147,8 @@ impl Editor {
                     .rounded_md(),
             );
         }
-        if p.editable && !allowed && matches!(p.location, Location::Camp(_)) {
-            list = list.child(note("拠点パルの所属・操作権限を確認できません", t.dim));
+        if let Some(reason) = s.world.edit_block(s.player, p) {
+            list = list.child(note(reason, t.dim));
         }
         if cheat_only(p) && allowed {
             let hint = if editable {
@@ -1771,22 +2176,24 @@ impl Editor {
             "育成・取得経路を確認".into()
         };
         list = list.child(t.line()).child(
-            act("audit", cx, |e, _| e.panel = Panel::Proof)
-                .w_full()
-                .gap_2()
-                .h(px(34.))
-                .px_2()
-                .bg(rgb(if ink == t.gold { t.warn_bg } else { t.base }))
-                .hover(move |d| d.bg(rgb(t.soft)))
-                .child(symbol(if ok { SHIELD } else { ALERT }, 15., ink))
-                .hint(t, "判定を見る")
-                .aria_label(tr(format!("{label}　判定を見る")))
-                .child(bold(label, 12., ink))
-                .child(gap())
-                .child(symbol(NEXT, 12., t.dim)),
+            act("audit", cx, |e, _| {
+                e.open_proof();
+            })
+            .w_full()
+            .gap_2()
+            .h(px(34.))
+            .px_2()
+            .bg(rgb(if ink == t.gold { t.warn_bg } else { t.base }))
+            .hover(move |d| d.bg(rgb(t.soft)))
+            .child(symbol(if ok { SHIELD } else { ALERT }, 15., ink))
+            .hint(t, "判定を見る")
+            .aria_label(tr(format!("{label}　判定を見る")))
+            .child(bold(label, 12., ink))
+            .child(gap())
+            .child(symbol(NEXT, 12., t.dim)),
         );
         let drag_list = editable.then(|| SkillList::new(s, self.mode));
-        if let Some(partner) = self.partner_skill(s) {
+        if let Some(partner) = self.partner_skill(s, cx) {
             list = list.child(partner);
         }
         for (k, field) in [(1, Field::Equipped), (0, Field::Passive)] {
@@ -1819,7 +2226,7 @@ impl Editor {
                 .h(px(26.));
             list = list
                 .child(heading_line(t, "状態").child(restore))
-                .child(self.vitals(s, sheet.as_ref()))
+                .child(self.vitals(s, sheet.as_ref(), window))
                 .child(self.stat_rows(s, sheet.as_ref(), editable, cx));
             if let Some(work) = self.work_grid(s, cx) {
                 list = list.child(work);
@@ -1839,11 +2246,44 @@ impl Editor {
             .pt_3()
             .gap_1()
             .child(title.h(px(31.)))
+            .children(self.comparison_dock(s, cx))
             .child(list)
     }
 
-    /// Equipped moves, passives (two to a row, as in the game) or learnt
-    /// moves, with their controls. Effects and sources are on hover; only a
+    fn open_proof(&mut self) {
+        self.panel = Panel::Proof(ScrollHandle::new());
+        self.effects.show(Cue::Proof, self.animate);
+    }
+
+    /// Measure once in the actual layout. The position varies with language,
+    /// partner skills and the number of learned moves. Navigation also works
+    /// when animation is disabled.
+    fn jump_to_row(&self, item: Div, cue: Cue) -> Div {
+        if self.interaction.jump.get() != Some(cue) {
+            return item;
+        }
+        self.interaction.jump.set(None);
+        let scroll = self.detail_scroll.clone();
+        item.relative().child(
+            canvas(
+                move |r, window, cx| {
+                    window.defer(cx, move |w, _| {
+                        let b = scroll.bounds();
+                        let offset = scroll.offset();
+                        let y = offset.y + b.center().y - r.center().y;
+                        scroll.set_offset(point(offset.x, y.clamp(-scroll.max_offset().y, px(0.))));
+                        w.refresh();
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    /// One per row: equipped moves, passives or learned
+    /// moves and their controls. Effects and sources are on hover. Only a
     /// skill that cannot be obtained shows a warning.
     fn skill_section(
         &self,
@@ -1877,18 +2317,29 @@ impl Editor {
             ))
             .child(div().flex_1().h(px(1.)).bg(rgb(t.line)));
         if editable && field != Field::Learned && g.is_some() {
-            let open = self.preset_view.as_ref().is_some_and(|v| v.field == field);
+            let open = self.presets_open(field);
             section = section.child(
                 t.labeled(
                     ("presets", k),
                     Icon::Clipboard,
-                    ("プリセット", format!("{}のプリセット", field.title())),
+                    (
+                        "プリセット",
+                        if open {
+                            String::new()
+                        } else {
+                            format!("{}のプリセット", field.title())
+                        },
+                    ),
                     t.fg,
                     cx,
                     move |e, _| e.toggle_presets(field),
                 )
                 .aria_expanded(open)
-                .when(open, |d| d.bg(rgb(t.soft)))
+                .aria_label(tr(format!("{}のプリセット", field.title())))
+                .when(open, |d| {
+                    self.interaction.preset_return.set(keys_ui::last_built());
+                    d.bg(rgb(t.soft))
+                })
                 .h(px(24.)),
             );
         }
@@ -1920,10 +2371,14 @@ impl Editor {
         } else {
             out = out.child(section);
         }
-        if let Some(list) = self.preset_list(s, field, cx) {
-            out = out.child(list);
-        }
-        let mut grid = div().flex().flex_wrap().w_full().gap_y(px(4.));
+        let mut grid = div()
+            .id(("skill-rows", k))
+            .role(Role::List)
+            .aria_label(tr(field.title()))
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .gap_y(px(4.));
         for (j, id) in v.iter().enumerate() {
             let route =
                 g.map(|game| game.skill_choice(p, stats, field.slot(), Some(j), id, self.mode));
@@ -1957,9 +2412,22 @@ impl Editor {
                 .min_w_0()
                 .gap_1()
                 .py_1()
-                // Passives reorder by drag and Alt+arrows as the moves do,
-                // and carry the same grip.
-                .when(can_drag, |d| d.child(Icon::Grip.view(13., t.disabled)))
+                .when(can_drag && v.len() > 1, |d| {
+                    let list = drag_list.expect("editable skills have a drag source");
+                    d.child(self.skill_grip(
+                        SkillDrag {
+                            list: list.clone(),
+                            field,
+                            index: j,
+                        },
+                        &skill,
+                        on_plate,
+                        cx,
+                    ))
+                })
+                .when(can_drag && v.len() == 1, |d| {
+                    d.child(Icon::Grip.view(13., t.disabled))
+                })
                 .child(
                     col()
                         .min_w_0()
@@ -1967,7 +2435,7 @@ impl Editor {
                         .child(self.skill_name(id, passive, true, bg, 13.))
                         .when_some(invalid.filter(|_| !passive), |d, r| {
                             if r.route.is_empty() {
-                                d.child(note(r.source.clone(), t.gold).text_size(px(11.)))
+                                d.child(note(r.source.clone(), t.gold).text_size(font_px(11.)))
                             } else {
                                 d.child(self.breed_chain(&r.route, r.source.clone(), k * 4096 + j))
                             }
@@ -1980,7 +2448,7 @@ impl Editor {
             let mut item = row()
                 .flex_none()
                 .px_1()
-                .gap_1()
+                .gap(px(6.))
                 .rounded(px(5.))
                 .border_1()
                 .relative()
@@ -2004,7 +2472,7 @@ impl Editor {
             }
             // The row's buttons sit on the plate.
             let t = on_plate;
-            if can_drag {
+            if editable {
                 // Keyboard reordering from any control in the row: Alt with
                 // an arrow moves the skill one place earlier or later.
                 let count = v.len();
@@ -2013,12 +2481,14 @@ impl Editor {
                     if !m.alt || m.control || m.shift || m.platform || e.busy {
                         return;
                     }
-                    let (to, step) = match k.keystroke.key.as_str() {
-                        "up" | "left" if j > 0 => (j, keys_ui::Step::Up),
-                        "down" | "right" if j + 1 < count => (j + 1, keys_ui::Step::Down),
-                        _ => return,
-                    };
+                    let key = skill_key(k.keystroke.key.as_str(), j, count);
+                    if matches!(key, SkillKey::Other) {
+                        return;
+                    }
                     cx.stop_propagation();
+                    let SkillKey::Swap(to, step) = key else {
+                        return;
+                    };
                     e.move_skill_up(field, to);
                     // Focus goes with the skill to its new row, so the
                     // next press moves the same skill again.
@@ -2041,7 +2511,7 @@ impl Editor {
                             move |e, _| e.choices(field, Some(j)),
                         )
                         .aria_description(about.clone())
-                        .h(px(23.)),
+                        .h(px(25.)),
                     );
                 } else if stats.equipped.contains(id) {
                     item = item.child(
@@ -2067,21 +2537,38 @@ impl Editor {
                                 move |e, _| e.choose_skill(Field::Equipped, None, &key),
                             )
                             .aria_description(about.clone())
-                            .h(px(23.)),
+                            .h(px(25.)),
                         );
                     } else {
-                        item = item.child(txt("装備不可", 11., t.disabled).cursor_not_allowed());
+                        let reason = g
+                            .map(|game| {
+                                game.skill_choice(
+                                    p,
+                                    stats,
+                                    SkillSlot::Equipped,
+                                    None,
+                                    id,
+                                    self.mode,
+                                )
+                                .source
+                            })
+                            .unwrap_or_default();
+                        item = item.child(
+                            txt("装備不可", 12., t.dim)
+                                .id(("equip-block", j))
+                                .cursor_not_allowed()
+                                .role(Role::Group)
+                                .hint(t, reason.clone())
+                                .aria_description(tr(reason))
+                                .aria_label(tr(format!("{skill}　装備不可"))),
+                        );
                     }
                 }
                 item = item.child(
                     t.mini(
                         ("remove", k * 4096 + j),
                         Icon::Close,
-                        if field == Field::Equipped {
-                            format!("{skill}を外す")
-                        } else {
-                            format!("{skill}を削除")
-                        },
+                        format!("{skill}を外す"),
                         t.dim,
                         cx,
                         move |e, _| {
@@ -2090,7 +2577,7 @@ impl Editor {
                             if field == Field::Learned
                                 && game.learn.high_moves.contains(&st.learned[j])
                                 && !confirm(
-                                    "ハイ技は 7 種セットです。習得済みのハイ技とその装備をまとめて外しますか？",
+                                    "ハイ技は 7 種セットです。習得したハイ技をすべて忘れさせ、装備技からも外しますか？",
                                 )
                             {
                                 return;
@@ -2102,7 +2589,7 @@ impl Editor {
                         },
                     )
                     .aria_description(about.clone())
-                    .h(px(23.)),
+                    .h(px(25.)),
                 );
             }
             let tip = tip.note(match (can_drag, field) {
@@ -2113,7 +2600,13 @@ impl Editor {
                 _ => "ドラッグか Alt+矢印キーで並べ替え",
             });
             let card = keys_ui::keyboard_focus_since(mark).map(|born| tip.shown(born, cx));
-            let item = item
+            let item = self
+                .jump_to_row(item, Cue::Skill(field, j))
+                .when_some(self.cue_phase(Cue::Skill(field, j)), |d, p| {
+                    d.shadow(vec![
+                        lighting::glow(t.fg, 0.27 * lighting::flare(p), 7., 1.).inset(),
+                    ])
+                })
                 .id(("skill-row", k * 4096 + j))
                 .role(Role::ListItem)
                 .skill_hint(tip);
@@ -2126,8 +2619,13 @@ impl Editor {
             grid = grid.child(focus_card(item.w_full(), card));
         }
         if field == Field::Learned {
-            grid = self.known_moves(s, editable, grid, cx);
-            grid = self.coming_moves(s, grid);
+            let list = self.known_moves(
+                s,
+                editable,
+                div().flex().flex_wrap().gap_y(px(4.)).w_full(),
+                cx,
+            );
+            grid = grid.child(self.coming_moves(s, list));
         }
         out.child(grid)
     }
@@ -2212,23 +2710,7 @@ impl Editor {
             return vec![];
         };
         let st = s.current();
-        let level = st.level.unwrap_or(1);
-        let known = |id: &str, out: &[(String, Option<u8>)]| {
-            st.learned.iter().any(|v| v.eq_ignore_ascii_case(id))
-                || out.iter().any(|(v, _)| v.eq_ignore_ascii_case(id))
-        };
-        let mut out: Vec<(String, Option<u8>)> = vec![];
-        for (lv, id) in g.native(s.pal()) {
-            if *lv <= level && g.learn.actions.contains(id) && !known(id, &out) {
-                out.push((id.clone(), Some(*lv)));
-            }
-        }
-        for id in &st.equipped {
-            if !known(id, &out) {
-                out.push((id.clone(), None));
-            }
-        }
-        out
+        g.implicit_moves(s.pal(), st)
     }
 
     fn known_moves(
@@ -2257,6 +2739,11 @@ impl Editor {
             let tip = self.skill_tip(&id, false).note(why.clone());
             let mut item = row()
                 .id(("known-move", j))
+                .role(Role::ListItem)
+                .aria_label(tr(format!(
+                    "{}　{why}",
+                    g.map_or_else(|| id.clone(), |game| game.name(&id, false))
+                )))
                 .w_full()
                 .flex_none()
                 .px_1()
@@ -2328,7 +2815,7 @@ impl Editor {
                             move |e, _| e.choose_skill(Field::Equipped, None, &key),
                         )
                         .aria_description(tr(tip.speech()))
-                        .h(px(23.)),
+                        .h(px(25.)),
                 );
             }
             let card = keys_ui::keyboard_focus_since(mark).map(|born| tip.shown(born, cx));
@@ -2345,11 +2832,17 @@ impl Editor {
                 .justify_between()
                 .flex_none()
                 .child(bold(title.to_string(), 17., t.fg))
-                .child(t.back(cx))
+                .child(if self.file_origin().is_some() {
+                    t.tool("back", Icon::ArrowLeft, "戻る", t.fg, cx, |e, _| {
+                        e.go_back();
+                    })
+                } else {
+                    t.back(cx)
+                })
         };
         match &self.panel {
-            Panel::Labels => return self.labels_view(s, window, cx),
-            Panel::Parents(_)
+            Panel::Studio
+            | Panel::Parents(_)
             | Panel::Transform(_)
             | Panel::Compare(_)
             | Panel::Create(_)
@@ -2405,7 +2898,7 @@ impl Editor {
                     .child(t.help(
                         "impact-hint",
                         "差分の範囲",
-                        "指定した操作と再読込時の表示項目の差分です。内部の参照更新は含みません。",
+                        "指定した操作と再読み込み時の表示項目の差分です。内部の参照更新は含みません。",
                         cx,
                     ));
                 let mut rows = col()
@@ -2421,7 +2914,7 @@ impl Editor {
             }
             Panel::Arrange(a) => return self.arrange_view(s, *a, cx),
             Panel::Duplicate(draft) => return self.duplicate_view(s, *draft, cx),
-            Panel::Training(page) => return self.training_view(s, *page, window, cx),
+            Panel::Training(page) => return self.training_view(s, *page, cx),
             Panel::Roster => return self.roster(s, window, cx),
             Panel::Review => {
                 if let Some(list) = self.resolve_view(s, cx) {
@@ -2435,7 +2928,7 @@ impl Editor {
                         .child(gap())
                         .child(t.tool(
                             "audit-json",
-                            Icon::Download,
+                            Icon::Export,
                             "全個体の判定・差分を JSON 保存",
                             t.fg,
                             cx,
@@ -2487,7 +2980,7 @@ impl Editor {
                     rows = rows.child(
                         act(("review-pal", id), cx, move |e, _| {
                             e.reveal(id);
-                            e.panel = Panel::Proof;
+                            e.open_proof();
                         })
                         .aria_label(tr(format!(
                             "{}　{} / {}　{}",
@@ -2527,7 +3020,13 @@ impl Editor {
                                         )),
                                 )
                                 .child(mono(pal.id.clone(), 11., t.dim).truncate())
-                                .child(note(issues.join("　／　"), t.gold)),
+                                .children(issues.iter().enumerate().map(|(n, issue)| {
+                                    row()
+                                        .gap_2()
+                                        .items_start()
+                                        .child(bold(format!("{}.", n + 1), 12., t.gold).flex_none())
+                                        .child(note(issue.clone(), t.fg).flex_1().min_w_0())
+                                })),
                         )
                         .child(symbol(NEXT, 14., t.dim)),
                     );
@@ -2537,35 +3036,89 @@ impl Editor {
                 }
                 panel = panel.child(rows);
             }
-            Panel::Proof => {
+            Panel::Proof(scroll) => {
                 panel=panel.child(heading("取得経路の判定",cx))
-                    .child(row().gap_2().flex_none().child(bold(s.labels[s.selected].clone(),15.,t.fg))
+                    .child(row().gap_2().flex_none().when_some(self.game.as_ref(),|d,g|d.child(t.badge(pal_edit::studio::verdict(g,&s.world,s.selected,s.current()).label(),t.dim))).child(bold(s.labels[s.selected].clone(),15.,t.fg))
                       .child(mono(s.pal().id.clone(),11.,t.dim).flex_1().min_w_0().truncate()))
                   .child(t.help("proof-hint","取得経路の判定基準","育成条件・レベル・技の実・手術台・出生経路を検査します。配合では親が対象技を装備する前提です。",cx));
                 let mut rows = col()
                     .id(("proof", s.selected))
                     .flex_1()
                     .min_h_0()
-                    .scroll_y(("proof", s.selected))
+                    .overflow_y_scroll()
+                    .follow(scroll)
                     .gap_2();
-                for (label, entries, color) in [
-                    ("矛盾・未確認", &self.report.issues, t.gold),
-                    ("取得経路", &self.report.evidence, t.fg),
+                let mut first_reason = true;
+                for (label, entries, color, issues) in [
+                    ("矛盾・未確認", &self.report.issues, t.gold, true),
+                    ("取得経路", &self.report.evidence, t.fg, false),
                 ] {
                     if entries.is_empty() {
                         continue;
                     }
+                    let target = first_reason;
+                    first_reason = false;
                     rows = rows.child(bold(label, 14., color).flex_none());
-                    for text in entries {
-                        rows = rows.child(
-                            note(text.clone(), t.fg)
-                                .p_3()
-                                .rounded_md()
-                                .bg(rgb(t.surface))
-                                .border_1()
-                                .border_color(rgb(t.line)),
-                        );
-                    }
+                    rows = rows.child(
+                        col()
+                            .id(("proof-list", usize::from(issues)))
+                            .flex_none()
+                            .role(Role::List)
+                            .aria_label(tr(label))
+                            .children(entries.iter().enumerate().map(|(i, text)| {
+                                let link = self
+                                    .report
+                                    .skill_rows
+                                    .iter()
+                                    .find(|(issue, _, _)| issues && *issue == i);
+                                let line = if let Some(&(_, slot, j)) = link {
+                                    let field = match slot {
+                                        SkillSlot::Passive => Field::Passive,
+                                        SkillSlot::Equipped => Field::Equipped,
+                                        SkillSlot::Learned => Field::Learned,
+                                    };
+                                    act(("proof-skill", i), cx, move |e, _| {
+                                        let cue = Cue::Skill(field, j);
+                                        e.panel = Panel::Roster;
+                                        e.interaction.jump.set(Some(cue));
+                                        e.effects.show(cue, e.animate);
+                                    })
+                                    .hover(move |d| d.bg(rgb(t.hover)))
+                                } else {
+                                    row()
+                                        .id((
+                                            if issues {
+                                                "proof-issue"
+                                            } else {
+                                                "proof-source"
+                                            },
+                                            i,
+                                        ))
+                                        .role(Role::ListItem)
+                                };
+                                line.rounded_md()
+                                    .when(target && i == 0, |d| {
+                                        d.when_some(self.cue_phase(Cue::Proof), |d, p| {
+                                            d.shadow(vec![
+                                                lighting::glow(
+                                                    t.fg,
+                                                    0.24 * lighting::flare(p),
+                                                    8.,
+                                                    1.,
+                                                )
+                                                .inset(),
+                                            ])
+                                        })
+                                    })
+                                    .aria_label(tr(text.clone()))
+                                    .gap_3()
+                                    .py_2()
+                                    .items_start()
+                                    .child(mono(format!("{}", i + 1), 12., color))
+                                    .child(note(text.clone(), t.fg).flex_1().min_w_0())
+                                    .when(link.is_some(), |d| d.child(symbol(NEXT, 14., t.dim)))
+                            })),
+                    );
                 }
                 panel = panel.child(rows);
             }
@@ -2597,7 +3150,7 @@ impl Editor {
                             .child(gap())
                             .child(t.mini(
                                 "export-history",
-                                Icon::Download,
+                                Icon::Export,
                                 "変更履歴をJSONに保存（名前や設定値を含みます）",
                                 t.fg,
                                 cx,
@@ -2638,7 +3191,7 @@ impl Editor {
                 }
                 if counts[2] > 0 && counts[0] + counts[1] > 0 {
                     files = files.child(note(
-                        "グローバル保管とワールドフォルダを同じ出力先に並べます。",
+                        "グローバルパルボックスとワールドフォルダを同じ出力先に並べます。",
                         t.dim,
                     ));
                 }
@@ -2673,15 +3226,20 @@ impl Editor {
                             )),
                     );
                 }
-                if s.world.pending() && s.rollback.is_some() {
-                    files = files.child(t.tool(
-                        "rollback",
-                        Icon::Reset,
-                        "直前の一括操作を戻す",
-                        t.fg,
-                        cx,
-                        |e, _| e.rollback(),
-                    ));
+                for (redo, id, icon) in [
+                    (false, "undo-step", Icon::ChevronLeft),
+                    (true, "redo-step", Icon::ChevronRight),
+                ] {
+                    if self.timeline.available(redo) > 0 {
+                        files = files.child(t.tool(
+                            id,
+                            icon,
+                            self.timeline.next_label(redo),
+                            t.fg,
+                            cx,
+                            move |e, _| e.time_step(redo),
+                        ));
+                    }
                 }
                 panel = panel.child(files);
                 let mut rows = col()
@@ -2717,7 +3275,7 @@ impl Editor {
                     let p = &s.world.pals[i];
                     let g = self.game.as_ref().unwrap();
                     let changes = s.edit_summary(g, i, false);
-                    let safe = g.validate_change(&s.world, i, st, Mode::Normal).is_ok();
+                    let safe = s.standard_change(g, i, st);
                     rows = rows.child(
                         act(("changed", i), cx, move |e, _| e.reveal(i))
                             .aria_label(tr(format!(
@@ -2726,7 +3284,7 @@ impl Editor {
                                 place(p.location),
                                 s.world.slot_text(p),
                                 changes.len(),
-                                if safe { "" } else { "　Extended" }
+                                if safe { "" } else { "　Extended mode" }
                             )))
                             .bg(rgb(t.surface))
                             .p_3()
@@ -2755,6 +3313,10 @@ impl Editor {
                                             row()
                                                 .id(("changed-values", i))
                                                 .role(Role::List)
+                                                .aria_label(tr(format!(
+                                                    "{}　変更一覧",
+                                                    s.labels[i]
+                                                )))
                                                 .flex_wrap()
                                                 .gap_x_3()
                                                 .gap_y_1()
@@ -2763,7 +3325,7 @@ impl Editor {
                                         ),
                                     ),
                             )
-                            .when(!safe, |d| d.child(t.badge("Extended", t.gold))),
+                            .when(!safe, |d| d.child(t.badge("Extended mode", t.gold))),
                     );
                 }
                 panel = panel.child(rows).child(t.button(
@@ -2772,20 +3334,27 @@ impl Editor {
                     t.gold,
                     cx,
                     |e, cx| {
-                        if confirm("すべての変更を破棄し、読込時の状態に戻しますか？")
+                        if confirm("すべての変更を破棄し、読み込み時の状態に戻しますか？")
                         {
                             if let Some(s) = e.data.as_ref()
                                 && s.world.pending()
                             {
-                                e.load_world(s.dir.clone(), cx);
+                                e.discard_structural(cx);
                                 return;
+                            }
+                            if let Some(s) = &e.data {
+                                e.timeline.snapshot(s.clone());
                             }
                             e.cancel_copies(true);
                             let s = e.data.as_mut().unwrap();
                             s.edits.clear();
+                            s.summary_validation.get_mut().clear();
                             s.issues = s.original_issues.clone();
-                            let i = s.selected;
-                            e.select(i);
+                            if let Some(i) = s.selection() {
+                                e.select(i);
+                            } else {
+                                e.panel = Panel::Roster;
+                            }
                             e.warning = false;
                             e.notice = "変更を破棄しました".into();
                         }
@@ -2806,6 +3375,15 @@ impl Editor {
                     ))
                     .child(self.filter_row(window, cx))
                     .child(self.skill_filters(items, passive, cx))
+                    .when(
+                        k.is_none() && f.values(s.current()).len() >= f.limit(),
+                        |d| {
+                            d.child(note(
+                                "空き枠がありません。先に外すか交換してください",
+                                t.gold,
+                            ))
+                        },
+                    )
                     .child(note(
                         match f {
                             Field::Equipped => "選んだ技は習得技にも追加されます。",
@@ -2855,12 +3433,20 @@ impl Editor {
                     }
                     let key = item.id.clone();
                     let enabled = item.valid;
+                    let reason = if enabled {
+                        "押すと選択"
+                    } else if item.full {
+                        "空き枠がありません。先に外すか交換してください"
+                    } else {
+                        "取得できません"
+                    };
                     let card = act(("choice", j), cx, move |e, _| {
                         if !enabled {
                             return;
                         }
                         e.choose_skill(f, k, &key);
                     })
+                    .aria_label(tr(format!("{}　{}　{reason}", item.name, item.source)))
                     .w_full()
                     .gap_2()
                     .px_3()
@@ -2901,7 +3487,7 @@ impl Editor {
                                     .into_any_element()
                             } else if item.route.is_empty() {
                                 // Why it cannot be chosen stays in full.
-                                note(item.source.clone(), t.disabled).into_any_element()
+                                note(item.source.clone(), t.dim).into_any_element()
                             } else {
                                 self.breed_chain(&item.route, item.source.clone(), j)
                                     .into_any_element()
@@ -2910,11 +3496,7 @@ impl Editor {
                     .skill_hint(
                         self.skill_tip(&item.id, passive)
                             .source(item.source.clone())
-                            .note(if enabled {
-                                "押すと選択"
-                            } else {
-                                "取得できません"
-                            }),
+                            .note(reason),
                     )
                     .child(
                         if enabled {
@@ -2924,7 +3506,44 @@ impl Editor {
                         }
                         .view(16., if enabled { t.fg } else { t.disabled }),
                     );
-                    rows = rows.child(card);
+                    let open = self.interaction.evidence == Some(j);
+                    rows = rows.child(
+                        row()
+                            .gap_1()
+                            .flex_none()
+                            .items_center()
+                            .child(card.flex_1().min_w_0())
+                            .child(t.toggle_tool(
+                                ("skill-why", j),
+                                Icon::InfoCircle,
+                                "判定を見る",
+                                open,
+                                cx,
+                                move |e, _| {
+                                    e.interaction.evidence = (!open).then_some(j);
+                                },
+                            )),
+                    );
+                    if open {
+                        let level = s.current().level.unwrap_or(1);
+                        let mut detail = col()
+                            .gap_1()
+                            .p_3()
+                            .flex_none()
+                            .rounded_md()
+                            .bg(rgb(t.soft))
+                            .child(bold(
+                                format!("{} · Lv.{level} · {}", s.labels[s.selected], tr(reason)),
+                                12.,
+                                t.fg,
+                            ))
+                            .child(note(item.source.clone(), t.fg))
+                            .child(mono(item.id.clone(), 11., t.dim).truncate());
+                        if let Some(text) = description {
+                            detail = detail.child(note(text, t.dim));
+                        }
+                        rows = rows.child(detail);
+                    }
                     count += 1;
                 }
                 if count == 0 {
@@ -3017,6 +3636,7 @@ impl Editor {
         if self.motion.moving() {
             self.theme_fade = Some((self.colors, to, std::time::Instant::now()));
         } else {
+            self.theme_fade = None;
             self.colors = to;
         }
     }
@@ -3038,32 +3658,48 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !matches!(self.panel, Panel::Settings(_) | Panel::Preferences(_)) {
+            for old in self.map_pieces.drain(..) {
+                cx.drop_image(old, Some(window));
+            }
+        }
         if self.refresh_theme {
             self.recolor(window);
             self.refresh_theme = false;
         }
+        crate::typography::begin_frame(window, self.preview_text_size());
+        self.sync_interaction(window, cx);
         self.fade_theme(window);
         self.ensure_dex(cx);
         self.ensure_sheets(cx);
+        if let Panel::Settings(c) = &mut self.panel
+            && !self.filter.naming
+        {
+            c.sync_list(&self.filter.text);
+        }
+        self.sync_preset_dialog(window, cx);
         self.keep_keys(window, cx);
+        if self.busy && self.feedback.phase.is_some() {
+            window.request_animation_frame();
+        }
+        self.sync_popup(window, cx);
         keys_ui::begin(window, cx, self.colors);
         let t = self.colors;
-        if !matches!(
-            self.panel,
-            Panel::Training(Page::Rename | Page::Experience)
-                | Panel::Settings(_)
-                | Panel::Preferences(_)
-        ) && self.filter.naming
-        {
+        if !matches!(self.panel, Panel::Settings(_) | Panel::Preferences(_)) && self.filter.naming {
             self.filter.clear();
         }
         self.scale = window.scale_factor();
         FIT_SCALE.with(|c| c.set(self.scale));
         self.animate = self.motion.moving();
+        self.effects.begin_frame(
+            self.animate,
+            self.data.as_ref().and_then(Session::selection),
+        );
+        keys_ui::set_focus_light(self);
         glass::set_mode(glass::see_through(), self.animate);
-        // The opening screen covers everything until it starts to slide.
+        // Lay out the header as soon as the opening logo starts its flight.
         let splash = self.splash(window, cx);
-        if self.splash.as_ref().is_some_and(|s| !s.sliding()) {
+        if self.splash.as_ref().is_some_and(|s| !s.departing()) {
             // Only the footer shows beside it.
             return col()
                 .size_full()
@@ -3088,7 +3724,9 @@ impl Render for Editor {
         // A new screen or tab rises into place.
         let key = self.view_key();
         self.screen_shift.see(key, 0.);
-        let body = if let Panel::Compare(view) = &self.panel {
+        let body = if matches!(self.panel, Panel::Studio) {
+            self.studio_body(window, cx)
+        } else if let Panel::Compare(view) = &self.panel {
             self.comparison(self.data.as_ref().unwrap(), *view, cx)
         } else if let Panel::Transform(view) = &self.panel {
             self.transform_body(view, window, cx)
@@ -3112,19 +3750,11 @@ impl Render for Editor {
                 .flex_1()
                 .min_h_0()
                 .when(!s.world.global_only(), |d| {
-                    d.child(
-                        self.party(s, f32::from(window.viewport_size().width) < 1120., cx)
-                            .region(),
-                    )
+                    d.child(self.party(s, window, cx).region())
                 })
-                .child(self.center(s, window, cx).region())
+                .child(self.center(s, window, cx).center_region())
                 .child(
-                    if s.multi
-                        && matches!(
-                            self.panel,
-                            Panel::Roster | Panel::Arrange(_) | Panel::Labels
-                        )
-                    {
+                    if s.multi && matches!(self.panel, Panel::Roster | Panel::Arrange(_)) {
                         self.multi_view(s, cx)
                     } else if let Some(info) = self.storage_info(s) {
                         info
@@ -3133,54 +3763,101 @@ impl Render for Editor {
                         let mut shift = self.detail_shift.get();
                         shift.see(s.selected as u64, 0.);
                         self.detail_shift.set(shift);
-                        shift.enter(self.detail(s, cx), self.animate)
+                        shift.enter(self.detail(s, window, cx), self.animate)
                     }
                     .region(),
                 )
         } else {
             self.start(cx)
         };
+        let body = if self.busy && self.dex_request.is_some() {
+            let mut placeholders = col()
+                .flex_1()
+                .min_w_0()
+                .p_5()
+                .gap_3()
+                .overflow_hidden()
+                .child(bold("ゲーム図鑑", 16., t.fg))
+                .child(txt(self.notice.clone(), 12., t.dim));
+            for _ in 0..8 {
+                let mut line = row().gap_3().flex_none();
+                for _ in 0..4 {
+                    line = line.child(
+                        row()
+                            .flex_1()
+                            .p_3()
+                            .gap_2()
+                            .bg(rgb(t.surface))
+                            .rounded_md()
+                            .child(div().size(px(34.)).bg(rgb(t.soft)).rounded_full())
+                            .child(div().flex_1().h(px(10.)).rounded_md().bg(rgb(t.soft))),
+                    );
+                }
+                placeholders = placeholders.child(line);
+            }
+            placeholders
+        } else {
+            body
+        };
         let body = self.screen_shift.enter(body, self.animate);
         if [
             self.screen_shift,
-            self.grid_shift.get(),
+            self.grid_shift[0].get(),
+            self.grid_shift[1].get(),
             self.detail_shift.get(),
         ]
         .iter()
         .any(|s| s.progress(self.animate) < 1.)
         {
-            window.request_animation_frame();
+            self.effects.moving.set(true);
         }
         self.load_dex_pics(cx);
+        self.load_setting_pictures(cx);
         let mut bottom = self.status_bar(cx);
         if !matches!(self.panel, Panel::Preferences(_)) {
             bottom = bottom.pr_0().child(self.theme_switcher(cx));
         }
+        let top = self
+            .top(window, cx)
+            .when_some(self.splash.as_ref(), |d, splash| {
+                d.opacity(splash.header_opacity())
+            })
+            .region();
         self.next_effect_frame(window, cx);
+        let popup = self.popup_layer(window, cx);
         col()
             .size_full()
             .track_focus(&self.grid_focus)
-            .on_key_down(cx.listener(Self::tab_key))
-            .on_key_down(cx.listener(Self::step_key))
-            .on_key_down(cx.listener(Self::roster_key))
-            .on_key_down(cx.listener(Self::top_key))
+            .when(self.preset_view.is_none() && popup.is_none(), |d| {
+                d.on_key_down(cx.listener(Self::tab_key))
+                    .on_key_down(cx.listener(Self::step_key))
+                    .on_key_down(cx.listener(Self::roster_key))
+                    .on_key_down(cx.listener(Self::top_key))
+            })
             .bg(rgb(t.base))
             .font(sans())
             .text_color(rgb(t.fg))
             .child(
-                // The opening screen slides off this part; the footer stays.
+                // The opening overlay leaves the footer visible.
                 col()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.top(window, cx).region())
+                    .child(top)
+                    .children(self.warning_banner(cx))
+                    .children(self.recovery_actions(cx))
                     .child(body.region())
-                    .child(keys_ui::scrollbars(t))
+                    .when(self.preset_view.is_none() && popup.is_none(), |d| {
+                        d.child(keys_ui::scrollbars(t))
+                    })
+                    .child(slider_ui::capture(cx))
                     .children(splash),
             )
             .child(bottom.region())
             .children(self.card_menu(window, cx))
+            .children(self.preset_dialog(window, cx))
+            .children(popup)
             .child(
                 canvas(
                     |_, window, _| keys_ui::follow_focus(window),

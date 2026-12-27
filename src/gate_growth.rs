@@ -1,4 +1,5 @@
 use super::{Game, Mode, Report};
+use crate::gate::limits;
 use crate::{
     learn::Growth,
     save::{FEMALE, MALE, Pal, Training, WORK_COUNT, WORK_IDS},
@@ -31,7 +32,31 @@ pub fn gender_name(value: &str) -> &'static str {
     }
 }
 
+/// Validated range for saves understood by the editor.
+pub const PAL_LEVEL_LIMIT: u8 = crate::gate::limits::LEVEL;
 impl Game {
+    pub fn pal_level_limit(&self) -> u8 {
+        let n = self.settings.number("CharacterMaxLevel");
+        if n.is_finite() && n >= 1. && n.fract() == 0. {
+            (n as u8).min(PAL_LEVEL_LIMIT)
+        } else {
+            PAL_LEVEL_LIMIT
+        }
+    }
+
+    pub fn gender_percentages(&self, id: &str) -> Option<(i32, i32)> {
+        match self
+            .learn
+            .growth
+            .get(&id.to_ascii_lowercase())?
+            .male_percent
+        {
+            -1 => Some((0, 0)),
+            n @ 0..=100 => Some((n, 100 - n)),
+            _ => None,
+        }
+    }
+
     pub fn growth(&self, p: &Pal) -> Option<&Growth> {
         self.learn.growth.get(&p.id.to_ascii_lowercase())
     }
@@ -112,7 +137,7 @@ impl Game {
         rank: u8,
         mode: Mode,
     ) -> Option<[RangeInclusive<u8>; WORK_COUNT]> {
-        if !(1..=5).contains(&rank) {
+        if !(1..=limits::RANK).contains(&rank) {
             return None;
         }
         let spec = self.growth(p)?;
@@ -193,10 +218,10 @@ impl Game {
 
     pub(super) fn audit_training(&self, p: &Pal, t: &Training, report: &mut Report) {
         report.issues.extend(self.growth_issues(p, t, None));
-        if !(1..=5).contains(&t.rank) {
+        if !(1..=limits::RANK).contains(&t.rank) {
             report.issues.push("濃縮　ランクが範囲外です".into());
         }
-        if t.souls.iter().any(|&n| n > 20) {
+        if t.souls.iter().any(|&n| n > limits::SOUL) {
             report
                 .issues
                 .push("パルソウル　強化段階の上限は 20 です".into());
@@ -252,7 +277,7 @@ impl Report {
     /// Retained progress is independent of acquisition. Training::validate
     /// checks any change to the rank or its progress against the current table.
     pub(super) fn with_progress(mut self, t: &Training) -> Self {
-        if (1..=5).contains(&t.rank) && t.progress > 0 && t.progress >= t.next_rank() {
+        if (1..=limits::RANK).contains(&t.rank) && t.progress > 0 && t.progress >= t.next_rank() {
             self.issues.push(if t.rank == 5 {
                 format!("濃縮　★4 に進捗 {} が残っています。ランクを維持して 0 に戻せます",t.progress)
             } else {

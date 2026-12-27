@@ -1,5 +1,5 @@
 //! Bring Pals back to full fullness and SAN (and HP in cheat mode), one at
-//! a time from the detail sheet or all at once from the toolbar.
+//! a time from the detail sheet or all at once from the command palette.
 use super::*;
 
 impl Editor {
@@ -23,7 +23,18 @@ impl Editor {
             && v.hp
                 .zip(g.pal_stats(p, s.stats(i)))
                 .is_some_and(|(hp, sheet)| hp / 1000 < sheet[0].total);
-        hp || v.sanity.is_some_and(|x| x < 100)
+        let state = &s.stats(i).training;
+        let treatment = self.mode == Mode::Cheat
+            && (matches!(state.health, 1 | 2)
+                || (state.health == 3 && g.estimated_hp(p).is_some())
+                || state.sick.is_some_and(|i| i < 7)
+                || (matches!(state.hunger, 1 | 2)
+                    && v.stomach
+                        .zip(food)
+                        .is_some_and(|(now, max)| i64::from(now) <= max as i64)));
+        treatment
+            || hp
+            || v.sanity.is_some_and(|x| x < 100)
             || v.stomach
                 .zip(food)
                 .is_some_and(|(now, max)| i64::from(now) < max as i64)
@@ -41,7 +52,7 @@ impl Editor {
         };
         if only.is_none()
             && !confirm(&format!(
-                "手持ちパル・パルボックス・同じギルドの拠点にいるパルの{hp}を最大まで回復しますか？\n戦闘不能の蘇生と病気の治療は Extended mode で行います。\n保存までは「変更」で取り消せます。"
+                "手持ちパル・パルボックス・同じギルドの拠点にいるパルの{hp}を最大まで回復しますか？\n蘇生と負傷・空腹・病気の治療は Extended mode で行います。\n保存までは「変更」で取り消せます。"
             ))
         {
             return;
@@ -49,15 +60,13 @@ impl Editor {
         let game = game.clone();
         let world = s.world.clone();
         let edits = s.edits.clone();
-        let labels = s.labels.clone();
         let mode = self.mode;
         let dir = s.dir.clone();
         let player = s.player;
-        let focus = s
-            .world
-            .pals
-            .get(only.unwrap_or(s.selected))
-            .map(|p| (p.player, p.location, p.slot));
+        let focus = only
+            .or_else(|| s.selection())
+            .and_then(|i| s.world.pals.get(i))
+            .map(|p| world.pal_key(p));
         self.run(
             cx,
             "回復できる個体と最大値を確認しています…",
@@ -67,14 +76,34 @@ impl Editor {
                 } else {
                     Arc::new(world.materialize(&game, mode, &edits)?)
                 };
-                let (next, n) = base.restore_pals(player, &game, mode, only)?;
-                let details: Vec<Detail> = base
+                let target = only
+                    .map(|_| {
+                        focus
+                            .and_then(|key| base.find_pal(key))
+                            .context("編集後の個体を特定できません")
+                    })
+                    .transpose()?;
+                let (next, n) = base.restore_pals(player, &game, mode, target)?;
+                let selected = focus.and_then(|key| next.find_pal(key));
+                let next = Session::from_world(Some(&game), &dir, next, false)?;
+                let before: BTreeMap<_, _> = base
                     .pals
                     .iter()
-                    .zip(&next.pals)
+                    .filter(|p| {
+                        matches!(
+                            p.location,
+                            Location::Party | Location::Box | Location::Camp(_)
+                        )
+                    })
+                    .map(|p| (base.pal_key(p), p))
+                    .collect();
+                let details: Vec<Detail> = next
+                    .world
+                    .pals
+                    .iter()
                     .enumerate()
-                    .filter(|(_, (a, b))| a.vitals != b.vitals)
-                    .map(|(i, (a, b))| {
+                    .filter_map(|(i, b)| {
+                        let a = *before.get(&next.world.pal_key(b))?;
                         let (x, y) = (a.vitals, b.vitals);
                         let mut changes = vec![];
                         let show = |v: Option<i64>| v.map_or("-".into(), |v| v.to_string());
@@ -99,27 +128,59 @@ impl Editor {
                                 show(y.sanity.map(i64::from)),
                             ));
                         }
-                        let name = labels.get(i).cloned().unwrap_or_default();
-                        Detail::new(
+                        let (old, new) = (&a.stats.training, &b.stats.training);
+                        use pal_edit::save::{HEALTHS, HUNGERS, SICKNESSES};
+                        let condition = |key: Option<&str>| {
+                            key.map_or_else(
+                                || "なし".to_string(),
+                                |key| {
+                                    game.ui_text(&format!("COMMON_CONDITION_NAME_{key}"))
+                                        .unwrap_or(key)
+                                        .to_owned()
+                                },
+                            )
+                        };
+                        for (title, a, b) in [
+                            (
+                                "負傷",
+                                HEALTHS.get(old.health as usize).filter(|_| old.health != 0),
+                                HEALTHS.get(new.health as usize).filter(|_| new.health != 0),
+                            ),
+                            (
+                                "空腹",
+                                HUNGERS.get(old.hunger as usize).filter(|_| old.hunger != 0),
+                                HUNGERS.get(new.hunger as usize).filter(|_| new.hunger != 0),
+                            ),
+                            (
+                                "病気",
+                                old.sick.and_then(|i| SICKNESSES.get(i as usize)),
+                                new.sick.and_then(|i| SICKNESSES.get(i as usize)),
+                            ),
+                        ] {
+                            if a != b {
+                                changes.push(Change::set(
+                                    title,
+                                    condition(a.copied()),
+                                    condition(b.copied()),
+                                ));
+                            }
+                        }
+                        if changes.is_empty() {
+                            return None;
+                        }
+                        let name = &next.labels[i];
+                        Some(Detail::new(
                             "",
                             format!("{name}　{} {} 番", place(a.location), a.slot),
                             changes,
-                        )
+                        ))
                     })
                     .collect();
                 let entry = JournalEntry {
                     title: format!("パルを回復　{n} 体"),
                     details: details.into(),
                 };
-                let selected = next
-                    .pals
-                    .iter()
-                    .position(|p| Some((p.player, p.location, p.slot)) == focus);
-                Ok((
-                    Session::from_world(Some(&game), &dir, next, false)?,
-                    selected,
-                    entry,
-                ))
+                Ok((next, selected, entry))
             },
             move |e, (next, selected, entry)| e.finish_action(next, selected, entry),
         );

@@ -26,8 +26,8 @@ struct Custom {
     health: u8,
     hunger: u8,
     sick: Option<u8>,
-    /// The open list of choices: for which slot, and the valid ids.
-    picking: Option<(SkillSlot, Vec<String>)>,
+    /// The open list of choices: for which slot, with the current gate results.
+    picking: Option<(SkillSlot, Vec<SkillChoice>)>,
 }
 
 /// The chosen values on a fresh row of this species at this level, checked
@@ -62,7 +62,6 @@ struct Candidate {
     category: usize,
     stock: Option<Stock>,
     query: String,
-    locked: bool,
     /// The game's element numbers, 1 (無) to 9 (竜); 0 is none.
     elements: [u8; 2],
 }
@@ -70,6 +69,13 @@ struct Candidate {
 /// Element names by the game's number, for labels and speech.
 pub(super) const ELEMENT_NAMES: [&str; 10] =
     ["", "無", "炎", "水", "草", "雷", "氷", "地", "闇", "竜"];
+pub(super) fn element_label(index: u8) -> &'static str {
+    ELEMENT_NAMES
+        .get(usize::from(index))
+        .copied()
+        .unwrap_or("不明")
+}
+
 pub(crate) struct Create {
     template: Option<(Preset, String)>,
     catalog: Vec<Candidate>,
@@ -123,6 +129,10 @@ pub(crate) fn warm(g: Arc<Game>) {
     });
 }
 
+fn any_level(top: u8, mut passes: impl FnMut(u8) -> bool) -> bool {
+    passes(1) || (top > 1 && passes(top)) || (2..top).any(passes)
+}
+
 fn make_shelf(g: &Game) -> Result<Shelf> {
     let mut catalog = vec![];
     let mut shops = BTreeSet::new();
@@ -139,7 +149,7 @@ fn make_shelf(g: &Game) -> Result<Shelf> {
         let mut query = format!("{} {} {}", c.name, c.id, c.npc.as_deref().unwrap_or(""));
         if let Some(info) = g.learn.pal_info.get(&raw) {
             query.push('\n');
-            query.push_str(info);
+            query.push_str(&super::roster_ui::pal_search_info(info));
         }
         let category = if let Some(s) = &stock {
             if shops.contains(&(raw.clone(), s.table.clone())) {
@@ -170,7 +180,7 @@ fn make_shelf(g: &Game) -> Result<Shelf> {
             0
         };
         let allowed = |mode| {
-            [1, 80].into_iter().any(|level| {
+            any_level(g.pal_level_limit(), |level| {
                 g.generation_preview(&c.id, c.npc.as_deref(), level, mode)
                     .is_ok()
             })
@@ -199,7 +209,6 @@ fn make_shelf(g: &Game) -> Result<Shelf> {
                 category,
                 stock,
                 query: fold(&query),
-                locked: false,
                 elements,
             },
             !locked,
@@ -219,7 +228,7 @@ fn make_shelf(g: &Game) -> Result<Shelf> {
     })
 }
 
-const GROUPS: [&str; 5] = ["パル", "ボス・特殊", "人間", "道具商人", "パル商人"];
+const GROUPS: [&str; 5] = ["パル", "アルファ・特殊", "人間", "道具商人", "パル商人"];
 /// A catalog card and the space between cards.
 const TILE_W: f32 = 108.;
 const TILE_H: f32 = 116.;
@@ -239,8 +248,9 @@ impl Create {
     }
     /// The page shown, kept inside the pages there are.
     fn shown_page(&self) -> usize {
-        self.page
-            .min(self.rows.len().saturating_sub(1) / self.per_page())
+        self.selected
+            .and_then(|i| self.rows.iter().position(|v| *v == i))
+            .map_or(0, |pos| pos / self.per_page())
     }
     fn build(g: &Arc<Game>, mode: Mode, targets: Vec<Target>) -> Result<Self> {
         let mut targets = targets;
@@ -260,15 +270,11 @@ impl Create {
             .catalog
             .iter()
             .filter(|(_, normal)| *normal || mode == Mode::Cheat)
-            .map(|(c, normal)| Candidate {
-                locked: mode == Mode::Normal && !normal,
-                ..c.clone()
-            })
+            .map(|(c, _)| c.clone())
             .collect();
         // Paldeck order, as the game lists pals; people and merchants by name.
         catalog.sort_by_cached_key(|c| {
             (
-                c.locked,
                 g.dex_order(&c.character.id),
                 c.character.name.clone(),
                 c.character.id.clone(),
@@ -355,18 +361,13 @@ impl Create {
     }
     fn request(&self, player: usize) -> Result<Generate> {
         let c = &self.catalog[self.selected.context("生成する個体を選択してください")?];
-        ensure!(
-            !c.locked,
-            "この個体の生成には設定で Extended mode を有効にしてください"
-        );
+
         let t = &self.targets[self.target];
-        let first = if self.first == 0 {
-            0
-        } else {
-            *t.free
-                .get(self.first - 1)
-                .context("開始位置が空いていません")?
-        };
+        ensure!(!t.free.is_empty(), "空き枠がありません");
+        if self.first == 0 {
+            ensure!(t.free.len() >= self.count, "空き枠が足りません");
+        }
+        let first = first_slot(&t.free, self.first).context("開始位置が空いていません")?;
         ensure!(
             t.free.len().saturating_sub(self.first.saturating_sub(1)) >= self.count,
             "指定した位置からの空き枠が足りません"
@@ -513,14 +514,14 @@ impl Editor {
                 .min_h_0()
                 .scroll_y("template-preview")
                 .gap_3();
-            for (part, name, value) in preset_ui::summary(preset, self.game.as_ref().unwrap()) {
+            for (name, value) in self.template_summary(preset) {
                 rows = rows.child(
                     row()
                         .flex_none()
                         .items_start()
                         .gap_3()
                         .child(txt(name, 13., t.dim).w(px(110.)).flex_none())
-                        .child(self.preset_value(preset, part, value).flex_1().min_w_0()),
+                        .child(value.flex_1().min_w_0()),
                 );
             }
             return row()
@@ -543,7 +544,7 @@ impl Editor {
                                 .child(gap())
                                 .child(t.tool(
                                     "template-catalog",
-                                    Icon::Grid,
+                                    Icon::Template,
                                     "通常の個体生成に戻る",
                                     t.fg,
                                     cx,
@@ -556,7 +557,13 @@ impl Editor {
                 )
                 .child(self.creation_detail(page, cx));
         }
-        let mut tabs = row().gap_1().flex_none().flex_wrap();
+        let mut tabs = row()
+            .id("create_ui-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("個体を生成"))
+            .gap_1()
+            .flex_none()
+            .flex_wrap();
         for (i, name) in GROUPS.iter().enumerate() {
             let selected = i == page.category;
             let n = page.catalog.iter().filter(|c| c.category == i).count();
@@ -691,18 +698,13 @@ impl Editor {
                 .elements
                 .iter()
                 .filter(|&&e| e != 0)
-                .map(|&e| ELEMENT_NAMES[usize::from(e)])
+                .map(|&e| element_label(e))
                 .collect::<Vec<_>>()
                 .join("・");
             let speech = [
                 c.character.name.as_str(),
                 elements.as_str(),
                 subtitle.as_str(),
-                if c.locked {
-                    "Extended mode で生成可能"
-                } else {
-                    ""
-                },
             ]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -714,6 +716,7 @@ impl Editor {
                         p.selected = Some(i)
                     }
                 })
+                .hint(t, speech.clone())
                 .aria_label(tr(speech))
                 .aria_selected(selected)
                 .relative()
@@ -745,22 +748,14 @@ impl Editor {
                                     .filter_map(|&e| self.element_pic(e, ELEMENT_INLINE)),
                             ),
                         )
-                        .child(gap())
-                        .when(c.locked, |d| d.child(symbol(LOCK, 12., t.dim))),
+                        .child(gap()),
                 )
+                .child(page.avatar(&c.character, 60., self))
                 .child(
-                    page.avatar(&c.character, 60., self)
-                        .when(c.locked, |d| d.opacity(0.55)),
-                )
-                .child(
-                    bold(
-                        c.character.name.clone(),
-                        12.,
-                        if c.locked { t.dim } else { t.fg },
-                    )
-                    .max_w_full()
-                    .px(px(2.))
-                    .truncate(),
+                    bold(c.character.name.clone(), 12., t.fg)
+                        .max_w_full()
+                        .px(px(2.))
+                        .truncate(),
                 ),
             );
         }
@@ -801,7 +796,8 @@ impl Editor {
                             },
                             _,
                         ) => format!("Lv.{min_level}〜{max_level}"),
-                        _ => item.id.clone(),
+                        (Kind::Items { currency: None }, Some(n)) => format!("{n} 金貨"),
+                        _ => "価格不明".to_owned(),
                     };
                     line = line.child(
                         act(("show-sellers", r * cols + j), cx, move |e, _| {
@@ -910,7 +906,7 @@ impl Editor {
             .child(txt("属性", 12., t.dim).mr_1());
         for e in 1..=9u8 {
             let on = page.element == Some(e);
-            let name = ELEMENT_NAMES[usize::from(e)];
+            let name = element_label(e);
             let glyph = self.element_pic(e, ELEMENT_BUTTON);
             chips = chips.child(
                 act(("element-filter", usize::from(e)), cx, move |ed, _| {
@@ -920,7 +916,6 @@ impl Editor {
                     }
                 })
                 .checked(Role::CheckBox, on)
-                .aria_label(tr(format!("属性で絞り込む　{name}")))
                 .size(px(30.))
                 .border_1()
                 .border_color(rgb(if on { t.fg } else { t.line }))
@@ -940,7 +935,8 @@ impl Editor {
                             ""
                         }
                     ),
-                ),
+                )
+                .aria_label(tr(format!("属性で絞り込む　{name}"))),
             );
         }
         chips
@@ -958,6 +954,9 @@ impl Editor {
         }
         let Some(i) = p.selected else { return };
         let id = p.catalog[i].character.id.clone();
+        if p.custom.as_ref().is_some_and(|k| k.species == id) {
+            return;
+        }
         match g.generation_preview(&id, None, p.level, mode) {
             Ok(pal) => {
                 p.custom = Some(Custom {
@@ -989,6 +988,20 @@ impl Editor {
 
     /// Open (or close) the valid choices for a passive or move slot.
     fn custom_pick(&mut self, slot: SkillSlot) {
+        if let Some(k) = self.custom()
+            && k.picking.as_ref().is_some_and(|(s, _)| *s == slot)
+        {
+            k.picking = None;
+            return;
+        }
+        self.load_custom_choices(slot);
+    }
+    fn refresh_creation(&mut self) {
+        if let Some((slot, _)) = self.custom().and_then(|k| k.picking.take()) {
+            self.load_custom_choices(slot);
+        }
+    }
+    fn load_custom_choices(&mut self, slot: SkillSlot) {
         let Some(g) = self.game.clone() else { return };
         let mode = self.mode;
         let Panel::Create(p) = &self.panel else {
@@ -996,10 +1009,6 @@ impl Editor {
         };
         let level = p.level;
         let Some(k) = self.custom() else { return };
-        if k.picking.as_ref().is_some_and(|(s, _)| *s == slot) {
-            k.picking = None;
-            return;
-        }
         let k = k.clone();
         let Ok(base) = g.generation_preview(&k.species, None, level, mode) else {
             return;
@@ -1010,19 +1019,22 @@ impl Editor {
         for m in &k.equipped {
             let _ = g.apply_skill(&mut st, SkillSlot::Equipped, None, Some(m));
         }
-        let list = g
-            .skill_choices(&base, &st, slot, None, mode)
-            .into_iter()
-            .filter(|c| c.valid)
-            .map(|c| c.id)
-            .collect();
+        let list = g.skill_choices(&base, &st, slot, None, mode);
         if let Some(k) = self.custom() {
             k.picking = Some((slot, list));
         }
     }
 
     fn custom_add(&mut self, slot: SkillSlot, id: String) {
+        self.refresh_creation();
         let Some(k) = self.custom() else { return };
+        if !k
+            .picking
+            .as_ref()
+            .is_some_and(|(s, list)| *s == slot && list.iter().any(|c| c.valid && c.id == id))
+        {
+            return;
+        }
         let (list, limit) = match slot {
             SkillSlot::Passive => (&mut k.passives, 4),
             _ => (&mut k.equipped, 3),
@@ -1030,12 +1042,10 @@ impl Editor {
         if list.len() < limit && !list.iter().any(|v| v.eq_ignore_ascii_case(&id)) {
             list.push(id.clone());
         }
-        let full = list.len() >= limit;
-        if let Some((_, choices)) = &mut k.picking {
-            choices.retain(|v| v != &id);
-        }
-        if full {
+        if list.len() >= limit {
             k.picking = None;
+        } else {
+            self.refresh_creation();
         }
     }
 
@@ -1048,7 +1058,7 @@ impl Editor {
         if n < list.len() {
             list.remove(n);
         }
-        k.picking = None;
+        self.refresh_creation();
     }
 
     /// Talents, sex, passives and moves chosen before generation.
@@ -1056,7 +1066,12 @@ impl Editor {
         let t = self.colors;
         let g = self.game.as_ref().unwrap();
         let active = page.custom.as_ref().filter(|k| k.species == c.id);
-        let mut choice = row().gap_1().flex_none();
+        let mut choice = row()
+            .id("create_ui-choice")
+            .role(Role::RadioGroup)
+            .aria_label(tr("個体を生成"))
+            .gap_1()
+            .flex_none();
         for (j, label) in ["抽選", "指定"].into_iter().enumerate() {
             let on = active.is_some() == (j == 1);
             choice = choice.child(
@@ -1094,7 +1109,12 @@ impl Editor {
             g.can_be(b, pal_edit::save::MALE) && g.can_be(b, pal_edit::save::FEMALE)
         });
         if both {
-            let mut sexes = row().gap_1().flex_none();
+            let mut sexes = row()
+                .id("create_ui-sexes")
+                .role(Role::RadioGroup)
+                .aria_label(tr("性別"))
+                .gap_1()
+                .flex_none();
             for (j, (value, key)) in [
                 (pal_edit::save::MALE, PalIcon::Male),
                 (pal_edit::save::FEMALE, PalIcon::Female),
@@ -1134,12 +1154,8 @@ impl Editor {
         // Conditions to give it, as the status screen tags them (戦闘不能
         // is not offered: it needs the revive timer and no HP).
         {
-            use super::training_ui::{Cond, condition_key, condition_name};
-            let name = |c: Cond| -> String {
-                condition_key(c)
-                    .and_then(|key| g.ui_text(&format!("COMMON_CONDITION_NAME_{key}")))
-                    .map_or_else(|| condition_name(c), str::to_owned)
-            };
+            use super::training_ui::{Cond, condition_label};
+            let name = |c| condition_label(g, c);
             let sick: Vec<Cond> = std::iter::once(Cond::Sick(None))
                 .chain((0..pal_edit::save::SICKNESSES.len() as u8).map(|n| Cond::Sick(Some(n))))
                 .collect();
@@ -1151,7 +1167,12 @@ impl Editor {
             .into_iter()
             .enumerate()
             {
-                let mut chips = row().gap_1().flex_wrap();
+                let mut chips = row()
+                    .id(("custom-state", j))
+                    .role(Role::RadioGroup)
+                    .aria_label(tr(title))
+                    .gap_1()
+                    .flex_wrap();
                 for (n, c) in list.into_iter().enumerate() {
                     let on = match c {
                         Cond::Health(v) => k.health == v,
@@ -1202,7 +1223,7 @@ impl Editor {
         ] {
             let passive = slot == SkillSlot::Passive;
             let key = usize::from(!passive);
-            let mut slots = row().gap_1().flex_wrap().flex_none();
+            let mut slots = col().gap_1().flex_none().items_start();
             for (n, id) in ids.iter().enumerate() {
                 let name = g.name(id, passive);
                 slots = slots.child(
@@ -1210,14 +1231,17 @@ impl Editor {
                         .flex_none()
                         .gap_1()
                         .pl_1()
-                        .h(px(28.))
+                        .w_full()
+                        .min_h(px(28.))
                         .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(t.line))
                         .child(
                             div()
                                 .id(("custom-skill", key * 8 + n))
-                                .child(self.skill_name(id, passive, true, t.surface, 12.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(self.skill_full_name(id, passive))
                                 .skill_hint(self.skill_tip(id, passive)),
                         )
                         .child(
@@ -1235,10 +1259,11 @@ impl Editor {
                 slots = slots.child(
                     act(("custom-add", key), cx, move |e, _| e.custom_pick(slot))
                         .checked(Role::CheckBox, open)
-                        .aria_label(tr(format!(
-                            "{title}を追加　候補を{}",
-                            if open { "閉じる" } else { "開く" }
-                        )))
+                        .aria_label(tr(if open {
+                            format!("{title}の追加候補を閉じる")
+                        } else {
+                            format!("{title}の追加候補を開く")
+                        }))
                         .px_2()
                         .h(px(28.))
                         .gap_1()
@@ -1267,19 +1292,24 @@ impl Editor {
                         t.dim,
                     ));
                 }
-                for (n, id) in list.iter().enumerate() {
+                for (n, choice) in list.iter().enumerate() {
+                    let id = &choice.id;
+                    let enabled = choice.valid;
                     let name = g.name(id, passive);
                     let pick = id.clone();
                     wrap = wrap.child(
                         act(("custom-choice", key * 1000 + n), cx, move |e, _| {
-                            e.custom_add(slot, pick.clone())
+                            if enabled {
+                                e.custom_add(slot, pick.clone())
+                            }
                         })
-                        .aria_label(tr(format!("{title}に追加　{name}")))
                         .px_1()
                         .h(px(26.))
                         .hover(move |d| d.bg(rgb(t.hover)))
-                        .child(self.skill_name(id, passive, true, t.surface, 12.))
-                        .skill_hint(self.skill_tip(id, passive)),
+                        .when(!enabled, |d| d.cursor_not_allowed().opacity(0.65))
+                        .child(self.skill_name(id, passive, enabled, t.surface, 12.))
+                        .skill_hint(self.skill_tip(id, passive).source(choice.source.clone()))
+                        .aria_label(tr(format!("{title}　{name}　{}", choice.source))),
                     );
                 }
                 section = section.child(
@@ -1312,7 +1342,7 @@ impl Editor {
         );
         // Attack, defense, then HP: the order of the pal's detail (the
         // index is where the save keeps each).
-        for (j, label) in [(1usize, "攻撃"), (2, "防御"), (0, "HP")] {
+        for (j, label) in TALENTS {
             let v = k.iv[j];
             let set: slider_ui::SliderSet = std::rc::Rc::new(move |e: &mut Editor, x: i32| {
                 if let Some(k) = e.custom() {
@@ -1372,6 +1402,7 @@ impl Editor {
                 (*lv, accent)
             })
             .collect();
+        let top = self.game.as_ref().unwrap().pal_level_limit();
         let side = 156.;
         div()
             .size(px(side))
@@ -1383,10 +1414,10 @@ impl Editor {
                     move |b, _, window, _| {
                         let r = f32::from(b.size.width) / 2. - 6.;
                         let c0 = b.center();
-                        for i in 0..80u8 {
+                        for i in 0..top {
                             let lv = i + 1;
                             let angle = -std::f32::consts::FRAC_PI_2
-                                + f32::from(i) / 80. * std::f32::consts::TAU;
+                                + f32::from(i) / f32::from(top) * std::f32::consts::TAU;
                             let mark = marks.iter().find(|(l, _)| *l == lv);
                             let reached = lv <= level;
                             let (d, color) = match mark {
@@ -1456,9 +1487,11 @@ impl Editor {
                     .skill_hint(self.skill_tip(id, false).source(format!("Lv.{lv} で習得"))),
             );
         }
-        let set: slider_ui::SliderSet = std::rc::Rc::new(|e: &mut Editor, v: i32| {
+        let top = self.game.as_ref().unwrap().pal_level_limit();
+        let set: slider_ui::SliderSet = std::rc::Rc::new(move |e: &mut Editor, v: i32| {
             if let Panel::Create(p) = &mut e.panel {
-                p.level = v.clamp(1, 80) as u8;
+                p.level = v.clamp(1, i32::from(top)) as u8;
+                e.refresh_creation();
             }
         });
         let bar = self
@@ -1466,7 +1499,7 @@ impl Editor {
                 "level-track",
                 format!("レベル　現在 Lv.{level}"),
                 i32::from(level),
-                1..=80,
+                1..=i32::from(top),
                 t.fg,
                 true,
                 cx,
@@ -1474,13 +1507,15 @@ impl Editor {
             )
             .w_full();
         let mut steps = row().gap_1().flex_none();
+        let max = top.to_string();
+        let max_label = format!("レベルを {top} にする");
         for (j, (label, speech)) in [
             ("1", "レベルを 1 にする"),
             ("−10", "レベルを 10 下げる"),
             ("−1", "レベルを 1 下げる"),
             ("+1", "レベルを 1 上げる"),
             ("+10", "レベルを 10 上げる"),
-            ("80", "レベルを 80 にする"),
+            (max.as_str(), max_label.as_str()),
         ]
         .into_iter()
         .enumerate()
@@ -1490,9 +1525,11 @@ impl Editor {
                     if let Panel::Create(p) = &mut e.panel {
                         p.level = match j {
                             0 => 1,
-                            5 => 80,
-                            _ => (i32::from(p.level) + [0, -10, -1, 1, 10][j]).clamp(1, 80) as u8,
+                            5 => top,
+                            _ => (i32::from(p.level) + [0, -10, -1, 1, 10][j])
+                                .clamp(1, i32::from(top)) as u8,
                         };
+                        e.refresh_creation();
                     }
                 })
                 .aria_label(tr(format!("{speech}　現在 Lv.{level}")))
@@ -1531,7 +1568,7 @@ impl Editor {
                 .relative()
                 .child(page.avatar(c, 30., self).opacity(0.75))
                 .child(mono(
-                    slot.map_or_else(|| "—".into(), |s| (s + 1).to_string()),
+                    slot.map_or_else(|| "—".into(), |s| s.to_string()),
                     10.,
                     t.dim,
                 ));
@@ -1582,7 +1619,7 @@ impl Editor {
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|(lv, _)| (1..=80).contains(lv))
+                .filter(|(lv, _)| (1..=game.pal_level_limit()).contains(lv))
                 .collect()
         };
         // The stage: the pal itself is the focal point.
@@ -1592,7 +1629,7 @@ impl Editor {
                 row()
                     .gap_1()
                     .when_some(self.element_pic(e, ELEMENT_INLINE), |d, g| d.child(g))
-                    .child(txt(ELEMENT_NAMES[usize::from(e)], 12., t.dim)),
+                    .child(txt(element_label(e), 12., t.dim)),
             );
         }
         let stage = col()
@@ -1601,7 +1638,20 @@ impl Editor {
             .flex_none()
             .pt_1()
             .child(self.growth_ring(page, c, &learn))
-            .child(bold(c.name.clone(), 18., t.fg).max_w_full().truncate())
+            .child(
+                bold(c.name.clone(), 18., t.fg)
+                    .max_w_full()
+                    .whitespace_normal(),
+            )
+            .when_some(game.gender_percentages(&c.id), |d, (male, female)| {
+                let name = format!("オス {male}%　メス {female}%");
+                d.child(
+                    txt(name.clone(), 12., t.dim)
+                        .id("sex-odds")
+                        .role(Role::Group)
+                        .aria_label(tr(name)),
+                )
+            })
             .child(elements)
             .child(mono(id, 11., t.dim).max_w_full().truncate());
         let mut content = col()
@@ -1626,7 +1676,13 @@ impl Editor {
             }
         }
         // Where and how many.
-        let mut dest = row().gap_1().flex_none().flex_wrap();
+        let mut dest = row()
+            .id("create_ui-dest")
+            .role(Role::RadioGroup)
+            .aria_label(tr("生成先"))
+            .gap_1()
+            .flex_none()
+            .flex_wrap();
         for (index, a) in page.targets.iter().enumerate() {
             let selected = index == page.target;
             dest = dest.child(
@@ -1656,10 +1712,10 @@ impl Editor {
                 )),
             );
         }
-        let start = if page.first == 0 {
-            "自動".to_string()
-        } else {
-            format!("{} 番", target.free[page.first - 1] + 1)
+        let start = match first_slot(&target.free, page.first) {
+            Some(0) => "自動".to_string(),
+            Some(slot) => format!("{slot} 番"),
+            None => "—".to_string(),
         };
         let stepper = |k: usize,
                        title: &str,
@@ -1804,6 +1860,15 @@ impl Editor {
                         }
                     })
                     .aria_label(tr(format!("{}　扱う商人を探す", item.name)))
+                    .gap_1()
+                    .when_some(
+                        page.goods
+                            .get(&item.id)
+                            .or_else(|| page.icons.get(&item.id))
+                            .map(|pic| img(fitted(pic, 20.)).size(px(20.)))
+                            .or_else(|| self.unknown_pic(20.)),
+                        |d, pic| d.child(pic),
+                    )
                     .px_2()
                     .py_1()
                     .bg(rgb(if hit { t.success_bg } else { t.soft }))
@@ -1840,7 +1905,7 @@ impl Editor {
         content = content.child(t.help(
             "create-hint",
             "初期値と進行記録",
-            if page.template.is_some(){"希少フラグ・スキン・名前・所有履歴は継承しません。経験値はレベル下限です。初期HPは推定値です。捕獲数・会話・クエスト進行は変わりません。"}else if custom.is_some(){"指定した個体値・性別・パッシブ・装備技で生成します。体数分すべて同じ値です。入手経路を確認できない組み合わせは生成できません。初期HPは推定値です。捕獲数・会話・クエスト進行は変わりません。"}else{"性別と個体値を抽選します。「個体の設定」の「指定」で生成前に決められます。初期HPは推定値です。習得技はレベルの目盛りに並び、マウスを重ねると内容を表示します。捕獲数・会話・クエスト進行は変わりません。"},
+            if c.human {"選んだ人物のレベルと生成先、体数を指定します。会話やクエストは進みません。"}else if page.template.is_some(){"希少フラグ・スキン・名前・所有履歴は継承しません。経験値はレベル下限です。初期HPは推定値です。捕獲数・会話・クエスト進行は変わりません。"}else if custom.is_some(){"指定した個体値・性別・パッシブ・装備技で生成します。体数分すべて同じ値です。入手経路を確認できない組み合わせは生成できません。初期HPは推定値です。捕獲数・会話・クエスト進行は変わりません。"}else{"性別と個体値を抽選します。「指定」で生成前に決められます。初期HPは推定値です。習得技はレベルの目盛りに並び、マウスを重ねると内容を表示します。捕獲数・会話・クエスト進行は変わりません。"},
             cx,
         ));
         let level = page.template.as_ref().map_or(page.level, |(p, _)| p.level);
@@ -1869,5 +1934,36 @@ impl Editor {
                     .child(bold(label, 14., t.surface)),
             )
         }
+    }
+}
+
+/// The selector counts vacant slots, not physical slots.
+fn first_slot(free: &[u32], choice: usize) -> Option<u32> {
+    match choice {
+        0 => Some(0),
+        n => free.get(n - 1).copied(),
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::first_slot;
+    #[test]
+    fn creation_start_uses_one_based_vacancies() {
+        let free = [1, 3, 5];
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|n| first_slot(&free, n)),
+            [Some(0), Some(1), Some(3), Some(5), None]
+        );
+    }
+}
+
+#[cfg(test)]
+mod eligibility_tests {
+    #[test]
+    fn candidates_can_have_a_middle_level_only() {
+        assert!(super::any_level(80, |lv| lv == 45));
+        assert!(!super::any_level(44, |lv| lv == 45));
+        assert!(super::any_level(1, |lv| lv == 1));
     }
 }

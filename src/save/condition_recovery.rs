@@ -56,15 +56,8 @@ impl Game {
                 1.
             };
         let trust = self.trust_rank(t.friendship).max(0) as f32 * growth.friend_hp?;
-        let scaled = |value: f32| {
-            ((value + n("StatusCalculate_TribePlus_HP"))
-                * n("StatusCalculate_LevelMultiply_HP")
-                * f32::from(level)
-                + n("StatusCalculate_ConstPlus_HP"))
-            .trunc()
-        };
-        let raw =
-            scaled((base + trust) * (1. + f32::from(talent) * n("StatusCalculate_Talent_PerAdd")));
+        let scaled = |value: f32| crate::gate::scaled_stat(0, value, 0, level, n);
+        let raw = crate::gate::scaled_stat(0, base + trust, talent, level, n);
         let stars =
             (raw * (1. + f32::from(t.rank - 1) * n("StatusCalculate_GenkaiToppa_PerAdd"))).trunc();
         let boosted = (stars * (1. + f32::from(souls) * n("AddMaxHPPerHPRank"))).trunc();
@@ -110,14 +103,93 @@ pub(super) struct Recovery {
     san: bool,
     revive: bool,
     cure: bool,
+    heal: bool,
+    fed: bool,
 }
 const ACTIONS: [(&str, &str); 5] = [
     ("all", "まとめて回復"),
     ("food", "満腹度"),
-    ("san", "正気度"),
+    ("san", "SAN"),
     ("hp", "HP"),
     ("cure", "病気を治療"),
 ];
+
+pub(super) struct Vitals {
+    pub value: Option<std::ops::Range<usize>>,
+    pub hp: i64,
+    pub dying: bool,
+    injured: bool,
+}
+
+// Both the numeric controls and recovery must respect arena state,
+// pending effects and the relation between HP and the revive timer.
+pub(super) fn vitals(d: &[u8], f: &Fields) -> Result<Option<Vitals>> {
+    if f.optional(
+        "ArenaRestoreParameter",
+        "StructProperty:PalArenaCharacterRestoreParameter",
+    )?
+    .map(|t| t.fields(d)?.flag("bValid"))
+    .transpose()?
+    .unwrap_or(false)
+        || f.optional("SavedStatusList", ARRAY)?
+            .map(|t| t.reader(d).count(4096))
+            .transpose()?
+            .unwrap_or(0)
+            > 0
+    {
+        return Ok(None);
+    }
+    let flag = |key, ty| f.optional(key, ty)?.map(|t| t.text(d)).transpose();
+    let state = flag("PhysicalHealth", HEALTH)?;
+    let physical = state
+        .as_deref()
+        .unwrap_or("EPalStatusPhysicalHealthType::Healthful");
+    let dying = physical == "EPalStatusPhysicalHealthType::Dying";
+    if !dying
+        && !matches!(
+            physical,
+            "EPalStatusPhysicalHealthType::Healthful"
+                | "EPalStatusPhysicalHealthType::MinorInjury"
+                | "EPalStatusPhysicalHealthType::Severe"
+        )
+    {
+        return Ok(None);
+    }
+    let float = |key| {
+        f.optional(key, "FloatProperty")?
+            .map(|t| t.value(d).map(f32::from_le_bytes))
+            .transpose()
+    };
+    let hp = f.optional("Hp", HP)?.map(|t| t.fields(d)).transpose()?;
+    let tag = hp
+        .as_ref()
+        .map(|h| h.optional("Value", "Int64Property"))
+        .transpose()?
+        .flatten();
+    let old = tag
+        .map(|t| t.value(d).map(i64::from_le_bytes))
+        .transpose()?
+        .unwrap_or(0);
+    let value = tag.map(|t| t.body.clone());
+    let timer = float("PalReviveTimer")?.unwrap_or(0.);
+    if old < 0 || (old == 0) != dying || !timer.is_finite() || timer < 0. || (!dying && timer != 0.)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Vitals {
+        value,
+        hp: old,
+        dying,
+        injured: matches!(
+            physical,
+            "EPalStatusPhysicalHealthType::MinorInjury" | "EPalStatusPhysicalHealthType::Severe"
+        ),
+    }))
+}
+
+fn increase_hp(current: i64, maximum: Option<i64>) -> Option<i64> {
+    maximum.filter(|&hp| hp > current)
+}
 
 impl Recovery {
     fn filter(&self, action: &str) -> Self {
@@ -126,10 +198,14 @@ impl Recovery {
             "hp" => Self {
                 hp: self.hp,
                 revive: self.revive,
+                heal: self.heal,
                 ..Self::default()
             },
+            // The other actions must never apply part of a revival.
+            _ if self.revive => Self::default(),
             "food" => Self {
                 food: self.food,
+                fed: self.fed,
                 ..Self::default()
             },
             "san" => Self {
@@ -147,70 +223,23 @@ impl Recovery {
     fn inspect(g: &Game, mode: Mode, pal: &Pal, l: &Layout, d: &[u8]) -> Result<Self> {
         let f = &l.fields;
         let mut r = Self::default();
-        if f.optional(
-            "ArenaRestoreParameter",
-            "StructProperty:PalArenaCharacterRestoreParameter",
-        )?
-        .map(|t| t.fields(d)?.flag("bValid"))
-        .transpose()?
-        .unwrap_or(false)
-            || f.optional("SavedStatusList", ARRAY)?
-                .map(|t| t.reader(d).count(4096))
-                .transpose()?
-                .unwrap_or(0)
-                > 0
-        {
+        let Some(status) = vitals(d, f)? else {
             return Ok(r);
-        }
+        };
+        let old = status.hp;
+        let dying = status.dying;
         let flag = |key, ty| f.optional(key, ty)?.map(|t| t.text(d)).transpose();
-        let state = flag("PhysicalHealth", HEALTH)?;
-        let physical = state
-            .as_deref()
-            .unwrap_or("EPalStatusPhysicalHealthType::Healthful");
-        let dying = physical == "EPalStatusPhysicalHealthType::Dying";
-        if !dying
-            && !matches!(
-                physical,
-                "EPalStatusPhysicalHealthType::Healthful"
-                    | "EPalStatusPhysicalHealthType::MinorInjury"
-                    | "EPalStatusPhysicalHealthType::Severe"
-            )
-        {
-            return Ok(r);
-        }
         let float = |key| {
             f.optional(key, "FloatProperty")?
                 .map(|t| t.value(d).map(f32::from_le_bytes))
                 .transpose()
         };
-        let old = f
-            .optional("Hp", HP)?
-            .map(|tag| {
-                let fields = tag.fields(d)?;
-                fields
-                    .optional("Value", "Int64Property")?
-                    .map(|t| t.value(d).map(i64::from_le_bytes))
-                    .transpose()
-            })
-            .transpose()?
-            .flatten()
-            .unwrap_or(0);
-        let timer = float("PalReviveTimer")?.unwrap_or(0.);
-        if old < 0
-            || (old == 0) != dying
-            || !timer.is_finite()
-            || timer < 0.
-            || (!dying && timer != 0.)
-        {
-            return Ok(r);
-        }
         if mode == Mode::Cheat {
-            if let Some(hp) = g.estimated_hp(pal)
-                && hp - old > 1
-            {
+            if let Some(hp) = increase_hp(old, g.estimated_hp(pal)) {
                 r.hp = Some(hp);
                 r.revive = dying;
             }
+            r.heal = status.injured || r.revive;
             if let Some(sick) = flag("WorkerSick", SICK)?
                 && matches!(
                     sick.strip_prefix("EPalBaseCampWorkerSickType::"),
@@ -228,12 +257,17 @@ impl Recovery {
                 r.cure = true;
             }
         }
-        if !dying {
+        if !dying || r.revive {
             if let Some(food) = float("FullStomach")?
                 && let Some(max) = g.growth(pal).and_then(|v| v.max_food)
-                && (0.0..max as f32).contains(&food)
+                && (0.0..=max as f32).contains(&food)
             {
-                r.food = Some(max as f32);
+                r.food = (food < max as f32).then_some(max as f32);
+                r.fed = mode == Mode::Cheat
+                    && matches!(
+                        flag("HungerType", super::super::training::HUNGER)?.as_deref(),
+                        Some("EPalStatusHungerType::Hunger" | "EPalStatusHungerType::Starvation")
+                    );
             }
             r.san = float("SanityValue")?.is_some_and(|v| (0.0..100.0).contains(&v));
         } else {
@@ -261,8 +295,13 @@ impl Recovery {
                 body.extend(text("None"));
                 p.field(l, "Hp", HP, body)?;
             }
+        }
+        if self.heal || self.hp.is_some() {
             p.clear(l, "PhysicalHealth", HEALTH)?;
             p.clear(l, "PalReviveTimer", "FloatProperty")?;
+        }
+        if self.fed {
+            p.clear(l, "HungerType", super::super::training::HUNGER)?;
         }
         if self.cure {
             p.clear(l, "WorkerSick", SICK)?;
@@ -300,6 +339,11 @@ impl Recovery {
                 "HPの再確認に失敗しました"
             );
         }
+        ensure!(
+            (!self.heal || !f.map.contains_key("PhysicalHealth"))
+                && (!self.fed || !f.map.contains_key("HungerType")),
+            "負傷・空腹の解除を確認できません"
+        );
         ensure!(
             !self.cure || !f.map.contains_key("WorkerSick"),
             "病気の解除を確認できません"
@@ -348,7 +392,7 @@ fn add(
     let detail = if form.mode == Mode::Cheat {
         "HPは推定値。蘇生は戦闘不能の記録がある個体のみ"
     } else {
-        "満腹度・正気度を回復。HP・蘇生・治療は Extended mode 専用"
+        "満腹度・SANを回復。HP・蘇生・治療は Extended mode 専用"
     };
     if let Some(v) = form.add(
         SECTION,
@@ -437,9 +481,19 @@ pub(super) fn plan(
             );
         }
         if let Some(k) = text("HungerType", "EnumProperty:EPalStatusHungerType") {
+            let penalty = |name: &str| {
+                form.game
+                    .settings
+                    .get(name)
+                    .filter(|v| v.is_finite() && *v >= 0.)
+                    .map_or_else(
+                        || "作業速度の補正を確認できません".to_owned(),
+                        |v| format!("作業速度 −{v}%"),
+                    )
+            };
             states.push(match k.as_str() {
-                "Hunger" => ("空腹".into(), "作業速度 −10%".into()),
-                "Starvation" => ("飢餓".into(), "作業速度 −20%".into()),
+                "Hunger" => ("空腹".into(), penalty("HungerParameterRate_Hunger")),
+                "Starvation" => ("飢餓".into(), penalty("HungerParameterRate_Starvation")),
                 _ => (k.clone(), String::new()),
             });
         }
@@ -471,7 +525,7 @@ pub(super) fn plan(
         form.add(
             "状態異常の個体",
             &format!("restore/state/{}", id(p.instance)),
-            &format!("{}　{names}", display(form.game, p)),
+            &format!("{}　{names}", display(form.game, p, form.box_cap)),
             &detail,
             names.clone(),
             Control::ReadOnly,
@@ -482,7 +536,7 @@ pub(super) fn plan(
         add(
             form,
             &format!("restore/one/{}", id(p.instance)),
-            &display(form.game, p),
+            &display(form.game, p, form.box_cap),
             std::slice::from_ref(entry),
             &mut out,
         )?;
@@ -522,8 +576,7 @@ pub(super) fn apply(
     patch.resize(&parsed.world, patch.delta)?;
     let after = patch.finish(d)?;
     let verified = parse(w, &after)?;
-    // The bars are what this changes; everything else must read back the
-    // same, and the bars of Pals outside the plan too.
+    // Compare every Pal with the exact expected result of its own plan.
     ensure!(
         verified.pals.len() == parsed.pals.len()
             && verified
@@ -532,11 +585,30 @@ pub(super) fn apply(
                 .zip(&parsed.pals)
                 .enumerate()
                 .all(|(i, (a, b))| {
-                    let mut a = a.clone();
-                    if actions.contains_key(&i) {
-                        a.vitals = b.vitals;
+                    let Some(r) = actions.get(&i) else {
+                        return a == b;
+                    };
+                    let mut expected = b.clone();
+                    if let Some(hp) = r.hp {
+                        expected.vitals.hp = Some(hp);
                     }
-                    a == *b
+                    if let Some(food) = r.food {
+                        expected.vitals.stomach = Some(food as u32);
+                    }
+                    if r.san {
+                        expected.vitals.sanity = Some(100);
+                    }
+                    let training = &mut expected.stats.training;
+                    if r.heal {
+                        training.health = 0;
+                    }
+                    if r.fed {
+                        training.hunger = 0;
+                    }
+                    if r.cure {
+                        training.sick = None;
+                    }
+                    *a == expected
                 }),
         "回復対象外の個体情報が変更されました"
     );
@@ -611,11 +683,50 @@ fn worker_events(g: &Game) -> std::collections::HashMap<String, (String, String)
                 .and_then(|v| v.number())
                 .unwrap_or(0.);
             let detail = if san > 0. {
-                format!("正気度 {san} 以下で起きる作業イベント")
+                format!("SAN {san} 以下で起きる作業イベント")
             } else {
                 "作業イベント".to_owned()
             };
             (key.clone(), (name, detail))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recovery;
+
+    #[test]
+    fn recovery_actions_do_not_clear_unrelated_conditions() {
+        let plan = Recovery {
+            fed: true,
+            heal: true,
+            cure: true,
+            ..Default::default()
+        };
+        assert!(plan.filter("all") == plan);
+        assert!(plan.filter("hp").heal && !plan.filter("hp").fed);
+        assert!(plan.filter("food").fed && !plan.filter("food").heal);
+        assert!(plan.filter("cure").cure && !plan.filter("cure").fed);
+        assert!(plan.filter("san") == Recovery::default());
+        let revive = Recovery {
+            hp: Some(1000),
+            revive: true,
+            ..plan
+        };
+        assert!(revive.filter("hp").revive);
+        assert!(revive.filter("food") == Recovery::default());
+        assert!(revive.filter("all") == revive);
+    }
+}
+
+#[test]
+fn healing_never_lowers_hp_and_includes_thousandths() {
+    for old in [0, 998, 999] {
+        assert_eq!(increase_hp(old, Some(1000)), Some(1000));
+    }
+    for old in [1000, 1001] {
+        assert_eq!(increase_hp(old, Some(1000)), None);
+    }
+    assert_eq!(increase_hp(10, None), None);
 }

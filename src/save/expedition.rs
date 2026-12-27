@@ -121,7 +121,10 @@ fn missions(w: &World, player: usize, g: &Game) -> Result<Vec<Mission>> {
         let key = table.name()?;
         let hard = match table.bytes()? {
             [128, 7] => {
-                ensure!(table.bytes::<1>()? == [4]);
+                ensure!(
+                    table.bytes::<1>()? == [4],
+                    "遠征の解放条件の形式が異なります"
+                );
                 false
             }
             [0, 7] => true,
@@ -149,48 +152,22 @@ fn missions(w: &World, player: usize, g: &Game) -> Result<Vec<Mission>> {
     }
     table.done()?;
     let titles = super::exploration::mission_titles(g);
-    let mut table = Table::load(g, "DT_CharacterTeamMissionDataTable", 19)?;
     let mut result = Vec::new();
-    for _ in 0..19 {
-        let (id, mask) = table.stage()?;
-        let title = table.name()?.to_ascii_lowercase();
-        let [icon] = table.bytes()?;
-        let difficulty = if mask & 4 == 0 {
-            table.bytes::<1>()?[0]
-        } else {
-            0
-        };
-        let seconds = table.num()?;
-        let power = table.num()?;
-        let element = if mask & 32 == 0 {
-            table.bytes::<1>()?[0]
-        } else {
-            0
-        };
-        let minimum = if mask & 64 == 0 {
-            table.num()? as usize
-        } else {
-            0
-        };
-        let cap = table.num()? as usize;
-        let pool = table.name()?;
-        let mut required = vec![];
-        if mask & 512 == 0 {
-            required.push(table.name()?);
-        }
-        required.push(table.name()?);
+    for row in stages(g)? {
+        let Stage {
+            id,
+            title,
+            difficulty,
+            seconds,
+            power,
+            element,
+            minimum,
+            cap,
+            pool,
+            required,
+            ..
+        } = row;
         let unlocked = required.iter().all(|s| conditions.get(s) == Some(&true));
-        ensure!(
-            (1..=10).contains(&icon)
-                && difficulty <= 3
-                && seconds > 0
-                && power > 0
-                && element <= 9
-                && (minimum == 0) == (element == 0)
-                && minimum <= cap
-                && (1..=100).contains(&cap),
-            "遠征データが範囲外です"
-        );
         let items = g
             .learn
             .expedition_loot
@@ -226,8 +203,101 @@ fn missions(w: &World, player: usize, g: &Game) -> Result<Vec<Mission>> {
             detail,
         });
     }
-    table.done()?;
     Ok(result)
+}
+
+/// One row of the expedition table, as the game defines it.
+struct Stage {
+    id: String,
+    title: String,
+    /// The banner the stage list draws (BP_PalUIFunctionLibrary's
+    /// GetTeamMissionDungeonTexture), 1 to 10.
+    icon: u8,
+    difficulty: u8,
+    seconds: u32,
+    power: u32,
+    element: u8,
+    minimum: usize,
+    cap: usize,
+    pool: String,
+    required: Vec<String>,
+}
+
+fn stages(g: &Game) -> Result<Vec<Stage>> {
+    let mut table = Table::load(g, "DT_CharacterTeamMissionDataTable", 19)?;
+    let mut out = Vec::new();
+    for _ in 0..19 {
+        let (id, mask) = table.stage()?;
+        let title = table.name()?.to_ascii_lowercase();
+        let [icon] = table.bytes()?;
+        let difficulty = if mask & 4 == 0 {
+            table.bytes::<1>()?[0]
+        } else {
+            0
+        };
+        let seconds = table.num()?;
+        let power = table.num()?;
+        let element = if mask & 32 == 0 {
+            table.bytes::<1>()?[0]
+        } else {
+            0
+        };
+        let minimum = if mask & 64 == 0 {
+            table.num()? as usize
+        } else {
+            0
+        };
+        let cap = table.num()? as usize;
+        let pool = table.name()?;
+        let mut required = vec![];
+        if mask & 512 == 0 {
+            required.push(table.name()?);
+        }
+        required.push(table.name()?);
+        ensure!(
+            (1..=10).contains(&icon)
+                && difficulty <= 3
+                && seconds > 0
+                && power > 0
+                && element <= 9
+                && (minimum == 0) == (element == 0)
+                && minimum <= cap
+                && (1..=100).contains(&cap),
+            "遠征データが範囲外です"
+        );
+        out.push(Stage {
+            id,
+            title,
+            icon,
+            difficulty,
+            seconds,
+            power,
+            element,
+            minimum,
+            cap,
+            pool,
+            required,
+        });
+    }
+    table.done()?;
+    Ok(out)
+}
+
+pub(crate) fn stage_art(g: &Game) -> std::collections::HashMap<String, &'static str> {
+    let paths = g.assets.expedition_stages();
+    stages(g)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| Some((s.id, *paths.get(&s.icon)?)))
+        .collect()
+}
+
+/// Each expedition stage's banner number, in the order the stages are
+/// listed (the settings key `expedition/route/<n>`).
+pub fn stage_banners(g: &Game) -> Vec<u8> {
+    stages(g)
+        .map(|v| v.into_iter().map(|s| s.icon).collect())
+        .unwrap_or_default()
 }
 
 // Native serializer order: model keys, mission name, (player, instance)
@@ -360,6 +430,8 @@ enum Action {
 }
 
 struct Survey {
+    box_cap: u32,
+    visiting: Vec<usize>,
     roster: Parsed,
     objects: Tag,
     inner: Tag,
@@ -418,6 +490,7 @@ fn eligible(parsed: &Parsed, actor: usize, g: &Game, guild: Guid, d: &[u8], i: u
         && p.player == Some(actor)
         && p.npc.is_none()
         && p.editable
+        && !assigned(d, f)
         && parsed.routes.members.get(&p.instance) == Some(&(guild, l.uid))
         && f.flag("bIsExcludedFromTeamMission").ok() == Some(false)
         && !f.map.contains_key("WorkerSick")
@@ -431,6 +504,17 @@ fn eligible(parsed: &Parsed, actor: usize, g: &Game, guild: Guid, d: &[u8], i: u
             .is_some_and(|v| v.capturable)
         && g.validate(p, &p.stats, Mode::Normal).is_ok()
 }
+fn manual_selection(input: &str) -> Result<(usize, &str)> {
+    let (number, slots) = input
+        .trim()
+        .split_once(char::is_whitespace)
+        .context("遠征先番号と個体番号を入力してください")?;
+    let i = number
+        .parse()
+        .map_err(|_| anyhow::anyhow!("遠征先番号は半角の数字で入力してください"))?;
+    Ok((i, slots))
+}
+
 impl Survey {
     fn read(w: &World, player: usize, g: &Game, d: &[u8]) -> Result<Self> {
         let guild = w.guild(player)?;
@@ -453,6 +537,8 @@ impl Survey {
             .array_tag(OBJECTS, "StructProperty:PalMapObjectSaveData")?;
         let mut r = inner.reader(d);
         let mut sites = Vec::new();
+        let mut mine = HashSet::new();
+        let mut visiting = Vec::new();
         let mut ids = HashSet::new();
         for no in 1..=n {
             let f = r.fields()?;
@@ -470,7 +556,7 @@ impl Survey {
             let Some(&camp) = camps.get(&base) else {
                 continue;
             };
-            if m[48..64] != guild || m[200..216] != user {
+            if m[48..64] != guild {
                 continue;
             }
             let build = model
@@ -484,6 +570,9 @@ impl Survey {
             }
             let site = Facility::read(d, f, m, no, camp)?;
             ensure!(ids.insert(site.id), "遠征施設IDが重複しています");
+            if m[200..216] == user {
+                mine.insert(site.id);
+            }
             sites.push(site);
         }
         r.done()?;
@@ -516,6 +605,7 @@ impl Survey {
                 s.no
             );
             let mut actual = HashSet::new();
+            let mut own = Vec::new();
             for (uid, id) in &s.members {
                 let j = roster
                     .pals
@@ -526,13 +616,21 @@ impl Survey {
                 ensure!(
                     pending.insert(*id)
                         && actual.insert(*id)
-                        && p.player == Some(player)
                         && p.location == Location::Box
                         && roster.layouts[j].uid == *uid
                         && roster.routes.members.get(id) == Some(&(guild, *uid))
                         && roster.layouts[j].fields.guid(d, ASSIGN)? == s.id,
                     "派遣個体の重複・所属・施設の逆参照を確認できません"
                 );
+                if p.player == Some(player) {
+                    own.push(j);
+                } else {
+                    // A cancellation would also release another player's Pals.
+                    mine.remove(&s.id);
+                }
+            }
+            if !mine.contains(&s.id) {
+                visiting.extend(own);
             }
             for (p, l) in roster.pals.iter().zip(&roster.layouts) {
                 if assigned(d, &l.fields) && l.fields.guid(d, ASSIGN)? == s.id {
@@ -551,10 +649,13 @@ impl Survey {
                 );
             }
         }
+        sites.retain(|s| mine.contains(&s.id));
         let available = (0..roster.pals.len())
             .filter(|&i| eligible(&roster, player, g, guild, d, i))
             .collect();
         Ok(Self {
+            box_cap: super::condition::box_cap(w, player, &roster),
+            visiting,
             roster,
             objects,
             inner,
@@ -576,14 +677,19 @@ impl Survey {
         let mut chosen = Vec::new();
         if let Some(input) = manual {
             for token in input.split_whitespace() {
-                let slot: u32 = token
-                    .parse()
-                    .context("ボックスの通し番号を空白で区切ってください")?;
+                let slot: u32 = token.parse().map_err(|_| {
+                    anyhow::anyhow!("パルボックスの通し番号を空白で区切ってください")
+                })?;
                 let i = *self
                     .available
                     .iter()
                     .find(|&&i| self.roster.pals[i].slot == slot)
-                    .with_context(|| format!("ボックス {slot} は派遣できません"))?;
+                    .with_context(|| {
+                        format!(
+                            "パルボックスの {slot:0width$} 番の個体は派遣できません",
+                            width = super::condition::box_width(self.box_cap)
+                        )
+                    })?;
                 ensure!(!chosen.contains(&i), "同じ個体は 2 回指定できません");
                 chosen.push(i);
             }
@@ -609,7 +715,9 @@ impl Survey {
         );
         Ok(chosen)
     }
-    fn settings(&self, g: &Game, edit: bool) -> Vec<Setting> {
+    fn settings(&self, g: &Game, extended: bool, manage: bool) -> Vec<Setting> {
+        let edit = extended && manage;
+        let width = super::condition::box_width(self.box_cap);
         let mut out = vec![];
         let mut options = vec![("keep".to_string(), "変更なし".to_owned())];
         let mut catalog = vec![];
@@ -622,6 +730,7 @@ impl Survey {
                 Err(e) => e.to_string(),
             };
             catalog.push(Setting {
+                category: None,
                 section: "遠征先".into(),
                 key: format!("route/{i}"),
                 name: format!("{:02}　{}", i + 1, m.label),
@@ -644,25 +753,33 @@ impl Survey {
                 let label=self.missions.iter().find(|m|m.id==site.mission).map_or("",|m|m.label.as_str());
                 let mut actions=vec![("keep".into(),"変更なし".into()),("cancel".into(),"派遣を取り消す（報酬なし）".into())];
                 if site.start>1 {actions.push(("hasten".into(),"帰還を早める（ゲームで完了）".into()));}
-                let slots=site.members.iter().filter_map(|(_,id)|self.roster.pals.iter().find(|p|p.instance==*id).map(|p|p.slot.to_string())).collect::<Vec<_>>().join(" ");
-                (Control::Choice(Arc::new(actions)),format!("{label}　{} 体　経過 {} 分。帰還判定と抽選はゲーム内です。\nボックス　{slots}",site.members.len(),(self.clock-site.start)/600_000_000))
+                let slots=site.members.iter().filter_map(|(_,id)|self.roster.pals.iter().find(|p|p.instance==*id).map(|p|format!("{:0width$}",p.slot))).collect::<Vec<_>>().join(" ");
+                (Control::Choice(Arc::new(actions)),format!("{label}　{} 体　経過 {} 分。帰還判定と抽選はゲーム内です。\nパルボックス　{slots}",site.members.len(),(self.clock-site.start)/600_000_000))
             }
             _=>(Control::Choice(Arc::new(vec![("keep".into(),"変更なし".into()),("claim".into(),"報酬をバッグへ移す".into())])),"抽選済みの通常品だけを受け取ります。空き不足や非対応品があれば全体を中止します。".into()),
         };
             out.push(Setting {
+                category: None,
                 section: "遠征".into(),
                 key: site.key(),
                 name: format!("{prefix}　{state}"),
-                detail: format!("検証中・Extended mode 専用　{desc}"),
+                detail: if edit {
+                    desc
+                } else if manage {
+                    format!("検証中・Extended mode 専用　{desc}")
+                } else {
+                    format!("拠点のパルを扱う権限がありません。　{desc}")
+                },
                 value: if edit { "keep" } else { state }.into(),
                 control: if edit { control } else { Control::ReadOnly },
             });
             if edit && site.state == 1 && options.len() > 1 {
-                out.push(Setting{section:"遠征".into(),key:format!("{}/manual",site.key()),name:format!("{prefix}　個別に派遣"),detail:"「遠征先」の番号、ボックスの通し番号を空白区切りで入力。例　1 3 8（遠征先 1 に 3 番と 8 番）".into(),value:String::new(),control:Control::Text(1024)});
+                out.push(Setting{ category: None,section:"遠征".into(),key:format!("{}/manual",site.key()),name:format!("{prefix}　個別に派遣"),detail:"遠征先の番号に続けて、パルボックス内の個体の通し番号を空白区切りで入力。例　1 3 8（遠征先 1 に 3 番と 8 番を派遣）".into(),value:String::new(),control:Control::Text(1024)});
             }
         }
         if out.is_empty() {
             out.push(Setting {
+                category: None,
                 section: "遠征".into(),
                 key: "empty".into(),
                 value: String::new(),
@@ -671,22 +788,26 @@ impl Survey {
                 control: Control::ReadOnly,
             });
         }
+        for &i in &self.visiting {
+            let p = &self.roster.pals[i];
+            out.push(Setting{
+                category:None,section:"遠征".into(),key:format!("visiting/{}",p.slot),
+                name:super::condition::display(g,p,self.box_cap),value:"派遣中".into(),
+                detail:"ほかのメンバーの施設または合同の遠征に派遣中です。ゲーム内で帰還させてください。".into(),
+                control:Control::ReadOnly,
+            });
+        }
         out.extend(catalog);
         for &i in &self.available {
             let p = &self.roster.pals[i];
             out.push(Setting {
+                category: None,
                 section: "遠征候補".into(),
                 key: format!("box/{}", p.slot),
-                name: format!(
-                    "ボックス {}　{}",
-                    p.slot,
-                    g.assets
-                        .character(&p.id, None)
-                        .unwrap_or_else(|| p.id.clone())
-                ),
+                name:super::condition::display(g,p,self.box_cap),
                 value: format!("Lv.{}", p.stats.level.unwrap_or(1)),
                 detail:
-                    "手動派遣にはこの通し番号を使います。除外設定は個体の状態から変更できます。"
+                    "個別派遣にはこの通し番号を使います。「パルの個性」の「遠征候補から除外」で変更できます。"
                         .into(),
                 control: Control::ReadOnly,
             });
@@ -697,11 +818,7 @@ impl Survey {
         match s.state {
             1 => {
                 let (m, list) = if manual {
-                    let (number, slots) = input
-                        .trim()
-                        .split_once(' ')
-                        .context("遠征先番号と個体番号を入力してください")?;
-                    let i: usize = number.parse()?;
+                    let (i, slots) = manual_selection(input)?;
                     (
                         self.missions
                             .get(i.checked_sub(1).context("遠征先番号は 1 からです")?)
@@ -759,7 +876,7 @@ impl Survey {
 pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<Vec<Setting>> {
     let d = w.setting_read(&Updates::new(), Path::new(files::LEVEL))?;
     let survey = Survey::read(w, player, g, &d)?;
-    Ok(survey.settings(g, mode == Mode::Cheat && w.can_manage_base_pals(player)))
+    Ok(survey.settings(g, mode == Mode::Cheat, w.can_manage_base_pals(player)))
 }
 pub(super) fn apply(
     w: &World,
@@ -845,4 +962,19 @@ pub(super) fn apply(
         "遠征後の再照合に失敗しました"
     );
     Ok(())
+}
+
+#[test]
+fn manual_expedition_accepts_japanese_spaces() {
+    for input in ["1 3 8", "1　3　8", " 1　 3  8 "] {
+        let (n, slots) = manual_selection(input).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(slots.split_whitespace().collect::<Vec<_>>(), ["3", "8"]);
+    }
+    assert!(
+        manual_selection("a 3 8")
+            .unwrap_err()
+            .to_string()
+            .contains("遠征先番号")
+    );
 }

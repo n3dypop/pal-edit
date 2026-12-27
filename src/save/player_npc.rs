@@ -287,12 +287,12 @@ impl Npc {
                     r.parent.is_some()
                 }
             })
-            .map(|r| r.label)
+            .map(|r| crate::i18n::text(r.label))
             .collect::<Vec<_>>();
         if labels.is_empty() {
             "該当なし".into()
         } else {
-            labels.join("・")
+            labels.join(if crate::i18n::active() { " · " } else { "・" })
         }
     }
 }
@@ -555,6 +555,15 @@ const TALKABLES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// A class import must name the generated class in its own package.
+// Unreal uses negative, one-based indices. Never follow exports here.
+fn block_import(imports: &[(String, i32)], index: i32) -> Option<&str> {
+    let get = |n: i32| imports.get(usize::try_from(n.checked_neg()?.checked_sub(1)?).ok()?);
+    let (class, outer) = get(index)?;
+    let (path, root) = get(*outer)?;
+    (*root == 0 && class.strip_suffix("_C")? == path.rsplit_once('/')?.1).then_some(path)
+}
+
 fn talkable(g: &Game, q: &Quest, folder: &str, stem: &str) -> Option<HashSet<usize>> {
     let path = format!("/Game/Pal/Blueprint/Quest/{folder}/Talk/BP_PalTalkableLevelObject_{stem}");
     let (names, data) = g.assets.quest_package(&path).ok()?;
@@ -575,6 +584,7 @@ fn talkable(g: &Game, q: &Quest, folder: &str, stem: &str) -> Option<HashSet<usi
             return None;
         }
     }
+    let imports = g.assets.quest_imports(&path).ok()?;
     let marker = b"BPTYPE_Normal\0";
     let start = data.windows(marker.len()).position(|w| w == marker)? + marker.len();
     let mut refs = HashSet::new();
@@ -583,10 +593,11 @@ fn talkable(g: &Game, q: &Quest, folder: &str, stem: &str) -> Option<HashSet<usi
         .filter(|w| w[..3] == [128, 13, 34])
     {
         let import = i32::from_le_bytes(w[11..15].try_into().ok()?);
+        let target = block_import(&imports, import)?;
         if w[3..7] != id.to_le_bytes()
             || w[7..11] != [0; 4]
-            || import >= 0
-            || !refs.insert(import)
+            || !classes.iter().any(|class| class.as_str() == target)
+            || !refs.insert(target)
             || w[15..] != [1, 1]
         {
             return None;
@@ -794,4 +805,23 @@ pub(in crate::save) fn talk_count(
         p.replace(talks.body.end..talks.body.end, add);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    #[test]
+    fn class_must_be_in_its_declared_package() {
+        let mut names = [
+            ("Block_C".into(), -2),
+            ("/Game/Block".into(), 0),
+            ("Wrong_C".into(), -2),
+        ];
+        assert_eq!(block_import(&names, -1), Some("/Game/Block"));
+        for index in [0, 1, -2, -3, -4, i32::MIN] {
+            assert_eq!(block_import(&names, index), None);
+        }
+        names[1].1 = -1;
+        assert_eq!(block_import(&names, -1), None);
+    }
 }

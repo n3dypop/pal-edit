@@ -44,8 +44,14 @@ fn bindings(
     );
     let mut ids = HashSet::new();
     let mut used = HashSet::new();
-    let mut duplicates = false;
-    let mut edited = false;
+    let mut duplicates = HashSet::new();
+    let mut edited = HashSet::new();
+    let mut record = |key: &str| {
+        let key = key.to_ascii_lowercase();
+        if !used.insert(key.clone()) {
+            duplicates.insert(key);
+        }
+    };
     let start = batch.delta;
     for _ in 0..n {
         let id = reader.string()?;
@@ -65,7 +71,7 @@ fn bindings(
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             });
         let Some(action) = supported else {
-            duplicates |= !used.insert(value.to_ascii_lowercase());
+            record(&value);
             continue;
         };
         let key = format!("ui-key/{action}");
@@ -81,29 +87,48 @@ fn bindings(
         } else {
             Control::ReadOnly
         };
-        let field = Setting {
+        let field = Setting { category: None,
             section: "共通設定".into(),
             key: key.clone(),
             name: format!("キー割り当て　{label}"),
             detail:
-                "保存済みのUIキーのみ。Extended mode 専用。既定キーとの競合はゲーム内で確認してください。"
+                "全ワールド共通。保存済みのUIキーのみ。Extended mode 専用。既定キーとの競合はゲーム内で確認してください。"
                     .into(),
             value,
             control,
         };
         let new = changes.get(&key).unwrap_or(&field.value);
-        duplicates |= !used.insert(new.to_ascii_lowercase());
+        record(new);
         if *new != field.value {
             field.check(new)?;
             let bytes = text_value(new);
             batch.resize(tag, bytes.len() as isize - tag.body.len() as isize)?;
             batch.replace(tag.body.clone(), bytes);
-            edited = true;
+            edited.insert(new.to_ascii_lowercase());
         }
         fields.push(field);
     }
     reader.done()?;
-    ensure!(!edited || !duplicates, "保存されているUIキーが競合します");
+    ensure!(
+        edited.is_disjoint(&duplicates),
+        "保存されているUIキーが競合します"
+    );
+    if !duplicates.is_empty() {
+        let mut keys = duplicates
+            .into_iter()
+            .map(|k| k.to_ascii_uppercase())
+            .collect::<Vec<_>>();
+        keys.sort();
+        fields.push(Setting {
+            category: None,
+            section: "共通設定".into(),
+            key: "binding_conflicts".into(),
+            name: "使用中のキーの重複".into(),
+            detail: "全ワールド共通。ゲーム内で割り当てを確認してください。".into(),
+            value: keys.join("・"),
+            control: Control::ReadOnly,
+        });
+    }
     let delta = batch.delta - start;
     batch.resize(map, delta)?;
     batch.resize(group, delta)?;
@@ -168,7 +193,7 @@ fn values(d: &[u8], changes: &Changes, mode: Mode) -> Result<(Vec<Setting>, Vec<
                 ("ReticleColorIndex", "照準色の番号", 0, 3, -1),
                 (
                     "bCompletedGlobapPalboxTutotial",
-                    "グローバル保管の説明を確認済み",
+                    "グローバルパルボックスの説明を確認済み",
                     0,
                     1,
                     0,
@@ -202,11 +227,12 @@ fn values(d: &[u8], changes: &Changes, mode: Mode) -> Result<(Vec<Setting>, Vec<
                 }
             };
             let field = Setting {
+                category: None,
                 section: "共通設定".into(),
                 key: key.into(),
                 name: name.into(),
                 detail: if key == "bVoiceChatPushToTalk" {
-                    "オフにするとボタンを押さずに音声が送信される場合があります。"
+                    "全ワールド共通。オフにするとボタンを押さずに音声が送信される場合があります。"
                 } else {
                     "全ワールド共通。接続履歴を含むため、ファイルを共有しないでください。"
                 }
@@ -266,7 +292,7 @@ pub(super) fn apply(
     for (k, v) in changes {
         ensure!(
             check.iter().any(|f| &f.key == k && &f.value == v),
-            "共通設定が再読込できません"
+            "共通設定が再読み込みできません"
         );
     }
     updates.insert(path.into(), out);

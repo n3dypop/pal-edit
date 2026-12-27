@@ -68,10 +68,12 @@ impl FloorPlan {
 <rect width="1240" height="1000" fill="#fff"/>
 <g font-family="Yu Gothic UI, sans-serif" fill="#171717">
 <text x="50" y="52" font-size="24" font-weight="bold">Pal Edit　設備配置図</text>
-<text x="950" y="52" font-size="14" fill="#595959">読込時の配置　·　拠点中心を基準に表示</text>
+<text x="950" y="52" font-size="14" fill="#595959">読み込み時の配置　·　拠点中心を基準に表示</text>
 <path d="M950 84V914" stroke="#e5e5e5"/>
+<defs><clipPath id="map"><rect x="12" y="84" width="929" height="840"/></clipPath></defs>
+<g clip-path="url(#map)">
 <g stroke="#b5b5b5" stroke-dasharray="4 8"><path d="M500 92V908 M92 500H908"/></g>
-<g fill="#e8f7f4" stroke="#85b9b0" stroke-width=".75">
+<g fill="#e8f7f4" stroke="#39786d" stroke-width="1.25">
 "##,
         );
         for t in &f.tiles {
@@ -96,7 +98,7 @@ impl FloorPlan {
             }
         }
         svg.push_str(r##"</g><circle cx="500" cy="500" r="408" fill="none" stroke="#888" stroke-dasharray="8 5"/>
-<text x="500" y="81" font-size="15" text-anchor="middle">N ↑</text>"##);
+</g><text x="500" y="81" font-size="15" text-anchor="middle">N ↑</text>"##);
         for obj in layer.iter().filter(|o| selected.contains(&o.no)) {
             let [x, y] = xy(&f, obj.xyz);
             writeln!(
@@ -145,7 +147,7 @@ impl FloorPlan {
             )?;
         }
         for (n, (color, label)) in [
-            ("#85b9b0", "支持床　400 cm 角"),
+            ("#39786d", "支持床　400 cm 角"),
             ("#c57666", "障害物の概算範囲"),
             ("#076b60", "移設候補と向き"),
             ("#0065d5", "選択中の設備と余白"),
@@ -174,8 +176,9 @@ impl FloorPlan {
             tempfile::NamedTempFile::new_in(path.parent().context("保存先を選択してください")?)?;
         tmp.write_all(svg.as_bytes())?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(path)
-            .context("新しいファイル名を指定してください")?;
+        tmp.persist(path)
+            .map_err(|e| e.error)
+            .context("階層図を書き込めません")?;
         Ok(())
     }
 }

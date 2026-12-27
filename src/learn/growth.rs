@@ -31,6 +31,32 @@ pub struct Growth {
     best: Option<usize>,
 }
 
+fn suffix(row: &[u8], pos: &mut usize) -> Result<String> {
+    let len = dword(row, *pos)? as i32;
+    ensure!(len.unsigned_abs() <= 256, "図鑑番号の接尾辞が長すぎます");
+    let start = *pos + 4;
+    let end = start + len.unsigned_abs() as usize * if len < 0 { 2 } else { 1 };
+    let text = row
+        .get(start..end)
+        .context("図鑑番号の接尾辞が途中で切れています")?;
+    let value = if len < 0 {
+        let units: Vec<_> = text
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        String::from_utf16(&units).context("図鑑番号の接尾辞を読み取れません")?
+    } else {
+        std::str::from_utf8(text)
+            .context("図鑑番号の接尾辞を読み取れません")?
+            .to_owned()
+    };
+    *pos = end;
+    Ok(value.trim_end_matches('\0').to_owned())
+}
+
 impl Growth {
     fn from_row(row: &[u8]) -> Result<Self> {
         let mut pos = 22;
@@ -44,20 +70,11 @@ impl Growth {
             }
         }
         // The optional index suffix is a serialized FString, not an FName.
-        let mut zukan_suffix = String::new();
-        if present(row, 8) {
-            let len = dword(row, pos)? as i32;
-            ensure!(len.unsigned_abs() <= 256, "図鑑番号の接尾辞が長すぎます");
-            if len > 0 {
-                let text = row
-                    .get(pos + 4..pos + 4 + len as usize)
-                    .context("図鑑番号の接尾辞が途中で切れています")?;
-                zukan_suffix = String::from_utf8_lossy(text)
-                    .trim_end_matches('\0')
-                    .to_owned();
-            }
-            pos += 4 + len.unsigned_abs() as usize * if len < 0 { 2 } else { 1 };
-        }
+        let zukan_suffix = if present(row, 8) {
+            suffix(row, &mut pos)?
+        } else {
+            String::new()
+        };
         pos += usize::from(present(row, 9));
         let rarity = if present(row, 10) {
             let n = dword(row, pos)?;
@@ -271,10 +288,17 @@ pub(super) fn load(assets: &Assets, rules: &mut Learn, allowed: &BTreeSet<String
     Ok(())
 }
 
-impl Growth {
-    /// Parsed stats, trust coefficients and food icons, for checks.
-    #[doc(hidden)]
-    pub fn stats_for_qa(&self) -> ([u32; 6], [f32; 4], Option<u32>) {
-        (self.stats, self.friend, self.food_amount)
+impl Growth {}
+
+#[test]
+fn suffix_encoding_does_not_change_the_next_field() {
+    for (len, text) in [(2_i32, vec![66, 0]), (-2, vec![66, 0, 0, 0])] {
+        let mut bytes = len.to_le_bytes().to_vec();
+        bytes.extend(text);
+        bytes.push(42);
+        let mut pos = 0;
+        assert_eq!(suffix(&bytes, &mut pos).unwrap(), "B");
+        assert_eq!(bytes[pos], 42);
+        assert!(suffix(&bytes[..pos - 1], &mut 0).is_err());
     }
 }

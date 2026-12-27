@@ -3,17 +3,131 @@
 use super::*;
 
 impl Target {
+    pub(in crate::save::structures::placement) fn template(
+        d: &[u8],
+        f: &Fields,
+        place: &Place,
+        kind: &str,
+    ) -> Result<(usize, Fields)> {
+        let model_tag = f.get("Model", "StructProperty:PalMapObjectModelSaveData")?;
+        let model = model_tag.fields(d)?;
+        let m = model.get("RawData", RAW)?.body.start + 4;
+        let own = f.get(
+            "ConcreteModel",
+            "StructProperty:PalMapObjectConcreteModelSaveData",
+        )?;
+        let own_fields = own.fields(d)?;
+        let raw = own_fields.get("RawData", RAW)?;
+        let c = raw.body.start + 4;
+        ensure!(
+            raw.body.len() >= 40 && model.get("RawData", RAW)?.body.len() == 265,
+            "設備データの長さが異なります"
+        );
+        let build = model
+            .get(
+                "BuildProcess",
+                "StructProperty:PalMapObjectBuildProcessSaveData",
+            )?
+            .fields(d)?;
+        let paint = model
+            .get("Paint", "StructProperty:PalMapObjectPaintSaveData")?
+            .fields(d)?;
+        let connector = model.get("Connector", CONNECTOR)?.fields(d)?;
+        // Metal chests have a serialized default material, even when unpainted.
+        let paint_ok = if place.store.is_some() {
+            model_tag.body.len() == 1365
+                && paint.get("CustomVersionData", RAW)?.body.len() == 28
+                && paint.get("RawData", RAW)?.body.len() == 28
+                && paint.raw(d)?.take(24)?
+                    == [1.0f32, 1., 1., 1., 0., 0.]
+                        .map(f32::to_le_bytes)
+                        .as_flattened()
+        } else {
+            model_tag.body.len() == 1317
+                && paint.get("CustomVersionData", RAW)?.body.len() == 4
+                && paint.get("RawData", RAW)?.value::<4>(d)? == [0; 4]
+        };
+        // Require the same known empty defaults as a completed piece.
+        // Opaque module payloads, custom versions of the layout or damaged
+        // templates must not be propagated to a new model.
+        ensure!(
+            f.map.len() == 3
+                && model.map.len() == 6
+                && paint_ok
+                && model.get("CustomVersionData", RAW)?.body.len() == 48
+                && own_fields.map.len() == 3
+                && [&build, &paint, &connector]
+                    .iter()
+                    .all(|f| f.map.len() == 2)
+                && [&build, &own_fields, &connector].iter().all(|f| f
+                    .get("CustomVersionData", RAW)
+                    .is_ok_and(|t| t.body.len() == 28))
+                && build.raw(d)?.take(21)?[1..] == [0; 20]
+                && connector.raw(d)?.offset() == place.link
+                && model
+                    .get("EffectMap", "MapProperty:EnumProperty:StructProperty")?
+                    .value::<8>(d)?
+                    == [0; 8]
+                && m + 72 == place.transform
+                && d[m..m + 16] == place.id
+                && d[c..c + 16] == place.concrete
+                && d[m + 216] == 1
+                && d[m + 217..m + 237] == [0; 20]
+                && d[m + 253..m + 261] == [0; 8]
+                && integer(d, m + 64) == integer(d, m + 68)
+                && integer(d, m + 64) > 0
+                && f.get("MapObjectId", "NameProperty")?.text(d)? == kind,
+            "見本の完成・耐久・付属データを確認できません"
+        );
+        Ok((m, own_fields))
+    }
+
     fn editable_piece(&self) -> bool {
-        self.place.job.is_none()
+        self.template_ok
+            && self.place.job.is_none()
             && match self.place.store {
                 Some(_) => self.place.chest.is_some(),
                 None => standalone(&self.kind) || self.kind == "Signboard",
             }
     }
 
+    fn build_block(&self) -> Option<&'static str> {
+        let Some(rules) = self.area.rules.as_ref() else {
+            return Some("建築数の上限を確認できません");
+        };
+        let kind = self.kind.to_ascii_lowercase();
+        let Some(&limit) = rules.limits.get(&kind) else {
+            return Some("本体の同種設備の設置上限を確認できません");
+        };
+        let total = self
+            .area
+            .per_camp
+            .get(&self.base)
+            .copied()
+            .unwrap_or_default();
+        let count = self
+            .area
+            .per_kind
+            .get(&(self.base, kind))
+            .copied()
+            .unwrap_or_default();
+        build_block(rules.max, total, limit, count)
+    }
+
     pub(in crate::save::structures) fn build_setting(&self) -> Option<Setting> {
         if !self.editable_piece() {
             return None;
+        }
+        if let Some(reason) = self.build_block() {
+            return Some(Setting {
+                category: None,
+                section: "設備の新設".into(),
+                key: format!("build/{}", self.no),
+                name: self.label.clone(),
+                detail: reason.into(),
+                value: "上限を確認".into(),
+                control: Control::ReadOnly,
+            });
         }
         let extra = if self.place.store.is_some() {
             "空のチェストに分類設定を引き継ぎます。"
@@ -23,6 +137,7 @@ impl Target {
             ""
         };
         Some(Setting {
+            category: None,
             section: "設備の新設".into(),
             key: format!("build/{}", self.no),
             name: format!("{} を見本に新設", self.label),
@@ -50,6 +165,7 @@ impl Target {
         // exact model to prevent a stale action deleting its successor.
         let value = format!("{:032x}", u128::from_le_bytes(self.place.id));
         Some(Setting {
+            category: None,
             section: "設備の解体".into(),
             key: format!("dismantle/{}", self.no),
             name: self.label.clone(),
@@ -70,19 +186,23 @@ impl Target {
         value: &str,
         tiles: &mut HashSet<Guid>,
     ) -> Result<(Guid, Point)> {
+        if let Some(reason) = self.build_block() {
+            anyhow::bail!("{reason}")
+        }
         self.build_setting()
             .context("新設できる設備ではありません")?
             .check(value)?;
-        let numbers = value
-            .split(',')
-            .map(|s| s.trim().parse::<i32>())
-            .collect::<Result<Vec<_>, _>>()
-            .context("X,Y,接地Z を整数で指定してください")?;
-        let coords: [i32; 3] = numbers
-            .try_into()
-            .ok()
-            .context("X,Y,接地Z を指定してください")?;
-        let (parent, at) = self.destination(coords.map(f64::from), tiles)?;
+        let mut parts = value.split(',').map(str::trim);
+        let mut coords = [0.; 3];
+        for (i, v) in coords.iter_mut().enumerate() {
+            *v = parts
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|n| n.is_finite() && n.abs() < 1e9 && (i == 2 || n.fract() == 0.))
+                .context("X,Y は整数、接地Z は候補から指定してください")?;
+        }
+        ensure!(parts.next().is_none(), "X,Y,接地Z を指定してください");
+        let (parent, at) = self.destination(coords, tiles)?;
         ensure!(
             !self
                 .area
@@ -146,72 +266,13 @@ impl Target {
         let start = rows.offset();
         let f = rows.fields()?;
         let end = rows.offset();
-        let model_tag = f.get("Model", "StructProperty:PalMapObjectModelSaveData")?;
-        let model = model_tag.fields(d)?;
-        let m = model.get("RawData", RAW)?.body.start + 4;
+        let (m, own_fields) = Self::template(d, &f, &self.place, &self.kind)?;
         let own = f.get(
             "ConcreteModel",
             "StructProperty:PalMapObjectConcreteModelSaveData",
         )?;
-        let own_fields = own.fields(d)?;
         let raw = own_fields.get("RawData", RAW)?;
         let c = raw.body.start + 4;
-        let build = model
-            .get(
-                "BuildProcess",
-                "StructProperty:PalMapObjectBuildProcessSaveData",
-            )?
-            .fields(d)?;
-        let paint = model
-            .get("Paint", "StructProperty:PalMapObjectPaintSaveData")?
-            .fields(d)?;
-        let connector = model.get("Connector", CONNECTOR)?.fields(d)?;
-        // Metal chests have a serialized default material, even when unpainted.
-        let paint_ok = if self.place.chest.is_some() {
-            model_tag.body.len() == 1365
-                && paint.get("CustomVersionData", RAW)?.body.len() == 28
-                && paint.get("RawData", RAW)?.body.len() == 28
-                && paint.raw(d)?.take(24)?
-                    == [1.0f32, 1., 1., 1., 0., 0.]
-                        .map(f32::to_le_bytes)
-                        .as_flattened()
-        } else {
-            model_tag.body.len() == 1317
-                && paint.get("CustomVersionData", RAW)?.body.len() == 4
-                && paint.get("RawData", RAW)?.value::<4>(d)? == [0; 4]
-        };
-        // Require the same known empty defaults as a completed piece.
-        // Opaque module payloads, custom versions of the layout or damaged
-        // templates must not be propagated to a new model.
-        ensure!(
-            f.map.len() == 3
-                && model.map.len() == 6
-                && paint_ok
-                && model.get("CustomVersionData", RAW)?.body.len() == 48
-                && own_fields.map.len() == 3
-                && [&build, &paint, &connector]
-                    .iter()
-                    .all(|f| f.map.len() == 2)
-                && [&build, &own_fields, &connector].iter().all(|f| f
-                    .get("CustomVersionData", RAW)
-                    .is_ok_and(|t| t.body.len() == 28))
-                && build.raw(d)?.take(21)?[1..] == [0; 20]
-                && connector.raw(d)?.offset() == self.place.link
-                && model
-                    .get("EffectMap", "MapProperty:EnumProperty:StructProperty")?
-                    .value::<8>(d)?
-                    == [0; 8]
-                && m + 72 == self.place.transform
-                && d[m..m + 16] == self.place.id
-                && d[c..c + 16] == self.place.concrete
-                && d[m + 216] == 1
-                && d[m + 217..m + 237] == [0; 20]
-                && d[m + 253..m + 261] == [0; 8]
-                && integer(d, m + 64) == integer(d, m + 68)
-                && integer(d, m + 64) > 0
-                && f.get("MapObjectId", "NameProperty")?.text(d)? == self.kind,
-            "見本の完成・耐久・付属データを確認できません"
-        );
         let module_map = own_fields.get("ModuleMap", "MapProperty:EnumProperty:StructProperty")?;
         let mut patch = Patches::default();
         let store_patch = |patch: &mut Patches, id: Option<Guid>| -> Result<isize> {
@@ -438,4 +499,21 @@ impl Target {
         );
         actual.done()
     }
+}
+
+fn build_block(max: usize, total: usize, limit: usize, count: usize) -> Option<&'static str> {
+    if max > 0 && total >= max {
+        Some("拠点の建築数がワールド設定の上限に達しています")
+    } else if limit > 0 && count >= limit {
+        Some("同じ種類の設備が拠点内の設置上限に達しています")
+    } else {
+        None
+    }
+}
+#[test]
+fn building_caps_include_the_last_slot_and_exclude_unlimited_rules() {
+    assert!(build_block(0, 99, 0, 30).is_none());
+    assert!(build_block(100, 99, 4, 3).is_none());
+    assert!(build_block(99, 99, 4, 3).is_some());
+    assert!(build_block(100, 99, 3, 3).is_some());
 }

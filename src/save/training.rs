@@ -1,5 +1,6 @@
 //! Defaults omitted by the game are materialized only when explicitly edited.
 use super::gvas::Fields;
+use crate::gate::limits;
 use anyhow::{Result, ensure};
 
 /// The longest nickname, in UTF-16 units: the game cuts a longer one on
@@ -129,9 +130,25 @@ impl Training {
             Ok(v.rsplit("::").next().unwrap_or_default().to_owned())
         };
         let at = |list: &[&str], v: &str| list.iter().position(|s| *s == v).map(|i| i as u8);
-        let health = at(&HEALTHS, &tail("PhysicalHealth", HEALTH)?).unwrap_or(0);
-        let hunger = at(&HUNGERS, &tail("HungerType", HUNGER)?).unwrap_or(0);
-        let sick = at(&super::SICKNESSES, &tail("WorkerSick", SICK)?);
+        // A missing enum is the game default. Preserve unrecognised
+        // values as read-only so unrelated changes can still round-trip.
+        let health = if f.map.contains_key("PhysicalHealth") {
+            at(&HEALTHS, &tail("PhysicalHealth", HEALTH)?).unwrap_or(u8::MAX)
+        } else {
+            0
+        };
+        let hunger = if f.map.contains_key("HungerType") {
+            at(&HUNGERS, &tail("HungerType", HUNGER)?).unwrap_or(u8::MAX)
+        } else {
+            0
+        };
+        let sick = if f.map.contains_key("WorkerSick") {
+            let key = tail("WorkerSick", SICK)?;
+            (!matches!(key.as_str(), "NoneSick" | "None"))
+                .then(|| at(&super::SICKNESSES, &key).unwrap_or(u8::MAX))
+        } else {
+            None
+        };
         Ok(Self {
             nickname,
             gender,
@@ -164,30 +181,40 @@ impl Training {
             .unwrap_or(0)
     }
 
+    /// Shared by the inline preview and the save gate. An empty name
+    /// restores the species name. Count UTF-16 units as the game does.
+    pub fn validate_nickname(name: &str) -> Result<()> {
+        ensure!(
+            name.encode_utf16().count() <= MAX_NAME
+                && !name.chars().any(char::is_control)
+                && (name.is_empty() || !name.trim().is_empty()),
+            "ニックネームは空白のみを避け、24 文字以内で指定してください"
+        );
+        Ok(())
+    }
+
     /// The same basic invariants apply on both sides of the acquisition gate.
     /// Preserve unknown source values on unrelated edits.
     pub(crate) fn validate(&self, old: &Self) -> Result<()> {
         if self.nickname != old.nickname {
-            ensure!(
-                self.nickname.encode_utf16().count() <= MAX_NAME
-                    && !self.nickname.chars().any(char::is_control)
-                    && (self.nickname.is_empty() || !self.nickname.trim().is_empty()),
-                "ニックネームは空白のみを避け、24 文字以内で指定してください"
-            );
+            Self::validate_nickname(&self.nickname)?;
         }
         ensure!(
             self.gender == old.gender || matches!(self.gender.as_str(), "" | MALE | FEMALE),
             "性別の値が不正です"
         );
         if self.rank != old.rank || self.progress != old.progress {
-            ensure!((1..=5).contains(&self.rank), "濃縮は★0〜4 です");
+            ensure!((1..=limits::RANK).contains(&self.rank), "濃縮は★0〜4 です");
             ensure!(
                 self.progress == 0 || self.progress < self.next_rank(),
                 "次の濃縮に必要な数未満にしてください。★4 では進捗は 0 です"
             );
         }
         for (v, prev) in self.souls.iter().zip(old.souls) {
-            ensure!(*v == prev || *v <= 20, "パルソウル強化は各 0〜20 です");
+            ensure!(
+                *v == prev || *v <= limits::SOUL,
+                "パルソウル強化は各 0〜20 です"
+            );
         }
         ensure!(
             self.friendship == old.friendship || friendship_range().contains(&self.friendship),
@@ -196,6 +223,12 @@ impl Training {
         ensure!(
             self.favorite == old.favorite || self.favorite <= 3,
             "お気に入りは 0〜3 です"
+        );
+        ensure!(
+            (old.health != u8::MAX || self.health == old.health)
+                && (old.hunger != u8::MAX || self.hunger == old.hunger)
+                && (old.sick != Some(u8::MAX) || self.sick == old.sick),
+            "不明な状態は変更できません"
         );
         if self.health != old.health {
             ensure!(
@@ -222,4 +255,13 @@ impl Training {
         }
         Ok(())
     }
+}
+
+#[test]
+fn nickname_budget_matches_game_utf16_length() {
+    assert!(Training::validate_nickname("").is_ok());
+    assert!(Training::validate_nickname(&"あ".repeat(MAX_NAME)).is_ok());
+    assert!(Training::validate_nickname(&"🐾".repeat(MAX_NAME / 2)).is_ok());
+    assert!(Training::validate_nickname(&format!("{}あ", "🐾".repeat(MAX_NAME / 2))).is_err());
+    assert!(Training::validate_nickname("A\nB").is_err());
 }

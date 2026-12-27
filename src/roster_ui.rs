@@ -2,15 +2,23 @@
 //! search results. A cell holds a world index, never an editable slot number.
 use super::*;
 
+const STORAGE_ICONS: [Icon; 6] = [
+    Icon::PalBox,
+    Icon::Camp,
+    Icon::Dimension,
+    Icon::GlobalBox,
+    Icon::OtherStorage,
+    Icon::AllStorage,
+];
 const COLS: usize = 6;
 const ROWS: usize = 5;
 /// A base camp's table is five wide, in the box's five rows.
 const CAMP_COLS: usize = 5;
 // The official level cap is 80. Preserve higher observed levels when no
 // upper bound is selected, even in a save that contains modded characters.
-const OPEN_END: u8 = 81;
+const OPEN_END: u8 = pal_edit::gate::PAL_LEVEL_LIMIT + 1;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Any,
     Favorite,
@@ -18,7 +26,7 @@ enum Status {
     Edited,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 enum Kind {
     #[default]
     Any,
@@ -28,7 +36,7 @@ enum Kind {
     Rare,
     Merchant,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 enum Gender {
     #[default]
     Any,
@@ -36,7 +44,7 @@ enum Gender {
     Female,
     None,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 enum Check {
     #[default]
     Any,
@@ -45,7 +53,7 @@ enum Check {
     Cheat,
     Locked,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 enum Order {
     #[default]
     Slot,
@@ -77,13 +85,14 @@ const STATS: [&str; 12] = [
     "食事量",
     "レア度",
 ];
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 struct Options {
     status: Status,
     kind: Kind,
     gender: Gender,
     check: Check,
     levels: [u8; 2],
+    #[serde(skip)]
     element: Option<&'static str>,
     work: Option<usize>,
     work_min: u8,
@@ -106,12 +115,35 @@ impl Default for Options {
         }
     }
 }
+// Whitespace intersects groups. A pipe offers alternatives within one group.
+// Incomplete alternatives never turn into an empty (match-all) term.
+fn group_matches(group: &str, mut hit: impl FnMut(&str) -> bool) -> bool {
+    group
+        .split(['|', '｜'])
+        .any(|word| !word.is_empty() && hit(word))
+}
+
 fn iv_total(st: &Stats) -> Option<u16> {
     let [a, b, c] = st.iv;
     Some(u16::from(a?) + u16::from(b?) + u16::from(c?))
 }
 
 impl Options {
+    fn filter_count(self) -> usize {
+        let base = Self::default();
+        [
+            self.status != base.status,
+            self.kind != base.kind,
+            self.gender != base.gender,
+            self.check != base.check,
+            self.levels != base.levels,
+            self.element.is_some(),
+            self.work.is_some(),
+        ]
+        .into_iter()
+        .filter(|active| *active)
+        .count()
+    }
     fn matches(self, s: &Session, i: usize, game: Option<&Game>) -> bool {
         let p = &s.world.pals[i];
         let st = s.stats(i);
@@ -161,11 +193,20 @@ impl Options {
             return false;
         }
         if let Some(work) = self.work {
-            let Some(spec) = game.and_then(|g| g.growth(p)) else {
+            let Some(g) = game else {
+                return false;
+            };
+            let Some(spec) = g.growth(p) else {
                 return false;
             };
             let level = i32::from(spec.minimum(st.training.rank)[work])
-                .saturating_add(st.training.work[work]);
+                .saturating_add(st.training.work[work])
+                .clamp(0, 10)
+                .saturating_add(g.passive_work(p, &st.passives)[work])
+                .clamp(
+                    0,
+                    pal_edit::assets::baseline_int("WorkSuitabilityMaxRank") as i32,
+                );
             return level >= i32::from(self.work_min);
         }
         true
@@ -196,17 +237,38 @@ impl Options {
                 s.labels[i].as_str()
             }
         };
+        // Filtering assigns dense positions before any non-slot sort. Use
+        // them to compute expensive guide keys exactly once per result.
+        let numbers = if let Order::Stat(k) = self.order {
+            entries
+                .iter()
+                .map(|&(_, i)| {
+                    let dex = dex?;
+                    let (c, j) = dex.resolve(pal_edit::dex::Cat::Pal, &s.world.pals[i].id)?;
+                    dex.entries[&c][j].number(STATS[k as usize])
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let dex_keys = if self.order == Order::Dex {
+            entries
+                .iter()
+                .map(|&(_, i)| game.map(|g| g.dex_order(&s.world.pals[i].id)))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         // Keep stable ties in storage order. Missing values follow known
         // totals in either direction instead of treating them as zero.
-        entries.sort_by(|&(_, a), &(_, b)| {
+        entries.sort_by(|&(left, a), &(right, b)| {
             let x = s.stats(a);
             let y = s.stats(b);
             let cmp = match self.order {
                 Order::Slot => unreachable!(),
-                Order::Dex => {
-                    let dex = |i: usize| game.map(|g| g.dex_order(&s.world.pals[i].id));
-                    dex(a).cmp(&dex(b)).then_with(|| label(a).cmp(label(b)))
-                }
+                Order::Dex => dex_keys[left]
+                    .cmp(&dex_keys[right])
+                    .then_with(|| label(a).cmp(label(b))),
                 Order::Species | Order::Nickname => label(a).cmp(label(b)),
                 Order::Level => x.level.unwrap_or(1).cmp(&y.level.unwrap_or(1)),
                 Order::Iv => match (iv_total(x), iv_total(y)) {
@@ -215,20 +277,10 @@ impl Options {
                 },
                 Order::Rank => x.training.rank.cmp(&y.training.rank),
                 Order::Trust => x.training.friendship.cmp(&y.training.friendship),
-                Order::Stat(k) => {
-                    let value = |i: usize| {
-                        let dex = dex?;
-                        let id = &s.world.pals[i].id;
-                        let (c, j) = dex.resolve(pal_edit::dex::Cat::Pal, id)?;
-                        dex.entries[&c][j].number(STATS[k as usize])
-                    };
-                    match (value(a), value(b)) {
-                        (Some(l), Some(r)) => {
-                            l.partial_cmp(&r).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        (l, r) => return r.is_some().cmp(&l.is_some()),
-                    }
-                }
+                Order::Stat(_) => match (numbers[left], numbers[right]) {
+                    (Some(l), Some(r)) => l.partial_cmp(&r).unwrap_or(std::cmp::Ordering::Equal),
+                    (l, r) => return r.is_some().cmp(&l.is_some()),
+                },
             };
             if self.descending { cmp.reverse() } else { cmp }
         });
@@ -238,21 +290,115 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    fn key(self, index: usize) -> usize {
+        2 * index + self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Pane {
+    scope: Option<Location>,
+    page: usize,
+}
+
+#[derive(Clone)]
 pub(crate) struct Grid {
     /// None combines the visible player's pals and shared locations.
     scope: Option<Location>,
     options: Options,
-    expanded: bool,
     page: usize,
+    active: Side,
+    peer: Pane,
 }
 
 impl Grid {
+    fn pane(&self, side: Side) -> Pane {
+        if self.active == side {
+            Pane {
+                scope: self.scope,
+                page: self.page,
+            }
+        } else {
+            self.peer
+        }
+    }
+    pub(super) fn activate(&mut self, side: Side) {
+        if self.active != side {
+            std::mem::swap(&mut self.scope, &mut self.peer.scope);
+            std::mem::swap(&mut self.page, &mut self.peer.page);
+            self.active = side;
+        }
+    }
+    pub(super) fn snapshot(&self, query: &str) -> serde_json::Value {
+        serde_json::json!([
+            self.scope,
+            self.options,
+            self.options.element,
+            false, // Legacy workspace slot. Popovers never reopen on load.
+            query,
+            (self.active, self.page, self.peer)
+        ])
+    }
+    pub(super) fn restore(mut data: serde_json::Value) -> Option<(Self, String)> {
+        // Earlier workspaces stored just the active tab and shared filters.
+        let fields = data.as_array_mut()?;
+        let pair = if fields.len() == 6 {
+            Some(serde_json::from_value(fields.pop()?).ok()?)
+        } else {
+            None
+        };
+        let (scope, options, element, _, query): (
+            Option<Location>,
+            Options,
+            Option<String>,
+            bool,
+            String,
+        ) = serde_json::from_value(data).ok()?;
+        if matches!(options.order,Order::Stat(n) if n as usize>=STATS.len())
+            || options.work.is_some_and(|n| n >= WORK_LABELS.len())
+            || query.len() > 4096
+            || options.levels[0] > options.levels[1]
+            || options.work_min > 10
+        {
+            return None;
+        }
+        let data_element_present = element.is_some();
+        let element = ["無", "炎", "水", "雷", "草", "氷", "地", "闇", "竜"]
+            .into_iter()
+            .find(|e| Some(*e) == element.as_deref());
+        if element.is_none() && data_element_present {
+            return None;
+        }
+        let (active, page, peer) = pair.unwrap_or((Side::Left, 0, Pane { scope, page: 1 }));
+        Some((
+            Self {
+                scope,
+                options: Options { element, ..options },
+                page,
+                active,
+                peer,
+            },
+            query,
+        ))
+    }
+
     pub(crate) fn new(location: Location) -> Self {
         Self {
             scope: Some(location),
             options: Options::default(),
-            expanded: false,
             page: 0,
+            active: Side::Left,
+            peer: Pane {
+                scope: Some(location),
+                page: 1,
+            },
         }
     }
 }
@@ -265,6 +411,24 @@ pub(super) fn fold(text: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+/// The game supplies the names. Only the labels in front of them need
+/// translation, even for ranch lists containing several products.
+pub(super) fn pal_search_info(info: &str) -> String {
+    let mut words = info.to_owned();
+    if pal_edit::i18n::active() {
+        for line in info.lines() {
+            let (key, value) = line.split_once('　').unwrap_or((line, ""));
+            if let Some(t) = pal_edit::i18n::tr(key) {
+                words.push('\n');
+                words.push_str(&t);
+                words.push(' ');
+                words.push_str(value);
+            }
+        }
+    }
+    words
 }
 
 pub(crate) fn search_entry(game: Option<&Game>, p: &Pal, name: &str, st: &Stats) -> String {
@@ -286,12 +450,26 @@ pub(crate) fn search_entry(game: Option<&Game>, p: &Pal, name: &str, st: &Stats)
         fields.push("派遣中パル 遠征派遣中".into());
     }
     if let Some(info) = game.and_then(|g| g.learn.pal_info.get(&p.id.to_ascii_lowercase())) {
-        fields.push(info.clone());
+        fields.push(pal_search_info(info));
     }
+    if pal_edit::i18n::active() {
+        fields.extend(
+            fields[3..]
+                .iter()
+                .filter_map(|v| pal_edit::i18n::tr(v))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let implicit = game.map(|g| {
+        g.implicit_moves(p, st)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    });
     for (passive, skills) in [
         (true, &st.passives),
         (false, &st.learned),
-        (false, &st.equipped),
+        (false, implicit.as_ref().unwrap_or(&st.equipped)),
     ] {
         for id in skills {
             fields.push(id.clone());
@@ -311,8 +489,200 @@ pub(crate) fn search_entry(game: Option<&Game>, p: &Pal, name: &str, st: &Stats)
     fold(&fields.join("\n"))
 }
 
+/// Reserve the same space for every name in a pane. Prefer a single line,
+/// then a balanced pair of lines. Only shorten the tail of the last line.
+fn fit_name(
+    name: &str,
+    width: f32,
+    two: bool,
+    measure: impl Fn(&str, f32) -> f32,
+) -> (String, f32) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let normal = measure(name, 12.);
+    if normal <= width {
+        return (name.to_owned(), 12.);
+    }
+    let small = 10.5;
+    if normal <= width * 1.2 {
+        for size in [11.5, 11., small] {
+            if measure(name, size) <= width {
+                return (name.to_owned(), size);
+            }
+        }
+    }
+    let mut breaks: Vec<_> = name
+        .grapheme_indices(true)
+        .skip(1)
+        .map(|(i, _)| i)
+        .collect();
+    let mut tail = name;
+    let mut prefix = String::new();
+    if two && !breaks.is_empty() {
+        let center = breaks.len() / 2;
+        // Avoid splitting a short name just before a small kana or a long vowel.
+        let mut candidates: Vec<_> = breaks
+            .iter()
+            .enumerate()
+            .filter(|&(k, &i)| k.abs_diff(center) <= 2 || name[i..].starts_with('　'))
+            .collect();
+        candidates.sort_by_key(|&(k, &i)| {
+            let awkward = name[i..].starts_with([
+                'ー', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ン', '・',
+            ]);
+            (
+                awkward,
+                !name[i..].starts_with(char::is_whitespace),
+                k.abs_diff(center),
+            )
+        });
+        if normal <= width * 2.5 {
+            for size in [12., 11., small] {
+                for &(_, &i) in &candidates {
+                    let (a, b) = name.split_at(i);
+                    if measure(a, size) <= width && measure(b, size) <= width {
+                        return (format!("{}\n{}", a.trim_end(), b.trim_start()), size);
+                    }
+                }
+            }
+        }
+        let count = breaks.partition_point(|&i| measure(&name[..i], small) <= width);
+        if count > 0 {
+            let offset = breaks[count - 1];
+            prefix.push_str(&name[..offset]);
+            prefix.push('\n');
+            tail = &name[offset..];
+            breaks.drain(..count);
+            for i in &mut breaks {
+                *i -= offset;
+            }
+        }
+    }
+    if measure(tail, small) <= width {
+        prefix.push_str(tail);
+    } else {
+        let n = breaks.partition_point(|&i| measure(&format!("{}…", &tail[..i]), small) <= width);
+        if n > 0 {
+            prefix.push_str(&tail[..breaks[n - 1]]);
+        }
+        prefix.push('…');
+    }
+    (prefix, small)
+}
+
+fn fit_scaled_name(
+    name: &str,
+    width: f32,
+    two: bool,
+    target: f32,
+    measure: impl Fn(&str, f32) -> f32,
+) -> (String, f32) {
+    // Preserve every character the unscaled grid could fit. Shrink before
+    // splitting and grow only while the chosen lines still fit this tile.
+    let (display, mut size) = fit_name(name, width, two, |s, base| measure(s, base.min(target)));
+    size = size.min(target);
+    let mut candidate = target.min(if display.contains('\n') { 13. } else { 15. });
+    while candidate > size {
+        if display
+            .lines()
+            .all(|line| measure(line, candidate) <= width)
+        {
+            size = candidate;
+            break;
+        }
+        candidate -= 0.5;
+    }
+    (display, size)
+}
+
+pub(super) fn card_name(window: &Window, name: &str, cell_w: f32, two: bool, color: u32) -> Div {
+    let width = (cell_w.floor() - 4.).max(1.);
+    let name = tr(name.to_owned());
+    let mut base = window.text_style().to_run(name.len());
+    base.font = sans();
+    base.font.weight = FontWeight::SEMIBOLD;
+    let measure = |s: &str, size: f32| {
+        let mut run = base.clone();
+        run.len = s.len();
+        let runs = crate::typography::runs(s, run);
+        let text = if s == name.as_ref() {
+            name.clone()
+        } else {
+            s.to_owned().into()
+        };
+        f32::from(
+            window
+                .text_system()
+                .layout_line(text, px(size), &runs, None)
+                .width,
+        )
+    };
+    let (display, size) = fit_scaled_name(&name, width, two, font_px(12.).into(), measure);
+    let lines = display.contains('\n');
+    let height = if two { 28. } else { 19. };
+    col()
+        .w_full()
+        .flex_none()
+        .items_center()
+        .h(px(height))
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .whitespace_nowrap()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .text_size(px(size))
+                .line_height(px(if lines { 14. } else { 19. }))
+                .child(crate::typography::Label::new(display)),
+        )
+}
+
+const PAGE_GAP: f32 = 25.;
+const MIN_PAIR_WIDTH: f32 = 900.;
+
+#[derive(Clone, Copy)]
+struct RosterLayout {
+    compact: bool,
+    narrow: bool,
+    split: bool,
+    page_w: f32,
+    height: f32,
+    spacing: f32,
+    gutter: f32,
+}
+
+impl RosterLayout {
+    // Keep the result count off the search row when the pager competes
+    // with the search field for space.
+    fn count_in_strip(self) -> bool {
+        self.split || self.page_w < 560.
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PaneView<'a> {
+    side: Side,
+    scope: Option<Location>,
+    page: usize,
+    items: &'a Results,
+    layout: RosterLayout,
+}
+impl<'a> PaneView<'a> {
+    fn new(grid: &Grid, side: Side, items: &'a Results, layout: RosterLayout) -> Self {
+        let Pane { scope, page } = grid.pane(side);
+        Self {
+            side,
+            scope,
+            page: page.min(items.last()),
+            items,
+            layout,
+        }
+    }
+}
+
 struct Results {
     // Sparse saves may have very large slot numbers. Only allocate occupied positions.
+    total: usize,
     entries: Vec<(usize, usize)>,
     aligned: bool,
     capacity: usize,
@@ -335,15 +705,19 @@ impl Results {
     fn first(&self) -> usize {
         self.entries.first().map_or(0, |(pos, _)| pos / self.page)
     }
-    fn cells(&self, page: usize) -> Vec<Option<usize>> {
-        let mut slots = vec![None; self.page];
-        let offset = self
+    fn visible(&self, page: usize) -> &[(usize, usize)] {
+        let page = page.min(self.last());
+        let start = self
             .entries
             .partition_point(|(pos, _)| pos / self.page < page);
-        for &(pos, id) in &self.entries[offset..] {
-            if pos / self.page != page {
-                break;
-            }
+        let end = self
+            .entries
+            .partition_point(|(pos, _)| pos / self.page <= page);
+        &self.entries[start..end]
+    }
+    fn cells(&self, page: usize) -> Vec<Option<usize>> {
+        let mut slots = vec![None; self.page];
+        for &(pos, id) in self.visible(page) {
             slots[pos % self.page] = Some(id);
         }
         slots
@@ -353,6 +727,7 @@ impl Results {
 impl Results {
     fn build(
         s: &Session,
+        scope: Option<Location>,
         game: Option<&Game>,
         dex: Option<&pal_edit::dex::Dex>,
         input: &str,
@@ -363,14 +738,16 @@ impl Results {
         let aligned = words.is_empty()
             && s.grid.options == Options::default()
             && matches!(
-                s.grid.scope,
+                scope,
                 Some(Location::Box | Location::Camp(_) | Location::Dimension | Location::Global)
             );
+        let mut total = 0;
         let mut entries = vec![];
         for (i, p) in s.world.pals.iter().enumerate() {
-            if !s.visible(p) || s.grid.scope.is_some_and(|loc| loc != p.location) {
+            if !s.visible(p) || scope.is_some_and(|loc| loc != p.location) {
                 continue;
             }
+            total += 1;
             let st = s.stats(i);
             if !match s.grid.options.status {
                 Status::Any => true,
@@ -392,15 +769,17 @@ impl Results {
                     &s.search_index[i]
                 };
                 let extra = labels.labels(p).map(|v| fold(&label_ui::terms(v)));
-                if !words.iter().all(|&word| {
-                    if word.starts_with('#') {
-                        extra.as_ref().is_some_and(|q| {
-                            q.split_whitespace()
-                                .any(|tag| tag == word || word == "#" && tag.starts_with('#'))
-                        })
-                    } else {
-                        text.contains(word) || extra.as_ref().is_some_and(|q| q.contains(word))
-                    }
+                if !words.iter().all(|&group| {
+                    group_matches(group, |word| {
+                        if word.starts_with('#') {
+                            extra.as_ref().is_some_and(|q| {
+                                q.split_whitespace()
+                                    .any(|tag| tag == word || word == "#" && tag.starts_with('#'))
+                            })
+                        } else {
+                            text.contains(word) || extra.as_ref().is_some_and(|q| q.contains(word))
+                        }
+                    })
                 }) {
                     continue;
                 }
@@ -420,8 +799,7 @@ impl Results {
         // Every page the game shows, empty ones included: the container's
         // own slot count, as saved.
         let mut capacity = if aligned {
-            s.grid
-                .scope
+            scope
                 .and_then(|loc| s.world.slot_count(loc, s.player))
                 .map_or(span, |count| count.max(span))
         } else {
@@ -430,7 +808,7 @@ impl Results {
         // A camp shows every slot the highest base level opens, those its
         // level has not opened yet greyed.
         let mut open = None;
-        if let (true, Some(Location::Camp(n)), Some(g)) = (aligned, s.grid.scope, game)
+        if let (true, Some(Location::Camp(n)), Some(g)) = (aligned, scope, game)
             && let Some(caps) = g.camp_caps()
             && let Some(&top) = caps.last()
         {
@@ -446,12 +824,13 @@ impl Results {
                 .unwrap_or(top);
             capacity = top.min(room).max(span);
         }
-        let cols = if aligned && matches!(s.grid.scope, Some(Location::Camp(_))) {
+        let cols = if matches!(scope, Some(Location::Camp(_))) {
             CAMP_COLS
         } else {
             COLS
         };
         Results {
+            total,
             entries,
             aligned,
             capacity,
@@ -463,9 +842,13 @@ impl Results {
 }
 impl Editor {
     fn results(&self, s: &Session) -> Results {
+        self.results_in(s, s.grid.scope)
+    }
+    fn results_in(&self, s: &Session, scope: Option<Location>) -> Results {
         let dex = self.ready_dex();
         Results::build(
             s,
+            scope,
             self.game.as_deref(),
             dex.as_deref(),
             &self.roster_filter.text,
@@ -475,7 +858,7 @@ impl Editor {
     fn adjust_options(&mut self, apply: impl FnOnce(&mut Options)) {
         let Some(s) = self.data.as_mut() else { return };
         apply(&mut s.grid.options);
-        if s.grid.options == Options::default() {
+        if s.grid.options == Options::default() && !self.popup.open() {
             self.query_changed()
         } else {
             self.first_page()
@@ -484,12 +867,25 @@ impl Editor {
 
     pub(crate) fn first_page(&mut self) {
         let Some(s) = &self.data else { return };
-        let page = self.results(s).first();
-        self.data.as_mut().unwrap().grid.page = page;
+        let items = self.results(s);
+        let page = items.first();
+        if s.selection().is_some()
+            && (s.pal().location == Location::Party || items.page_of(s.selected) == Some(page))
+        {
+            self.data.as_mut().unwrap().grid.page = page;
+        } else {
+            self.show_page(&items, page, false);
+        }
     }
 
     // Clearing the search returns to the selected individual in its original slot.
     pub(crate) fn query_changed(&mut self) {
+        if self.popup.is(PopupKind::Commands) {
+            self.reset_command_cursor();
+        }
+        if self.popup.open() {
+            return;
+        }
         self.setting_query();
         if !matches!(self.panel, Panel::Roster) {
             return;
@@ -503,19 +899,62 @@ impl Editor {
         } else {
             0
         };
-        self.data.as_mut().unwrap().grid.page = page;
+        let items = self.results(s);
+        if self.roster_filter.text.trim().is_empty()
+            && s.selection().is_some()
+            && s.pal().location == Location::Party
+        {
+            self.data.as_mut().unwrap().grid.page = page;
+        } else {
+            self.show_page(&items, page, true);
+        }
     }
 
-    pub(super) fn reveal(&mut self, id: usize) {
+    fn show_page(&mut self, items: &Results, page: usize, preserve: bool) {
+        let s = self.data.as_mut().unwrap();
+        s.grid.page = page.min(items.last());
+        let entries = items.visible(s.grid.page);
+        let id = s
+            .selection()
+            .filter(|id| preserve && entries.iter().any(|(_, i)| i == id))
+            .or_else(|| entries.first().map(|&(_, id)| id));
+        if let Some(i) = id {
+            self.select(i);
+        } else {
+            s.selection_active = false;
+            self.report = Report::default();
+        }
+    }
+
+    /// Retain the roster's scope, query and sorting after editing a copy of the world.
+    pub(crate) fn resume_roster(&mut self, focus: Option<usize>) {
+        self.preset_view = None;
+        let Some(s) = self.data.as_ref() else { return };
+        let items = self.results(s);
+        let page = s.grid.page.min(items.last());
+        if let Some(i) = focus.filter(|&i| s.world.pals.get(i).is_some_and(|p| s.visible(p))) {
+            let target = items.page_of(i);
+            if target.is_some() || s.world.pals[i].location == Location::Party {
+                self.data.as_mut().unwrap().grid.page = target.unwrap_or(page);
+                self.select(i);
+                return;
+            }
+        }
+        self.show_page(&items, page, true);
+    }
+
+    pub(crate) fn reveal(&mut self, id: usize) {
         self.select(id);
+        self.effects.show(Cue::Pal(id), self.animate);
         self.roster_filter.clear();
         let s = self.data.as_mut().unwrap();
         let p = s.pal();
         if p.location != Location::Party {
-            s.grid = Grid::new(p.location);
+            let loc = p.location;
+            s.grid.scope = Some(loc);
+            s.grid.options = Options::default();
         } else {
             s.grid.options = Options::default();
-            s.grid.expanded = false;
             if matches!(s.grid.scope, Some(Location::Dimension | Location::Global)) {
                 s.grid.scope = None;
             }
@@ -523,46 +962,35 @@ impl Editor {
         self.query_changed();
     }
 
-    fn browse(&mut self, scope: Option<Location>) {
-        self.data.as_mut().unwrap().grid.scope = scope;
+    fn browse(&mut self, side: Side, scope: Option<Location>) {
+        let grid = &mut self.data.as_mut().unwrap().grid;
+        grid.activate(side);
+        let current = (grid.scope == scope).then_some(grid.page);
+        grid.scope = scope;
         let matches = self.results(self.data.as_ref().unwrap());
-        self.data.as_mut().unwrap().grid.page = matches.first();
-        if let Some(&(_, i)) = matches.entries.first() {
-            self.select(i);
-        }
+        self.show_page(&matches, current.unwrap_or_else(|| matches.first()), true);
     }
 
     fn turn_page(&mut self, forward: bool) {
         let Some(s) = &self.data else { return };
         let items = self.results(s);
         let current = s.grid.page.min(items.last());
-        // Past either end it comes round to the other.
-        let pages = items.last() + 1;
-        let page = if forward {
-            (current + 1) % pages
-        } else {
-            (current + pages - 1) % pages
-        };
-        self.go_to_page(page);
+        if items.last() > 0 {
+            let page = step_page(current, items.last() + 1, if forward { 1 } else { -1 });
+            self.show_page(&items, page, false);
+        }
     }
-    fn go_to_page(&mut self, target: usize) {
-        let Some(s) = &self.data else { return };
-        let items = self.results(s);
-        let current = s.grid.page.min(items.last());
-        let page = target.min(items.last());
-        if page == current {
-            return;
-        }
-        self.data.as_mut().unwrap().grid.page = page;
-        if let Some(id) = items.cells(page).into_iter().flatten().next() {
-            self.select(id);
-        }
+    fn go_to_page(&mut self, side: Side, target: usize) {
+        let Some(s) = &mut self.data else { return };
+        s.grid.activate(side);
+        let items = self.results(self.data.as_ref().unwrap());
+        self.show_page(&items, target, false);
     }
 
     /// The selected pal may be copied, moved and deleted.
     fn selected_editable(&self) -> bool {
         self.data.as_ref().is_some_and(|s| {
-            let Some(p) = s.world.pals.get(s.selected) else {
+            let Some(p) = s.selection().map(|_| s.pal()) else {
                 return false;
             };
             s.world.may_edit(s.player, p) && (self.mode == Mode::Cheat || !cheat_only(p))
@@ -588,6 +1016,9 @@ impl Editor {
         let typing =
             self.roster_filter.focus.is_focused(window) || self.filter.focus.is_focused(window);
         match k.keystroke.key.as_str() {
+            "left" if !typing && mods.alt && mods.number_of_modifiers() == 1 => {
+                self.previous_roster()
+            }
             "f" if only_ctrl => window.focus(&self.roster_filter.focus, cx),
             "d" if only_ctrl && !typing => {
                 if self.data.as_ref().is_some_and(|s| s.multi) {
@@ -616,9 +1047,6 @@ impl Editor {
                 self.open_card_menu_by_key(window, cx)
             }
             "menu" if !typing => self.open_card_menu_by_key(window, cx),
-            "escape" if self.data.as_ref().is_some_and(|s| s.grid.expanded) => {
-                self.data.as_mut().unwrap().grid.expanded = false;
-            }
             "pageup" if mods == Modifiers::default() => self.turn_page(false),
             "pagedown" if mods == Modifiers::default() => self.turn_page(true),
             _ => return,
@@ -662,7 +1090,7 @@ fn options<T: Copy + Eq + 'static>(
     values: impl IntoIterator<Item = (T, &'static str)>,
     set: fn(&mut Options, T),
 ) -> Div {
-    let mut controls = row();
+    let mut controls = row().flex_wrap();
     for (index, (value, label)) in values.into_iter().enumerate() {
         let active = value == selected;
         controls = controls.child(
@@ -685,28 +1113,56 @@ fn options<T: Copy + Eq + 'static>(
     option_row(t, title, controls)
 }
 
-fn level_control(t: Palette, cx: &mut Context<Editor>, levels: [u8; 2], index: usize) -> Div {
+pub(super) fn step_page(current: usize, pages: usize, delta: isize) -> usize {
+    (current as isize + delta).rem_euclid(pages.max(1) as isize) as usize
+}
+
+fn level_control(
+    t: Palette,
+    cx: &mut Context<Editor>,
+    levels: [u8; 2],
+    index: usize,
+    cap: u8,
+) -> Div {
     let id = if index == 0 { "min-lv" } else { "max-lv" };
     let value = levels[index];
     let (min, max) = if index == 0 {
-        (1, levels[1].min(80))
+        (1, levels[1].min(cap))
     } else {
-        (levels[0], OPEN_END)
+        (levels[0], cap + 1)
     };
-    let mut out = row().gap_1().flex_none();
+    let title = if index == 0 {
+        "最低レベル"
+    } else {
+        "最高レベル"
+    };
+    let display = if value == OPEN_END {
+        "指定なし".to_string()
+    } else {
+        value.to_string()
+    };
+    let mut out = row()
+        .id(id)
+        .gap_1()
+        .flex_none()
+        .role(Role::Group)
+        .aria_label(tr(format!("{title}　{display}")));
     for (n, (delta, label)) in [(-10, "−10"), (-1, "−"), (1, "+"), (10, "+10")]
         .into_iter()
         .enumerate()
     {
         if n == 2 {
-            let display = if value == OPEN_END {
-                "指定なし".into()
-            } else {
-                value.to_string()
-            };
-            out = out.child(bold(display, 13., t.fg).min_w(px(59.)).text_center());
+            out = out.child(
+                bold(display.clone(), 13., t.fg)
+                    .min_w(px(59.))
+                    .text_center(),
+            );
         }
-        let target = value.saturating_add_signed(delta).clamp(min, max);
+        let target = value
+            .min(cap + 1)
+            .saturating_add_signed(delta)
+            .clamp(min, max);
+        let target = if target > cap { OPEN_END } else { target };
         let button = row()
             .flex_none()
             .w(px(36.))
@@ -721,21 +1177,18 @@ fn level_control(t: Palette, cx: &mut Context<Editor>, levels: [u8; 2], index: u
                 if target == value { t.disabled } else { t.fg },
             ));
         out = out.child(if target == value {
-            button.cursor_not_allowed().id((id, n))
+            button
+                .cursor_not_allowed()
+                .id((id, n))
+                .role(Role::Button)
+                .hint(t, format!("{title}　{display}　{label}（範囲外）"))
         } else {
             button
                 .cursor_pointer()
                 .hover(move |d| d.bg(rgb(t.hover)))
                 .id((id, n))
                 .press((id, n), cx)
-                .aria_label(tr(format!(
-                    "{} を {label}",
-                    if index == 0 {
-                        "最低レベル"
-                    } else {
-                        "最高レベル"
-                    }
-                )))
+                .aria_label(tr(format!("{title}　{display}　{label}")))
                 .on_click(cx.listener(move |e, _, _, cx| {
                     if !e.busy {
                         e.adjust_options(|o| o.levels[index] = target);
@@ -744,11 +1197,18 @@ fn level_control(t: Palette, cx: &mut Context<Editor>, levels: [u8; 2], index: u
                 }))
         });
     }
-    out
+    row().child(out)
 }
 
 impl Editor {
-    fn roster_options(&self, s: &Session, count: usize, cx: &mut Context<Self>) -> Div {
+    pub(super) fn clear_roster_options(&mut self) {
+        self.adjust_options(|o| *o = Options::default());
+    }
+    pub(super) fn roster_options(&self, s: &Session, cx: &mut Context<Self>) -> Div {
+        let cap = self
+            .game
+            .as_ref()
+            .map_or(pal_edit::gate::PAL_LEVEL_LIMIT, |g| g.pal_level_limit());
         let t = self.colors;
         let o = s.grid.options;
         let mut controls = col()
@@ -758,6 +1218,10 @@ impl Editor {
             .scroll_y("roster-options")
             .gap_3()
             .pr_1()
+            .when(
+                o.filter_count() > 0 || !self.roster_filter.text.is_empty(),
+                |d| d.child(self.filter_removals(s, None, cx)),
+            )
             .child(options(
                 t,
                 cx,
@@ -785,20 +1249,37 @@ impl Editor {
                     (Order::Iv, "個体値合計"),
                     (Order::Rank, "濃縮"),
                     (Order::Trust, "信頼度"),
-                ],
+                ]
+                .into_iter()
+                .filter(|(k, _)| *k != Order::Dex || self.game.is_some()),
                 Options::set_order,
             ))
-            .child(options(
-                t,
-                cx,
-                "種族値順",
-                o.order,
-                STATS
-                    .iter()
-                    .enumerate()
-                    .map(|(k, label)| (Order::Stat(k as u8), *label)),
-                Options::set_order,
-            ));
+            .child(if self.ready_dex().is_none() {
+                option_row(
+                    t,
+                    "種族値順",
+                    row().child(note(
+                        if self.game.is_none() {
+                            "ゲームデータが必要です"
+                        } else {
+                            "図鑑の読み込みを待っています"
+                        },
+                        t.dim,
+                    )),
+                )
+            } else {
+                options(
+                    t,
+                    cx,
+                    "種族値順",
+                    o.order,
+                    STATS
+                        .iter()
+                        .enumerate()
+                        .map(|(k, label)| (Order::Stat(k as u8), *label)),
+                    Options::set_order,
+                )
+            });
         if o.order != Order::Slot {
             controls = controls.child(options(
                 t,
@@ -824,8 +1305,16 @@ impl Editor {
                 ],
                 |opt, v| opt.gender = v,
             ))
-            .child(option_row(t, "最低 Lv.", level_control(t, cx, o.levels, 0)))
-            .child(option_row(t, "最高 Lv.", level_control(t, cx, o.levels, 1)));
+            .child(option_row(
+                t,
+                "最低 Lv.",
+                level_control(t, cx, o.levels, 0, cap),
+            ))
+            .child(option_row(
+                t,
+                "最高 Lv.",
+                level_control(t, cx, o.levels, 1, cap),
+            ));
         if self.game.is_some() {
             controls = controls
                 .child(options(
@@ -836,7 +1325,7 @@ impl Editor {
                     [
                         (Kind::Any, "すべて"),
                         (Kind::Pal, "パル"),
-                        (Kind::Boss, "ボス"),
+                        (Kind::Boss, "アルファパル"),
                         (Kind::Rare, "ラッキー"),
                         (Kind::Human, "人間"),
                         (Kind::Merchant, "商人"),
@@ -903,42 +1392,22 @@ impl Editor {
                 t.dim,
             ));
         }
+        let [left, right] = self.popup.counts.get();
+        let mut results = row().flex_none().gap_2().child(gap());
+        for (i, count) in [left, right].into_iter().flatten().enumerate() {
+            let prefix = match (right, i) {
+                (Some(_), 0) => "◧ ",
+                (Some(_), _) => "◨ ",
+                _ => "",
+            };
+            results = results.child(t.badge(format!("{prefix}{count} 体"), t.dim));
+        }
         col()
             .min_h_0()
             .flex_1()
-            .bg(rgb(t.surface))
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(t.line))
-            .gap_3()
-            .p_3()
-            .child(
-                row()
-                    .flex_none()
-                    .gap_2()
-                    .child(bold("絞り込みと並べ替え", 14., t.fg))
-                    .child(gap())
-                    .child(t.badge(format!("{} 体", count), t.dim)),
-            )
+            .gap_2()
             .child(controls)
-            .child(t.line())
-            .child(
-                row()
-                    .flex_none()
-                    .gap_2()
-                    .child(t.tool(
-                        "reset-conditions",
-                        Icon::Reset,
-                        "詳細をリセット",
-                        t.fg,
-                        cx,
-                        |e, _| e.adjust_options(|o| *o = Options::default()),
-                    ))
-                    .child(gap())
-                    .child(t.primary("close-conditions", "一覧を表示", cx, |e, _| {
-                        e.data.as_mut().unwrap().grid.expanded = false;
-                    })),
-            )
+            .child(results)
     }
 }
 
@@ -1005,13 +1474,14 @@ impl Render for HoverInfo {
         }
         // The individual values as short bars, as the sheet shows them.
         let mut ivs = col().gap(px(3.)).pt_1();
-        for (label, v) in ["HP", "攻撃", "防御"].iter().zip(self.iv) {
+        for (i, label) in TALENTS {
+            let v = self.iv[i];
             let k = v.map_or(0., |v| f32::from(v) / 100.);
             ivs = ivs.child(
                 row()
                     .gap_2()
                     .h(px(14.))
-                    .child(txt((*label).to_owned(), 11.5, dim).w(px(30.)).flex_none())
+                    .child(txt(label, 12., dim).min_w(px(30.)).flex_none())
                     .child(
                         div()
                             .flex_1()
@@ -1045,7 +1515,11 @@ impl Render for HoverInfo {
             .px_3()
             .gap(px(6.))
             .w(px(300.))
-            .child(bold(self.name.clone(), 14., t.fg).truncate())
+            .child(
+                verbatim(self.name.clone(), 14., t.fg)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate(),
+            )
             .child(chips)
             .child(
                 col()
@@ -1078,18 +1552,50 @@ impl Render for HoverInfo {
 }
 
 impl Editor {
+    pub(super) fn card_context(
+        &mut self,
+        i: usize,
+        side: Option<Side>,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = &self.data else { return };
+        if self.busy
+            || !matches!(self.panel, Panel::Roster)
+            || !s.world.pals.get(i).is_some_and(|p| s.visible(p))
+        {
+            return;
+        }
+        let s = self.data.as_mut().unwrap();
+        if let Some(side) = side {
+            s.grid.activate(side);
+        }
+        if s.multi {
+            s.marked.insert(i);
+        }
+        if side.is_none() && matches!(s.grid.scope, Some(Location::Dimension | Location::Global)) {
+            self.reveal(i);
+        } else if s.selection() != Some(i) {
+            self.select(i);
+        }
+        self.open_card_menu(at, window, cx);
+    }
+
     pub(super) fn pal_card(
         &self,
         s: &Session,
         i: usize,
-        party: bool,
+        side: Option<Side>,
+        icon_size: f32,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Div) {
         let t = self.colors;
+        let party = side.is_none();
         let selected = if s.multi {
             s.marked.contains(&i)
         } else {
-            s.selected == i
+            s.selection() == Some(i)
         };
         let p = &s.world.pals[i];
         let st = s.stats(i);
@@ -1102,7 +1608,7 @@ impl Editor {
             "{}  /  {}    Lv.{}    {}    ★{}",
             place(p.location),
             s.world.slot_text(p),
-            value(st.level),
+            st.level.unwrap_or(1),
             gender_name(&st.training.gender),
             st.training.rank.saturating_sub(1)
         );
@@ -1110,10 +1616,18 @@ impl Editor {
         let status_marks: Vec<(Option<Arc<RenderImage>>, String)> =
             super::pal_mark_ui::status_marks(p, st)
                 .into_iter()
-                .map(|(k, n)| (k.and_then(|k| self.mark_image(k, 14.)), n))
+                .map(|(k, n)| {
+                    (
+                        match k {
+                            Some(key) => self.mark_image(key, 14.),
+                            None => self.awakening_badge(14.),
+                        },
+                        n,
+                    )
+                })
                 .collect();
         let hover_place = format!("{} / {}", place(p.location), s.world.slot_text(p));
-        let hover_level = format!("Lv.{}", value(st.level));
+        let hover_level = format!("Lv.{}", st.level.unwrap_or(1));
         let hover_sex = gender_name(&st.training.gender).to_owned();
         let stars = st.training.rank.saturating_sub(1);
         let iv = [st.iv[0], st.iv[1], st.iv[2]];
@@ -1131,15 +1645,44 @@ impl Editor {
         } else {
             profile
         };
-        let key = if party { "party-pal" } else { "pal" };
-        let speech = format!(
+        let key = match side {
+            None => "party-pal",
+            Some(Side::Left) => "pal",
+            Some(Side::Right) => "right-pal",
+        };
+        let mut speech = format!(
             "{}　{}{}{}",
             name.replace("  ·  ", "　"),
             info.split_whitespace().collect::<Vec<_>>().join(" "),
             if status.is_empty() { "" } else { "　" },
             status
         );
-        act((key, i), cx, move |e, _| {
+        if cheat_only(p) {
+            speech.push_str("　Extended mode 専用");
+        }
+        if let Some(issues) = s.issues.get(&i)
+            && !issues.is_empty()
+        {
+            speech.push_str(&format!("　要確認 {} 件", issues.len()));
+        }
+        if !s.world.may_edit(s.player, p) {
+            speech.push_str("　閲覧のみ");
+        }
+        // A swap can reuse the slot and index. Discard the old hover state with the world.
+        let card_id = SharedString::from(format!("{key}-{i}-{:p}", Arc::as_ptr(&s.generation)));
+        let destination = Spot {
+            location: p.location,
+            slot: p.slot,
+        };
+        let card = act(card_id, cx, move |e, cx| {
+            if e.interaction.destination.is_some() {
+                e.click_mods = Modifiers::default();
+                e.pick_destination(destination, side, cx);
+                return;
+            }
+            if let (Some(side), Some(s)) = (side, &mut e.data) {
+                s.grid.activate(side);
+            }
             // Ctrl or Shift with a click starts a multiple selection.
             let mods = std::mem::take(&mut e.click_mods);
             if (mods.control || mods.shift)
@@ -1168,66 +1711,78 @@ impl Editor {
             } else {
                 e.select(i);
             }
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|e, ev: &MouseDownEvent, _, _| e.click_mods = ev.modifiers),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
-                if !matches!(e.panel, Panel::Roster) || e.busy {
-                    return;
-                }
-                let s = e.data.as_mut().unwrap();
-                if s.multi {
-                    s.marked.insert(i);
-                } else if party
-                    && matches!(s.grid.scope, Some(Location::Dimension | Location::Global))
-                {
-                    e.reveal(i);
-                } else if s.selected != i {
-                    e.select(i);
-                }
-                e.open_card_menu(ev.position, window, cx);
-                cx.stop_propagation();
-            }),
-        )
-        .aria_label(tr(speech))
-        .aria_selected(selected)
-        .relative()
-        .overflow_hidden()
-        .child(triangles(t.fg))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(rgb(if selected {
-            t.fg
-        } else if party {
-            t.surface
-        } else {
-            t.line
-        }))
-        .bg(rgb(if selected { t.soft } else { t.surface }))
-        .hover(move |d| {
-            d.bg(rgb(if selected { t.soft } else { t.hover }))
-                .border_color(rgb(if selected { t.fg } else { t.border_hover }))
-        })
-        .tooltip(move |_, cx| {
-            cx.new(|_| HoverInfo {
-                theme: t,
-                name: name.clone(),
-                place: hover_place.clone(),
-                level: hover_level.clone(),
-                sex: hover_sex.clone(),
-                stars,
-                status: status_marks.clone(),
-                iv,
-                iv_sum,
-                profile: profile.clone(),
-                born: std::time::Instant::now(),
+        });
+        keys_ui::record_card(i, side);
+        let card = card
+            .group("art-card")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|e, ev: &MouseDownEvent, _, _| e.click_mods = ev.modifiers),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                    if !matches!(e.panel, Panel::Roster) || e.busy {
+                        return;
+                    }
+                    e.card_context(i, side, ev.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            // Windows exposes SelectionItem for list items, not plain buttons.
+            .role(Role::ListItem)
+            .aria_label(tr(speech))
+            .aria_selected(selected)
+            .relative()
+            .overflow_hidden()
+            .child(triangles(t.fg))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(if selected {
+                t.fg
+            } else if party {
+                t.surface
+            } else {
+                t.line
+            }))
+            .bg(rgb(if selected { t.soft } else { t.surface }))
+            .hover(move |d| {
+                d.bg(rgb(if selected { t.soft } else { t.hover }))
+                    .border_color(rgb(if selected { t.fg } else { t.border_hover }))
             })
-            .into()
-        })
+            .when(self.menu.is_none() && !cx.has_active_drag(), |card| {
+                card.tooltip(move |_, cx| {
+                    cx.new(|_| HoverInfo {
+                        theme: t,
+                        name: name.clone(),
+                        place: hover_place.clone(),
+                        level: hover_level.clone(),
+                        sex: hover_sex.clone(),
+                        stars,
+                        status: status_marks.clone(),
+                        iv,
+                        iv_sum,
+                        profile: profile.clone(),
+                        born: std::time::Instant::now(),
+                    })
+                    .into()
+                })
+            });
+        let pulse = if selected && !s.multi {
+            lighting::flare(self.detail_shift.get().progress(self.animate))
+        } else {
+            0.
+        };
+        let arrival = self.pulse(Cue::Pal(i));
+        let card = card.when(arrival > 0., |d| {
+            d.shadow(vec![lighting::glow(t.fg, arrival * 0.25, 9., 1.).inset()])
+        });
+        let pulse = pulse.max(arrival);
+        let icon = self.icon(s, i, icon_size).rounded_full();
+        (
+            card,
+            lighting::artwork(icon, self.light_ground(), selected, pulse),
+        )
     }
 
     pub(super) fn markers(&self, s: &Session, i: usize) -> Div {
@@ -1254,7 +1809,7 @@ impl Editor {
             );
         }
         if i >= s.world.original_count() {
-            marks = marks.child(Icon::Copy.view(13., t.blue));
+            marks = marks.child(Icon::NewPal.view(13., t.blue));
         } else if s.edits.contains_key(&i) {
             marks = marks.child(dot(t.blue));
         }
@@ -1269,7 +1824,15 @@ impl Editor {
     }
 
     /// Where the Pals are kept, by the names the game gives each place.
-    fn tabs(&self, s: &Session, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn tabs(&self, s: &Session, view: PaneView<'_>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let PaneView {
+            side,
+            scope,
+            layout,
+            ..
+        } = view;
+        let compact = layout.compact;
+        let symbols = layout.page_w < 580.;
         let t = self.colors;
         let mut counts = [0usize; 6];
         for p in s.world.pals.iter().filter(|p| s.visible(p)) {
@@ -1283,17 +1846,23 @@ impl Editor {
             }] += 1;
         }
         counts[5] = counts.iter().sum();
-        let small = compact || counts[4] > 0;
+        let small = compact || counts[4] > 0 || layout.split;
         let mut tabs = row()
-            .id("storage-tabs")
+            .id(("storage-tabs", side as usize))
             .role(Role::TabList)
             .aria_label(tr("保管場所"))
-            .gap(px(if small { 12. } else { 18. }))
+            .gap(px(if symbols {
+                8.
+            } else if small {
+                12.
+            } else {
+                18.
+            }))
             .w_full()
             .flex_none()
             .overflow_x_scroll()
             .h(px(if compact { 36. } else { 42. }));
-        let camp = match s.grid.scope {
+        let camp = match scope {
             Some(Location::Camp(n)) => Location::Camp(n),
             _ => Location::Camp(*s.camps.first().unwrap_or(&1)),
         };
@@ -1311,7 +1880,7 @@ impl Editor {
             if (i == 4 && counts[i] == 0) || (s.world.global_only() && i != 3) {
                 continue;
             }
-            let active = s.grid.scope == loc;
+            let active = scope == loc;
             let c = if active { t.fg } else { t.dim };
             // DT_UI_Common_Text and DT_MapObjectNameText name the places.
             let caption = [
@@ -1322,23 +1891,58 @@ impl Editor {
                 "その他",
                 "すべて",
             ][i];
-            let tab = act(("tab", i), cx, move |e, _| e.browse(loc));
-            // A Pal dropped on a place's tab takes its first free slot.
+            let tab = act(("tab", side.key(i)), cx, move |e, _| e.browse(side, loc));
+            // Prefer the current camp, then the first accessible camp with room.
+            let mut drop_caption = None;
             let tab = match loc {
-                Some(location) if i < 4 => self.pal_target(tab, Spot { location, slot: 0 }, cx),
+                Some(location) if i < 4 => {
+                    let mut spot = Spot { location, slot: 0 };
+                    if i == 1
+                        && cx.has_active_drag()
+                        && let Some(game) = &self.game
+                    {
+                        let count = if s.multi { s.marked.len().max(1) } else { 1 };
+                        let targets = s.world.targets(game, s.player);
+                        if let Some(target) = targets
+                            .iter()
+                            .filter(|t| {
+                                matches!(t.location, Location::Camp(_)) && t.free.len() >= count
+                            })
+                            .min_by_key(|t| (t.location != camp, t.location))
+                        {
+                            spot = Spot {
+                                location: target.location,
+                                slot: target.free[0],
+                            };
+                            drop_caption =
+                                Some(format!("{} {} 番", place(spot.location), spot.slot));
+                        }
+                    }
+                    self.pane_target(tab, spot, Some(side), cx)
+                }
+                None if cx.has_active_drag() => tab.cursor_not_allowed().opacity(0.5).on_drop(
+                    cx.listener(|e, _: &super::pal_drag_ui::PalDragData, _, cx| {
+                        e.warn("移動先の保管場所を選んでください".into());
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
                 _ => tab,
             };
+            let caption = drop_caption.unwrap_or_else(|| caption.to_owned());
             // Long place names (Russian, German…) give way with an
             // ellipsis so every tab stays in view; "all" and the open tab
             // never shrink.
-            let tab = if i == 5 || active {
+            let tab = if symbols && !active {
+                tab.flex_none().w(px(34.))
+            } else if i == 5 || active {
                 tab.flex_none()
             } else {
                 tab.flex_shrink(1.).min_w(px(48.))
             };
             tabs = tabs.child(
                 tab.role(Role::Tab)
-                    .hint(t, caption)
+                    .hint(t, caption.clone())
                     .aria_label(tr(format!("{caption}　{} 体", counts[i])))
                     .aria_selected(active)
                     .h_full()
@@ -1347,16 +1951,23 @@ impl Editor {
                     .border_b_2()
                     .border_color(rgb(if active { t.fg } else { t.base }))
                     .focus_visible(keys_ui::underline)
-                    .child(
-                        bold(caption, if small { 13. } else { 14. }, c)
-                            .min_w_0()
-                            .truncate(),
-                    ),
+                    .relative()
+                    .group("section-tab")
+                    .child(t.tab_light(active))
+                    .when(symbols, |d| d.child(STORAGE_ICONS[i].view(17., c)))
+                    .when(!symbols || active, |d| {
+                        d.child(
+                            bold(caption, if small { 13. } else { 14. }, c)
+                                .min_w_0()
+                                .max_w(px(if symbols { 185. } else { 300. }))
+                                .truncate(),
+                        )
+                    }),
             );
         }
         if s.world.global_only() && !s.issues.is_empty() {
             tabs = tabs.child(t.button(
-                "review-global",
+                ("review-global", side as usize),
                 format!("指摘 {} 体", s.issues.len()),
                 t.gold,
                 cx,
@@ -1370,23 +1981,27 @@ impl Editor {
     }
 
     /// The count in the open place and the page turner.
-    fn pager(&self, s: &Session, items: &Results, cx: &mut Context<Self>) -> Div {
+    fn pager(&self, s: &Session, view: PaneView<'_>, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
-        let active_count = s
-            .world
-            .pals
-            .iter()
-            .filter(|p| {
-                s.visible(p)
-                    && match s.grid.scope {
-                        None => true,
-                        Some(Location::Camp(_)) => matches!(p.location, Location::Camp(_)),
-                        Some(l) => p.location == l,
-                    }
-            })
-            .count();
+        let PaneView {
+            side,
+            scope,
+            page,
+            items,
+            layout,
+            ..
+        } = view;
+        let count_here = !layout.count_in_strip() || matches!(scope, None | Some(Location::Other));
+
+        let active_count = items.total;
         let last = items.last();
-        let page = s.grid.page.min(last);
+        let can_turn = last > 0;
+        let pages = last + 1;
+        let label = format!(
+            "{:0width$} / {pages}",
+            page + 1,
+            width = pages.to_string().len()
+        );
         let arrow = |forward: bool, enabled: bool, cx: &mut Context<Self>| {
             let ink = if enabled { t.fg } else { t.disabled };
             let v = row()
@@ -1397,12 +2012,15 @@ impl Editor {
                 .border_1()
                 .border_color(rgb(if enabled { t.border } else { t.line }))
                 .child(symbol(if forward { NEXT } else { PREV }, 15., ink))
-                .id(if forward { "next-page" } else { "prev-page" });
+                .id((
+                    if forward { "next-page" } else { "prev-page" },
+                    side as usize,
+                ));
             if enabled {
                 v.bg(rgb(t.surface))
                     .cursor_pointer()
                     .hover(move |d| d.bg(rgb(t.hover)).border_color(rgb(t.border_hover)))
-                    .press(forward, cx)
+                    .press((side as usize, forward), cx)
                     .aria_label(tr(if forward {
                         "次のページ"
                     } else {
@@ -1410,7 +2028,10 @@ impl Editor {
                     }))
                     .on_click(cx.listener(move |e, _, _, cx| {
                         if !e.busy {
-                            e.turn_page(forward);
+                            e.go_to_page(
+                                side,
+                                step_page(page, pages, if forward { 1 } else { -1 }),
+                            );
                             cx.notify();
                         }
                     }))
@@ -1421,27 +2042,39 @@ impl Editor {
         row()
             .flex_none()
             .gap_2()
-            .child(t.badge(format!("{active_count} 体"), t.dim))
+            .when(
+                count_here
+                    && (!self.roster_filter.text.trim().is_empty()
+                        || items.entries.len() != active_count),
+                |d| {
+                    d.child(t.badge(
+                        if layout.count_in_strip() {
+                            format!("{}/{active_count}", items.entries.len())
+                        } else {
+                            format!("{} 件（{active_count} 体中）", items.entries.len())
+                        },
+                        t.dim,
+                    ))
+                },
+            )
+            .when(
+                count_here
+                    && scope.is_none()
+                    && self.roster_filter.text.trim().is_empty()
+                    && items.entries.len() == active_count,
+                |d| d.child(t.badge(format!("{active_count} 体"), t.dim)),
+            )
             .child(
                 row()
                     .flex_none()
                     .gap_1()
-                    .child(arrow(false, last > 0, cx))
+                    .child(arrow(false, can_turn, cx))
                     .child(
-                        mono(
-                            format!(
-                                "{:0width$} / {}",
-                                page + 1,
-                                last + 1,
-                                width = (last + 1).to_string().len()
-                            ),
-                            12.,
-                            t.fg,
-                        )
-                        .min_w(px(47.))
-                        .text_center(),
+                        mono(label, 12., if s.grid.active == side { t.fg } else { t.dim })
+                            .min_w(px(47.))
+                            .text_center(),
                     )
-                    .child(arrow(true, last > 0, cx)),
+                    .child(arrow(true, can_turn, cx)),
             )
     }
 
@@ -1449,21 +2082,34 @@ impl Editor {
         &self,
         s: &Session,
         loc: Location,
-        items: &Results,
-        compact: bool,
+        view: PaneView<'_>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let PaneView {
+            side,
+            page: current,
+            items,
+            layout,
+            ..
+        } = view;
+        let compact = layout.compact || layout.split;
         let t = self.colors;
-        let mut bar = row().flex_none().h(px(30.)).gap_1();
+        let mut bar = row().flex_1().min_w_0().h(px(30.)).gap_1();
+        let counter = |used: usize, total: usize| {
+            let text = if layout.count_in_strip()
+                && (!self.roster_filter.text.trim().is_empty()
+                    || items.entries.len() != items.total)
+            {
+                format!("{} 件（{} 体中）", items.entries.len(), items.total)
+            } else {
+                format!("{used} / {total} 枠")
+            };
+            txt(text, 13., t.dim).min_w_0().truncate()
+        };
         if loc == Location::Box {
             // The palbox lives in the world: its slots are counted there.
-            let used = s
-                .world
-                .pals
-                .iter()
-                .filter(|p| p.location == loc && p.player == Some(s.player))
-                .count();
-            bar = bar.child(txt(format!("{used} / {} 枠", items.capacity), 13., t.dim));
+            let total = s.world.slot_count(loc, s.player).unwrap_or(items.capacity);
+            bar = bar.child(counter(items.total, total));
         } else {
             let Some(info) = s.world.storage(loc, s.player) else {
                 return bar.child(txt("この保管ファイルは見つかりません", 13., t.dim));
@@ -1471,24 +2117,33 @@ impl Editor {
             if info.problem.is_some() {
                 return bar.child(txt("保管ファイルを読み込めません", 13., t.gold));
             }
-            bar = bar.child(txt(
-                format!("{} / {} 枠", info.count(), info.capacity),
-                13.,
-                t.dim,
-            ));
-            if info.locked > 0 {
+            bar = bar.child(counter(info.count(), info.capacity));
+            if layout.split && (!info.writable || info.locked > 0) {
+                let hint = if info.writable {
+                    format!("閲覧のみ {}", info.locked)
+                } else {
+                    "このセーブ形式は閲覧のみです".into()
+                };
+                bar = bar.child(
+                    row()
+                        .id(("storage-lock", side as usize))
+                        .hint(t, hint)
+                        .child(Icon::LockClosed.view(14., t.gold)),
+                );
+            } else if !info.writable {
+                bar = bar.child(t.badge("このセーブ形式は閲覧のみです", t.gold));
+            } else if info.locked > 0 {
                 bar = bar.child(t.badge(format!("閲覧のみ {}", info.locked), t.gold));
             }
         }
-        let current = s.grid.page.min(items.last());
         let tail = items.entries.last().map_or(0, |(pos, _)| pos / items.page);
         bar = bar.child(gap());
         if items.last() > 0 {
             let pages = items.last() + 1;
             for (i, (label, target, speech)) in [
                 ("先頭", 0, "最初のページ"),
-                ("−10", current.saturating_sub(10), "10 ページ戻る"),
-                ("+10", (current + 10).min(items.last()), "10 ページ進む"),
+                ("−10", step_page(current, pages, -10), "10 ページ戻る"),
+                ("+10", step_page(current, pages, 10), "10 ページ進む"),
                 (
                     if compact { "最終" } else { "最終個体" },
                     tail,
@@ -1500,11 +2155,11 @@ impl Editor {
             {
                 bar = bar.child(
                     t.button(
-                        ("page-skip", i),
+                        ("page-skip", side.key(i)),
                         label,
                         if current == target { t.disabled } else { t.fg },
                         cx,
-                        move |e, _| e.go_to_page(target),
+                        move |e, _| e.go_to_page(side, target),
                     )
                     .aria_label(tr(format!("{speech}　{} / {pages} ページへ", target + 1)))
                     .px(px(if compact { 5. } else { 8. }))
@@ -1516,23 +2171,12 @@ impl Editor {
     }
 
     pub(super) fn storage_info(&self, s: &Session) -> Option<Div> {
-        let empty = s.world.pals.is_empty();
+        if s.selection().is_some() {
+            return None;
+        }
         let scope = s.grid.scope.unwrap_or(Location::Other);
         let global = scope == Location::Global;
-        if !empty
-            && (!matches!(self.panel, Panel::Roster)
-                || !matches!(scope, Location::Global | Location::Dimension))
-        {
-            return None;
-        }
         let items = self.results(s);
-        if !empty
-            && items
-                .cells(s.grid.page.min(items.last()))
-                .contains(&Some(s.selected))
-        {
-            return None;
-        }
         let info = s.world.storage(scope, s.player);
         let t = self.colors;
         let title = match scope {
@@ -1557,6 +2201,8 @@ impl Editor {
                 Location::Dimension => {
                     "選択中のプレイヤーの *_dps.sav が Players フォルダにありません。"
                 }
+                _ if !items.entries.is_empty() => "このページは空です",
+                _ if !self.roster_filter.text.trim().is_empty() => "該当する個体がありません",
                 _ => "個体がありません。",
             };
             return Some(body.child(note(message, t.dim)));
@@ -1568,11 +2214,7 @@ impl Editor {
             "保管されている個体はありません"
         } else if items.entries.is_empty() {
             "該当する個体がありません"
-        } else if items
-            .cells(s.grid.page.min(items.last()))
-            .iter()
-            .all(Option::is_none)
-        {
+        } else if items.visible(s.grid.page).is_empty() {
             "このページは空です"
         } else {
             "個体を選択してください"
@@ -1585,7 +2227,7 @@ impl Editor {
         } else {
             (
                 "Players/*_dps.sav",
-                "ワールド内のプレイヤー別保管です。所有者とロッカーの個体IDが一致した個体を編集できます。",
+                "ワールド内のプレイヤー別保管です。所有者が選択中のプレイヤーで、個体IDがロッカーの記録と一致する個体を編集できます。",
             )
         };
         let used = data.count();
@@ -1598,15 +2240,26 @@ impl Editor {
         Some(body)
     }
 
-    fn camps(&self, s: &Session, current: usize, cx: &mut Context<Self>) -> Div {
+    fn camps(
+        &self,
+        s: &Session,
+        current: usize,
+        view: PaneView<'_>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let side = view.side;
         let t = self.colors;
-        let group = 9;
+        let group = if view.layout.split && view.layout.page_w < 555. {
+            5
+        } else {
+            9
+        };
         let start = s.camps.iter().position(|&x| x == current).unwrap_or(0) / group * group;
-        let mut strip = row().flex_none().gap_1().h(px(30.));
+        let mut strip = row().flex_1().min_w_0().gap_1().h(px(30.));
         let jump = |i: usize, forward: bool, cx: &mut Context<Self>| {
             let number = s.camps[i];
-            act(("jump-camp", i), cx, move |e, _| {
-                e.browse(Some(Location::Camp(number)))
+            act(("jump-camp", side.key(i)), cx, move |e, _| {
+                e.browse(side, Some(Location::Camp(number)))
             })
             .aria_label(tr(if forward {
                 "後の拠点"
@@ -1617,20 +2270,20 @@ impl Editor {
             .hover(move |d| d.bg(rgb(t.soft)))
             .child(symbol(if forward { NEXT } else { PREV }, 14., t.fg))
         };
-        if start > 0 {
-            strip = strip.child(jump(start - 1, false, cx));
+        if s.camps.len() > group {
+            strip = strip.child(jump(step_page(start, s.camps.len(), -1), false, cx));
         }
         for &number in s.camps.iter().skip(start).take(group) {
             let selected = number == current;
             strip = strip.child(
-                self.pal_target(
+                self.pane_target(
                     self.camp_card(
                         t.button(
-                            ("camp", number),
+                            ("camp", side.key(number)),
                             number.to_string(),
                             if selected { t.surface } else { t.dim },
                             cx,
-                            move |e, _| e.browse(Some(Location::Camp(number))),
+                            move |e, _| e.browse(side, Some(Location::Camp(number))),
                         ),
                         s,
                         number,
@@ -1639,6 +2292,7 @@ impl Editor {
                         location: Location::Camp(number),
                         slot: 0,
                     },
+                    Some(side),
                     cx,
                 )
                 .min_w(px(30.))
@@ -1655,16 +2309,56 @@ impl Editor {
                 .when(selected, |d| d.bg(rgb(t.fg)).border_color(rgb(t.fg))),
             );
         }
-        if start + group < s.camps.len() {
-            strip = strip.child(jump(start + group, true, cx));
+        if s.camps.len() > group {
+            strip = strip.child(jump(
+                if start + group >= s.camps.len() {
+                    0
+                } else {
+                    start + group
+                },
+                true,
+                cx,
+            ));
         }
-        strip
+        let location = Location::Camp(current);
+        let (used, span) = s
+            .world
+            .pals
+            .iter()
+            .filter(|p| p.location == location)
+            .fold((0usize, 0usize), |(count, span), p| {
+                (count + 1, span.max(p.slot as usize))
+            });
+        let room = s.world.slot_count(location, s.player).unwrap_or(span);
+        let cap = self
+            .game
+            .as_ref()
+            .and_then(|g| g.camp_caps())
+            .and_then(|caps| caps.get(s.world.camp_level(current)?).copied())
+            .unwrap_or(room)
+            .min(room)
+            .max(span)
+            .max(used);
+        strip.child(gap()).child(
+            mono(
+                if view.layout.count_in_strip()
+                    && (!self.roster_filter.text.trim().is_empty()
+                        || view.items.total != view.items.entries.len())
+                {
+                    format!("{} / {}", view.items.entries.len(), view.items.total)
+                } else {
+                    format!("{used} / {cap}")
+                },
+                12.,
+                t.dim,
+            )
+            .flex_none(),
+        )
     }
 
     fn roster_search(
         &self,
         s: &Session,
-        count: usize,
         window: &Window,
         compact: bool,
         cx: &mut Context<Self>,
@@ -1687,48 +2381,120 @@ impl Editor {
             ));
         let detailed = s.grid.options != Options::default();
         if !self.roster_filter.text.is_empty() || detailed {
-            bar = bar
-                .child(mono(format!("{count} 体"), 11.5, t.dim).flex_none())
-                .child(
-                    act("clear-roster", cx, |e, _| {
-                        e.roster_filter.clear();
-                        let grid = &mut e.data.as_mut().unwrap().grid;
-                        grid.options = Options::default();
-                        grid.expanded = false;
-                        e.query_changed();
-                    })
-                    .size(px(25.))
-                    .hover(move |d| d.bg(rgb(t.soft)))
-                    .child(Icon::Close.view(16., t.dim))
-                    .hint(t, "検索・絞り込みを解除"),
-                );
+            bar = bar.child(t.tool(
+                "clear-roster",
+                Icon::Close,
+                "検索・絞り込みを解除",
+                t.dim,
+                cx,
+                Editor::clear_roster_filters,
+            ));
         }
-        let active = detailed || s.grid.expanded;
-        let ink = if active { t.surface } else { t.fg };
+        let count = s.grid.options.filter_count();
+        if count > 0 {
+            bar = bar.child(t.badge(count.to_string(), t.dim));
+        }
+        let open = self.popup.is(PopupKind::Roster);
+        let label = if open {
+            "絞り込みを閉じる"
+        } else {
+            "絞り込みと並べ替え"
+        };
         bar.child(
-            act("roster-filters", cx, |e, _| {
-                let grid = &mut e.data.as_mut().unwrap().grid;
-                grid.expanded = !grid.expanded;
-            })
-            .h(px(32.))
-            .px_2()
-            .gap_1()
-            .border_1()
-            .border_color(rgb(if active { t.fg } else { t.border }))
-            .bg(rgb(if active { t.fg } else { t.surface }))
-            .hover(move |d| d.bg(rgb(if active { t.primary_hover } else { t.hover })))
-            .child(Icon::Filter.view(16., ink))
-            .hint(
-                t,
-                if s.grid.expanded {
-                    "絞り込みを閉じる"
-                } else {
-                    "絞り込みと並べ替え"
+            t.toggle_tool(
+                "roster-filters",
+                Icon::Filter,
+                label,
+                detailed || open,
+                cx,
+                |e, cx| {
+                    e.ensure_dex(cx);
+                    e.open_popup(PopupKind::Roster);
                 },
-            ),
+            )
+            .popup_trigger(PopupKind::Roster)
+            .aria_expanded(open),
         )
     }
 
+    fn filter_removals(&self, s: &Session, side: Option<Side>, cx: &mut Context<Self>) -> Div {
+        let o = s.grid.options;
+        let d = Options::default();
+        let t = self.colors;
+        let mut strip = row().flex_wrap().justify_center().gap_1();
+        let k = side.map_or(0, |s| 1 + s as usize);
+        for (n, (show, name)) in [
+            (!self.roster_filter.text.is_empty(), "検索"),
+            (o.status != d.status, "状態"),
+            (o.kind != d.kind, "種類"),
+            (o.gender != d.gender, "性別"),
+            (o.check != d.check, "判定"),
+            (o.levels != d.levels, "レベル"),
+            (o.element.is_some(), "属性"),
+            (o.work.is_some(), "作業適性"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !show {
+                continue;
+            }
+            strip = strip.child(t.button(
+                ("remove-condition", 10 * k + n),
+                format!("{} ×", tr(name)),
+                t.fg,
+                cx,
+                move |e, _| {
+                    if n == 0 {
+                        e.roster_filter.clear();
+                    }
+                    e.adjust_options(|v| match n {
+                        1 => v.status = d.status,
+                        2 => v.kind = d.kind,
+                        3 => v.gender = d.gender,
+                        4 => v.check = d.check,
+                        5 => v.levels = d.levels,
+                        6 => v.element = None,
+                        7 => {
+                            v.work = None;
+                            v.work_min = d.work_min;
+                        }
+                        _ => {}
+                    });
+                },
+            ));
+        }
+        strip
+    }
+
+    fn clear_roster_filters(&mut self, _: &mut Context<Self>) {
+        self.roster_filter.clear();
+        if let Some(s) = self.data.as_mut() {
+            s.grid.options = Options::default();
+            self.query_changed();
+        }
+    }
+
+    pub(super) fn all_results_label(&self, s: &Session) -> SharedString {
+        let count = self
+            .results(s)
+            .entries
+            .into_iter()
+            .filter(|&(_, i)| {
+                !s.marked.contains(&i) && s.world.may_edit(s.player, &s.world.pals[i])
+            })
+            .count();
+        let label: SharedString =
+            format!("{}  +{count}", tr("現在の検索結果を全ページ選択に追加")).into();
+        if self.paired_roster() && s.grid.peer.scope != s.grid.scope {
+            let scope = s
+                .grid
+                .scope
+                .map_or_else(|| tr("すべて"), |loc| tr(place(loc)));
+            return format!("{scope}  ·  {label}").into();
+        }
+        label
+    }
     pub(super) fn select_results(&mut self) {
         let Some(s) = &self.data else {
             return;
@@ -1752,13 +2518,24 @@ impl Editor {
         );
         self.warning = false;
     }
-    pub(super) fn selection_page(&self, s: &Session) -> Vec<usize> {
+    pub(super) fn selection_page(&self, s: &Session) -> (Vec<usize>, SharedString) {
         let results = self.results(s);
-        results
-            .cells(s.grid.page.min(results.last()))
-            .into_iter()
-            .flatten()
-            .collect()
+        let mut ids: Vec<_> = results
+            .visible(s.grid.page)
+            .iter()
+            .map(|&(_, i)| i)
+            .collect();
+        let mut label = tr("ページを選択");
+        if self.paired_roster() {
+            let peer = s.grid.peer;
+            let other = (peer.scope != s.grid.scope).then(|| self.results_in(s, peer.scope));
+            let second = other.as_ref().unwrap_or(&results);
+            ids.extend(second.visible(peer.page).iter().map(|&(_, i)| i));
+            ids.sort_unstable();
+            ids.dedup();
+            label = format!("{label} × 2").into();
+        }
+        (ids, label)
     }
 
     pub(super) fn roster(&self, s: &Session, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1767,67 +2544,239 @@ impl Editor {
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         let narrow = width < 1120.;
         let compact = width < 1150. || height < 725.;
-        let strip = matches!(
-            s.grid.scope,
-            Some(Location::Box | Location::Camp(_) | Location::Dimension | Location::Global)
-        );
         let items = self.results(s);
-        let page = s.grid.page.min(items.last());
-        let cells = items.cells(page);
         let pad = if compact { 10. } else { 16. };
-        let spacing = if compact { 6. } else { 12. };
-        let gutter = if compact { 4. } else { 7. };
-        let mut panel = col()
+        let party_w = if s.world.global_only() {
+            0.
+        } else if narrow {
+            176.
+        } else {
+            216.
+        };
+        let available = width - party_w - 385. - 2. * pad;
+        self.roster_wide.set(available >= MIN_PAIR_WIDTH);
+        let split = self.paired_roster();
+        let count = items.entries.len();
+        self.popup.counts.set([Some(count), None]);
+        let page_w = if split {
+            (available - PAGE_GAP) / 2.
+        } else {
+            available
+        };
+        let density = self.density();
+        let spacing = if compact {
+            [4., 6., 7.][density]
+        } else {
+            [8., 12., 14.][density]
+        };
+        let gutter = if split || compact {
+            [3., 4., 5.][density]
+        } else {
+            [4., 7., 9.][density]
+        };
+        let layout = RosterLayout {
+            compact,
+            narrow,
+            split,
+            page_w,
+            height,
+            spacing,
+            gutter,
+        };
+        let active = PaneView::new(&s.grid, s.grid.active, &items, layout);
+        let panel = col()
             .h_full()
             .flex_1()
             .min_w_0()
             .px(px(pad))
             .pt_2()
             .pb_3()
-            .gap(px(spacing))
-            .child(self.tabs(s, compact, cx));
-        if let Some(Location::Camp(n)) = s.grid.scope {
-            panel = panel.child(self.camps(s, n, cx));
-        }
-        if let Some(loc @ (Location::Box | Location::Dimension | Location::Global)) = s.grid.scope {
-            panel = panel.child(self.storage_strip(s, loc, &items, compact, cx));
-        }
-        panel = panel.child(
-            // The filter button's frame and the pager's badge show at their
-            // box edges, the multi-select icon inside its button's 6 px
-            // padding: 14 px either side of each line (12 when compact).
-            self.roster_search(s, items.entries.len(), window, compact, cx)
-                .child(t.rule(8., 2.))
-                .child({
-                    // One button in both states, so keyboard focus stays on
-                    // it when it is pressed.
-                    let multi = s.multi;
-                    t.tool(
-                        "multi",
-                        Icon::Grid,
+            .gap(px(spacing));
+        let controls = self
+            .roster_search(s, window, compact, cx)
+            .child(t.rule(8., 2.))
+            .child({
+                // One button in both states, so keyboard focus stays on
+                // it when it is pressed.
+                let multi = s.multi;
+                t.toggle_tool(
+                    "multi",
+                    Icon::SelectMany,
+                    if multi {
+                        "複数選択を終了"
+                    } else {
+                        "複数選択（Ctrl+クリックでも開始）"
+                    },
+                    multi,
+                    cx,
+                    move |e, _| {
                         if multi {
-                            "複数選択を終了"
+                            e.end_multi()
                         } else {
-                            "複数選択（Ctrl+クリックでも開始）"
-                        },
-                        if multi { t.surface } else { t.fg },
-                        cx,
-                        move |e, _| {
-                            if multi {
-                                e.end_multi()
-                            } else {
-                                e.start_multi()
-                            }
-                        },
-                    )
-                    .when(multi, |d| d.bg(rgb(t.fg)))
-                    .aria_selected(multi)
-                })
-                .child(t.rule(2., 8.))
-                .child(self.pager(s, &items, cx)),
+                            e.start_multi()
+                        }
+                    },
+                )
+            });
+        // In a narrow window keep the original order, with the pager
+        // beside the search field. A wide layout shares only its filters.
+        if !self.roster_wide.get() {
+            let panel = panel.child(self.tabs(s, active, cx));
+            let panel = match active.scope {
+                Some(Location::Camp(n)) => panel.child(self.camps(s, n, active, cx).flex_none()),
+                Some(loc @ (Location::Box | Location::Dimension | Location::Global)) => {
+                    panel.child(self.storage_strip(s, loc, active, cx).flex_none())
+                }
+                _ => panel,
+            };
+            let panel = panel.child(
+                controls
+                    .child(t.rule(2., 8.))
+                    .child(self.pager(s, active, cx)),
+            );
+            return panel.child(self.roster_page(s, active, window, cx));
+        }
+        let panel = panel.child(controls.child(t.rule(2., 2.)).child(t.toggle_tool(
+            "two-pages",
+            Icon::TwoPages,
+            format!("{} × 2", tr("パル一覧")),
+            split,
+            cx,
+            |e, _| e.toggle_roster_layout(),
+        )));
+        let other = (split && s.grid.peer.scope != s.grid.scope)
+            .then(|| self.results_in(s, s.grid.peer.scope));
+        if split {
+            let peer = other.as_ref().map_or(count, |r| r.entries.len());
+            self.popup.counts.set(if s.grid.active == Side::Left {
+                [Some(count), Some(peer)]
+            } else {
+                [Some(peer), Some(count)]
+            });
+        }
+        let pane = |side: Side, cx: &mut Context<Self>| {
+            let results = if side == s.grid.active {
+                &items
+            } else {
+                other.as_ref().unwrap_or(&items)
+            };
+            let view = PaneView::new(&s.grid, side, results, layout);
+            let mut bar = row().w_full().h(px(30.)).flex_none().gap_2();
+            bar = match view.scope {
+                Some(Location::Camp(n)) => bar.child(self.camps(s, n, view, cx)),
+                Some(loc @ (Location::Box | Location::Dimension | Location::Global)) => {
+                    bar.child(self.storage_strip(s, loc, view, cx))
+                }
+                _ => bar.child(gap()),
+            };
+            col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .gap(px(spacing))
+                .id(("roster-pane", side as usize))
+                .child(self.tabs(s, view, cx))
+                .child(bar.child(self.pager(s, view, cx)))
+                .child(self.roster_page(s, view, window, cx))
+        };
+        let mut content = row().min_h_0().flex_1().w_full();
+        if split {
+            content = content
+                .gap(px((PAGE_GAP - 1.) / 2.))
+                .child(pane(Side::Left, cx))
+                .child(div().flex_none().h_full().w(px(1.)).bg(rgb(t.line)))
+                .child(pane(Side::Right, cx));
+        } else {
+            content = content.child(pane(s.grid.active, cx));
+        }
+        panel.child(content)
+    }
+
+    fn roster_page(
+        &self,
+        s: &Session,
+        view: PaneView<'_>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let PaneView {
+            side,
+            scope,
+            page,
+            items,
+            layout,
+        } = view;
+        let RosterLayout {
+            compact,
+            narrow,
+            height,
+            page_w,
+            spacing,
+            gutter,
+            ..
+        } = layout;
+        let t = self.colors;
+        let strip = matches!(
+            scope,
+            Some(Location::Box | Location::Camp(_) | Location::Dimension | Location::Global)
         );
-        if s.grid.expanded {
-            return panel.child(self.roster_options(s, items.entries.len(), cx));
+        let panel = col().flex_1().min_h_0().min_w_0();
+        let filter_active =
+            !self.roster_filter.text.trim().is_empty() || s.grid.options.filter_count() > 0;
+        let reset = |cx: &mut Context<Self>| {
+            t.button(
+                if side == Side::Left {
+                    "clear-empty-left"
+                } else {
+                    "clear-empty-right"
+                },
+                "検索・絞り込みを解除",
+                t.fg,
+                cx,
+                Editor::clear_roster_filters,
+            )
+        };
+        if items.entries.is_empty()
+            && let Some(scope @ (Location::Global | Location::Dimension)) = scope
+        {
+            let storage = s.world.storage(scope, s.player);
+            let (message, action) = match storage {
+                None if scope == Location::Global => {
+                    ("GlobalPalStorage.sav が見つかりません", true)
+                }
+                None => ("パル次元ストレージが見つかりません", true),
+                Some(data) if data.problem.is_some() => ("保管ファイルを読み込めません", true),
+                Some(data) if data.count() == 0 => ("保管されている個体はありません", false),
+                _ => ("該当する個体がありません", false),
+            };
+            // Keep an empty aligned grid available for drops.
+            if action || !items.aligned || items.capacity == 0 {
+                return panel.child(
+                    col()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .gap_3()
+                        .child(note(message, t.dim))
+                        .when(
+                            !action && filter_active && storage.is_some_and(|d| d.count() > 0),
+                            |d| d.child(reset(cx)),
+                        )
+                        .when(action, |d| {
+                            d.child(t.primary(
+                                if side == Side::Left {
+                                    "locate-storage"
+                                } else {
+                                    "locate-storage-right"
+                                },
+                                "セーブを開く",
+                                cx,
+                                pick_save,
+                            ))
+                        }),
+                );
+            }
         }
         if items.entries.is_empty() && (!items.aligned || (strip && items.capacity == 0)) {
             return panel.child(
@@ -1837,7 +2786,19 @@ impl Editor {
                     .items_center()
                     .gap_2()
                     .child(Icon::Search.view(20., t.dim))
-                    .child(txt("該当する個体がありません", 14., t.dim)),
+                    .child(txt(
+                        if filter_active {
+                            "該当する個体がありません"
+                        } else {
+                            "このページは空です"
+                        },
+                        14.,
+                        t.dim,
+                    ))
+                    .when(filter_active, |d| {
+                        d.child(reset(cx))
+                            .child(self.filter_removals(s, Some(side), cx))
+                    }),
             );
         }
         // A base camp is a 5-wide table in the box's rows (25 a page); the
@@ -1851,38 +2812,30 @@ impl Editor {
             - if compact { 36. } else { 42. }
             - 32.
             - 2. * spacing
-            - if strip { 38. + spacing } else { 0. }
+            - if strip || self.roster_wide.get() {
+                38. + spacing
+            } else {
+                0.
+            }
             - (rows - 1) as f32 * gutter)
             / rows as f32;
-        let cell_w = (width
-            - if s.world.global_only() {
-                0.
-            } else if narrow {
-                176.
-            } else {
-                216.
-            }
-            - 385.
-            - 2. * pad
-            - (COLS - 1) as f32 * gutter)
-            / COLS as f32;
+        let cell_w = (page_w - (COLS - 1) as f32 * gutter) / COLS as f32;
         // Every place's cards are as wide as the box's; a narrower table
         // (a camp's five columns) sits centred with room either side.
         let grid_w = cols as f32 * cell_w + (cols - 1) as f32 * gutter;
-        // A tile is its portrait and about 42 px of number and name; the
-        // portrait gives way so every row stays inside the panel.
-        let icon_size = (cell_h - 44.).min(cell_w - 9.).clamp(24., 88.).floor();
-        let font_size = if cell_w < 76. { 11. } else { 12. };
+        let two_lines = (layout.split || cell_w < 96.) && cell_h >= 70.;
+        let reserve = if two_lines { 48. } else { 44. };
+        let icon_size = (cell_h - reserve).min(cell_w - 9.).clamp(24., 88.).floor();
         // A new place rises in; a later page comes from the right, an
         // earlier one from the left.
-        let mut shift = self.grid_shift.get();
+        let mut shift = self.grid_shift[side as usize].get();
         let place_key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}", s.grid.scope).hash(&mut h);
+            format!("{:?}", scope).hash(&mut h);
             h.finish()
         };
-        let last = self.grid_page.get();
+        let last = self.grid_page[side as usize].get();
         let dir = match last {
             Some((k, p)) if k == place_key && p != page => {
                 if page > p {
@@ -1893,21 +2846,18 @@ impl Editor {
             }
             _ => 0.,
         };
-        self.grid_page.set(Some((place_key, page)));
+        self.grid_page[side as usize].set(Some((place_key, page)));
         shift.see(place_key.wrapping_mul(31).wrapping_add(page as u64), dir);
-        self.grid_shift.set(shift);
-        let mut grid = col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(gutter))
-            .when(cols < COLS, |d| d.w(px(grid_w)).mx_auto());
+        self.grid_shift[side as usize].set(shift);
+        let cells = items.cells(page);
+        let mut grid = col().min_w_0().min_h_0().h_full().flex_1().gap(px(gutter));
         for r in 0..rows {
             let mut line = row().w_full().flex_1().min_h_0().gap(px(gutter));
             for c in 0..cols {
                 let offset = r * cols + c;
                 let Some(i) = cells[offset] else {
                     let number = page * items.page + offset + 1;
-                    if number > items.capacity && items.open.is_some() {
+                    if number > items.capacity && items.aligned {
                         line = line.child(div().flex_1().min_w_0().h_full());
                         continue;
                     }
@@ -1915,7 +2865,16 @@ impl Editor {
                         // Opened by a higher base level: shown, not usable.
                         line = line.child(
                             col()
-                                .id(("locked-slot", number))
+                                .id(("locked-slot", side.key(number)))
+                                .role(Role::Group)
+                                .hint(t, "拠点レベルで未解放の枠")
+                                .on_drop(cx.listener(
+                                    |e, _: &super::pal_drag_ui::PalDragData, _, cx| {
+                                        e.warn("拠点レベルで未解放の枠".into());
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ))
                                 .aria_label(tr(format!("{number} 番　拠点レベルで未解放の枠")))
                                 .flex_1()
                                 .min_w_0()
@@ -1930,15 +2889,50 @@ impl Editor {
                         );
                         continue;
                     }
+                    if self.interaction.destination.is_some()
+                        && items.aligned
+                        && let Some(location) = scope
+                        && location != Location::Other
+                    {
+                        let spot = Spot {
+                            location,
+                            slot: number as u32,
+                        };
+                        line = line.child(
+                            act(("empty-move", side.key(number)), cx, move |e, cx| {
+                                e.pick_destination(spot, Some(side), cx)
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .border_1()
+                            .border_color(rgb(t.line))
+                            .rounded(px(9.))
+                            .aria_label(format!(
+                                "{} · {} / {}",
+                                tr("移動先"),
+                                tr(place(location)),
+                                number
+                            ))
+                            .hover(move |d| d.bg(rgb(t.soft)).border_color(rgb(t.fg)))
+                            .child(mono(
+                                number.to_string(),
+                                12.,
+                                t.dim,
+                            )),
+                        );
+                        continue;
+                    }
                     let empty = col();
-                    let empty = match s.grid.scope {
+                    let empty = match scope {
                         Some(location) if items.aligned && location != Location::Other => self
-                            .pal_target(
+                            .pane_target(
                                 empty,
                                 Spot {
                                     location,
                                     slot: (page * items.page + offset + 1) as u32,
                                 },
+                                Some(side),
                                 cx,
                             ),
                         _ => empty,
@@ -1969,9 +2963,9 @@ impl Editor {
                     );
                     continue;
                 };
-                let slot = short_slot(&s.world, &s.world.pals[i], s.grid.scope.is_none());
-                let card = self
-                    .pal_card(s, i, false, cx)
+                let slot = short_slot(&s.world, &s.world.pals[i], scope.is_none());
+                let (card, icon) = self.pal_card(s, i, Some(side), icon_size, cx);
+                let card = card
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -1987,24 +2981,20 @@ impl Editor {
                             .child(gap())
                             .child(self.markers(s, i)),
                     )
-                    .child(self.icon(s, i, icon_size))
-                    .child(
-                        bold(s.labels[i].clone(), font_size, t.fg)
-                            .max_w_full()
-                            .truncate()
-                            .px(px(2.)),
-                    );
+                    .child(icon)
+                    .child(card_name(window, &s.labels[i], cell_w, two_lines, t.fg));
                 let p = &s.world.pals[i];
                 let card = self.pal_source(card, s, i);
                 let card = if p.location == Location::Other || p.slot == 0 {
                     card
                 } else {
-                    self.pal_target(
+                    self.pane_target(
                         card,
                         Spot {
                             location: p.location,
                             slot: p.slot,
                         },
+                        Some(side),
                         cx,
                     )
                 };
@@ -2012,7 +3002,14 @@ impl Editor {
             }
             grid = grid.child(line);
         }
-        panel.child(shift.enter(grid, self.animate))
+        let grid = grid.when(cols < COLS, |d| d.w(px(grid_w)).mx_auto());
+        panel.child(
+            shift
+                .enter(grid, self.animate)
+                .id(("pal-page", side.key(page)))
+                .role(Role::List)
+                .aria_label(format!("{} {}", tr("パル一覧"), page + 1)),
+        )
     }
 }
 
@@ -2047,4 +3044,170 @@ fn triangles(ink: u32) -> impl IntoElement {
     )
     .absolute()
     .inset_0()
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::{
+        CAMP_COLS, COLS, Grid, Location, Pane, ROWS, Results, Side, group_matches, step_page,
+    };
+
+    #[test]
+    fn independent_tabs_can_show_identical_slots_and_round_trip() {
+        let mut g = Grid::new(Location::Box);
+        g.activate(Side::Right);
+        assert_eq!(g.page, 1);
+        g.scope = Some(Location::Camp(3));
+        g.page = 0;
+        let (mut g, query) = Grid::restore(g.snapshot("test")).unwrap();
+        assert_eq!(query, "test");
+        assert_eq!(g.active, Side::Right);
+        assert_eq!(
+            g.pane(Side::Left),
+            Pane {
+                scope: Some(Location::Box),
+                page: 0
+            }
+        );
+        assert_eq!(
+            g.pane(Side::Right),
+            Pane {
+                scope: Some(Location::Camp(3)),
+                page: 0
+            }
+        );
+        g.scope = Some(Location::Box);
+        assert_eq!(g.pane(Side::Left), g.pane(Side::Right));
+        g.activate(Side::Left);
+        g.page = 19;
+        assert_eq!(g.pane(Side::Right).page, 0);
+        g.activate(Side::Right);
+        assert_eq!(g.pane(Side::Left).page, 19);
+    }
+
+    #[test]
+    fn previous_workspace_opens_adjacent_pages() {
+        let mut data = Grid::new(Location::Dimension).snapshot("");
+        data.as_array_mut().unwrap().pop();
+        data[3] = true.into(); // A previously open options panel is transient now.
+        let (g, _) = Grid::restore(data).unwrap();
+        assert_eq!(g.snapshot("")[3], false);
+        assert_eq!(g.page, 0);
+        assert_eq!(
+            g.peer,
+            Pane {
+                scope: g.scope,
+                page: 1
+            }
+        );
+    }
+
+    #[test]
+    fn alternatives_are_local_and_empty_terms_do_not_match() {
+        assert!(group_matches("fire|ice", |v| v == "ice"));
+        assert!(group_matches("炎｜氷", |v| v == "炎"));
+        assert!(!group_matches("|fire|", |v| v.is_empty()));
+        assert!(!group_matches("||", |_| true));
+    }
+    #[test]
+    fn sparse_and_filtered_pages_are_limited_to_the_requested_pane() {
+        for cols in [COLS, CAMP_COLS] {
+            let page = cols * ROWS;
+            let mut items = Results {
+                total: 4,
+                entries: vec![(page - 1, 9), (page, 2), (page + 3, 1), (page * 3, 7)],
+                capacity: 6 * page,
+                page,
+                cols,
+                aligned: true,
+                open: None,
+            };
+            assert_eq!(items.visible(1), &items.entries[1..3]);
+            assert!(items.visible(2).is_empty());
+            assert_eq!(items.cells(3)[0], Some(7));
+            items.entries = (0..=page * 2).map(|p| (p, 1000 - p)).collect();
+            items.capacity = 2 * page + 1;
+            items.aligned = false;
+            assert_eq!(items.visible(0).len(), page);
+            assert_eq!(items.visible(1).len(), page);
+            assert_eq!(items.visible(40), &[(2 * page, 1000 - 2 * page)]);
+        }
+    }
+
+    #[test]
+    fn storage_tabs_are_distinct_from_each_other_and_the_app_tabs() {
+        for (index, icon) in super::STORAGE_ICONS.iter().enumerate() {
+            assert!(!super::STORAGE_ICONS[..index].contains(icon));
+            assert!(
+                super::super::studio_ui::TABS
+                    .iter()
+                    .all(|(tab, _)| tab != icon)
+            );
+        }
+    }
+
+    #[test]
+    fn names_fit_the_pair_without_splitting_graphemes() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let measure = |s: &str, size: f32| s.graphemes(true).count() as f32 * size;
+        for name in [
+            "モモンパ",
+            "シャーキッド",
+            "シャーマンダー",
+            "ミルフィー",
+            "ブラウン博士",
+            "ネプティオス",
+            "プラムルリム",
+        ] {
+            let (display, size) = super::fit_name(name, 64., true, measure);
+            assert_eq!(display.replace('\n', ""), name);
+            assert!(display.lines().count() <= 2);
+            assert!(display.lines().all(|s| measure(s, size) <= 64.));
+        }
+        let (epithet, _) = super::fit_name("でっかいもこもこ　モコロン", 116., true, measure);
+        assert_eq!(epithet, "でっかいもこもこ\nモコロン");
+        let (display, _) = super::fit_name(&"か\u{3099}".repeat(18), 64., true, measure);
+        assert_eq!(
+            display,
+            format!("{}\n{}…", "か\u{3099}".repeat(6), "か\u{3099}".repeat(5))
+        );
+        assert_eq!(
+            super::fit_name("シャーマンダー", 64., false, measure).0,
+            "シャーマン…"
+        );
+    }
+    #[test]
+    fn larger_font_keeps_the_same_grid_name_in_narrow_tiles() {
+        let measure = |s: &str, size: f32| s.chars().count() as f32 * size;
+        for width in [56., 64., 96., 124.] {
+            for name in ["ゼノドラン", "シャーマンダー", "でっかいもこもこ　モコロン"]
+            {
+                for two in [false, true] {
+                    let (base, _) = super::fit_name(name, width, two, measure);
+                    let (label, size) = super::fit_scaled_name(name, width, two, 14.5, measure);
+                    assert_eq!(label, base);
+                    assert!(label.lines().all(|s| measure(s, size) <= width));
+                }
+            }
+        }
+        assert_eq!(
+            super::fit_scaled_name("モモンパ", 80., true, 14.5, measure).1,
+            14.5
+        );
+        assert_eq!(
+            super::fit_scaled_name("モモンパ", 80., true, 11., measure).1,
+            11.
+        );
+    }
+
+    #[test]
+    fn ten_pages_wrap_just_like_one() {
+        for pages in [1, 2, 10, 12, 19, 32, 320] {
+            for start in 0..pages {
+                let next = step_page(start, pages, 10);
+                assert_eq!(next, (start + 10) % pages);
+                assert_eq!(step_page(next, pages, -10), start);
+            }
+        }
+    }
 }

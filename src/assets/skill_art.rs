@@ -220,28 +220,6 @@ fn channels(d: &[u8]) -> Vec<Keys> {
     out
 }
 
-// The values of a byte channel (a visibility track): its key times after
-// their count, then the same count and one byte a key.
-fn byte_values(d: &[u8]) -> Option<Vec<u8>> {
-    let u = |k: usize| {
-        d.get(k..k + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    (0..d.len()).find_map(|k| {
-        let n = u(k)? as usize;
-        if !(1..=8).contains(&n) || u(k + 4 + 4 * n)? != n as u32 {
-            return None;
-        }
-        let times: Vec<u32> = (0..n).map(|i| u(k + 4 + 4 * i)).collect::<Option<_>>()?;
-        if times.windows(2).any(|w| w[0] > w[1]) || times.iter().any(|t| *t > 10_000_000) {
-            return None;
-        }
-        let at = k + 8 + 4 * n;
-        let values = d.get(at..at + n)?;
-        values.iter().all(|v| *v <= 4).then(|| values.to_vec())
-    })
-}
-
 // The first value of `binding`'s float track of `class` in `scene`, such
 // as its RenderOpacity; None when the scene does not animate it.
 fn first_value(objects: &BTreeMap<u32, Export<'_>>, scene: u32, binding: &str) -> Option<f32> {
@@ -465,6 +443,10 @@ fn material_scalars(pak: &Pak, path: &str) -> Result<Vec<(String, f32)>> {
     Ok(names.into_iter().zip(values).collect())
 }
 
+fn plane_ok((w, h, bytes): &(u32, u32, Vec<u8>)) -> bool {
+    *w > 0 && *h > 0 && u64::from(*w) * u64::from(*h) == bytes.len() as u64
+}
+
 fn none_flame(pak: &Pak) -> Result<NoneFlameArt> {
     let scalars = material_scalars(pak, "Pal/Content/Pal/Material/UI/Common/M_UI_Fire")?;
     let get = |name: &str| {
@@ -479,12 +461,14 @@ fn none_flame(pak: &Pak) -> Result<NoneFlameArt> {
     let (offset, rotate) = (get("OffsetU")?, get("Rotate")?);
     ensure!((-1.0..=1.).contains(&offset) && (-1.0..=1.).contains(&rotate));
     let noise = portraits::g8(pak, "Pal/Content/Pal/Material/UI/Texture/T_UI_Noise_1")?;
+    ensure!(plane_ok(&noise), "ノイズ画像のサイズが不正です");
     // The plate's left edge: its first opaque pixel on each row, fitted
     // to a line from its upper to its lower quarter.
     let plate = portraits::texture(
         pak,
         &format!("{TEXTURES}/T_prt_pal_skill_base_element_None"),
     )?;
+    ensure!(plate.width() > 0 && plate.height() > 1);
     let edge = |y: u32| (0..plate.width()).find(|&x| plate.get_pixel(x, y)[3] > 127);
     let (y0, y1) = (plate.height() / 4, plate.height() * 3 / 4);
     let (x0, x1) = (
@@ -529,9 +513,11 @@ fn world_tree(pak: &Pak) -> Result<WorldTreeArt> {
         mask.height(),
         mask.pixels().map(|p| p[3]).collect(),
     );
+    ensure!(plane_ok(&mask), "マスク画像のサイズが不正です");
     let haze_color = widget_color(&objects, "SkillBase_Eff_Curse")?;
     let (dash, _) = widget_color(&objects, "SkillBase_Eff_Curse_2")?;
     let big = portraits::texture(pak, &format!("{ui}/Common/T_prt_BGParticle_Mask_0"))?;
+    ensure!(big.width() > 0 && big.height() > 0);
     let haze = image::imageops::resize(&big, 64, 64, image::imageops::FilterType::Triangle);
     let haze = (64, 64, haze.pixels().map(|p| p[3]).collect());
     let dissolve = "Pal/Content/Pal/Material/UI/Common/MI_UI_Dissolve_0_PalPassiveSkill";
@@ -582,27 +568,6 @@ pub struct PrismArt {
     pub tri_tint: (u32, f32),
     pub tri_keys: Vec<Keys>,
     pub tri_loop: f32,
-    /// Image_Mutation_Deco_0 and _1: T_prt_eff_Twinkle_1 (opacity, one
-    /// byte a pixel) at the row's top left (24 px) and bottom right
-    /// (16 px), in their colour, where the rank shows them.
-    pub twinkle: (u32, u32, Vec<u8>),
-    pub twinkle_tint: u32,
-    pub twinkle_ranks: Vec<i8>,
-    /// Anm_SkillUpdate, played when a passive is newly set.
-    pub update: UpdateArt,
-}
-
-/// Anm_SkillUpdate: over the row's dark cover (Image_SkillUpdate_1) a bar
-/// of Image_SkillUpdate's colour sweeps in from the left (its right
-/// margin shrinking) and out to the right (its left margin growing), as
-/// fractions of the row; the cover then the whole overlay fade out.
-pub struct UpdateArt {
-    pub bar: (u32, f32),
-    pub cover: (u32, f32),
-    pub right: Keys,
-    pub left: Keys,
-    pub cover_keys: Keys,
-    pub fade: Keys,
 }
 
 impl PrismArt {
@@ -611,7 +576,6 @@ impl PrismArt {
         self.ground.contains_key(&rank)
             || self.pattern_tint.contains_key(&rank)
             || self.tri_ranks.contains(&rank)
-            || self.twinkle_ranks.contains(&rank)
     }
 }
 
@@ -628,7 +592,7 @@ fn prism(pak: &Pak) -> Result<PrismArt> {
             .map(|(&id, _)| id)
     };
     let (mut ground, mut pattern_tint) = (BTreeMap::new(), BTreeMap::new());
-    let (mut tri_ranks, mut twinkle_ranks) = (Vec::new(), Vec::new());
+    let mut tri_ranks = Vec::new();
     for rank in -3i8..=6 {
         let Some(s) = rank_scene(rank).and_then(|(name, _)| scene(name)) else {
             continue;
@@ -643,14 +607,6 @@ fn prism(pak: &Pak) -> Result<PrismArt> {
         }
         if shown("HorizontalBox_1") {
             tri_ranks.push(rank);
-        }
-        // Visible unless Collapsed (1) or Hidden (2).
-        let deco = track(&objects, s, "Image_Mutation_Deco_0", "MovieSceneByteTrack")
-            .and_then(|id| section(&objects, id, "MovieSceneByteSection"))
-            .ok()
-            .and_then(byte_values);
-        if deco.is_some_and(|v| v.iter().any(|b| !matches!(b, 1 | 2))) {
-            twinkle_ranks.push(rank);
         }
     }
     // The triangles' keys, in strip order: Image_Tri, then Image_Tri_1 to
@@ -681,21 +637,6 @@ fn prism(pak: &Pak) -> Result<PrismArt> {
         *r = f32::from(grd.get_pixel(x.min(grd.width() - 1), grd.height() / 2)[3]) / 255.;
     }
     let pattern = portraits::texture(pak, &format!("{TEXTURES}/T_prt_pal_skill_base_02"))?;
-    let star = portraits::texture(
-        pak,
-        "Pal/Content/Pal/Material/UI/Texture/T_prt_eff_Twinkle_1",
-    )?;
-    let twinkle = (
-        star.width(),
-        star.height(),
-        star.pixels()
-            .map(|p| {
-                let lum = u16::from(p[0].max(p[1]).max(p[2]));
-                (lum * u16::from(p[3]) / 255) as u8
-            })
-            .collect(),
-    );
-    let (twinkle_tint, _) = widget_color(&objects, "Image_Mutation_Deco_0")?;
     Ok(PrismArt {
         ground,
         ramp,
@@ -705,49 +646,6 @@ fn prism(pak: &Pak) -> Result<PrismArt> {
         tri_tint: widget_color(&objects, "Image_Tri")?,
         tri_keys,
         tri_loop,
-        twinkle,
-        twinkle_tint,
-        twinkle_ranks,
-        update: update(&objects)?,
-    })
-}
-
-fn update(objects: &BTreeMap<u32, Export<'_>>) -> Result<UpdateArt> {
-    let s = objects
-        .iter()
-        .find(|(_, v)| v.name == "Anm_SkillUpdate")
-        .map(|(&id, _)| id)
-        .context("更新の演出がありません")?;
-    let float = |binding| -> Result<Keys> {
-        let id = track(objects, s, binding, "MovieSceneFloatTrack")?;
-        channels(section(objects, id, "MovieSceneFloatSection")?)
-            .into_iter()
-            .next()
-            .context("更新のキーがありません")
-    };
-    // The bar's slot padding: of its margins, the one that shrinks is its
-    // right and the one that grows its left; the widest is the row.
-    let id = track(objects, s, "OverlaySlot_0", "MovieSceneMarginTrack")?;
-    let margins = channels(section(objects, id, "MovieSceneMarginSection")?);
-    let width = margins.iter().flatten().map(|k| k.1).fold(0., f32::max);
-    ensure!(width > 1.);
-    let moving = |shrinks: bool| {
-        margins
-            .iter()
-            .find(|c| {
-                let (a, b) = (c[0].1, c[c.len() - 1].1);
-                if shrinks { a > b + 1. } else { b > a + 1. }
-            })
-            .map(|c| c.iter().map(|&(t, v)| (t, v / width)).collect::<Keys>())
-            .context("更新の動きがありません")
-    };
-    Ok(UpdateArt {
-        bar: widget_color(objects, "Image_SkillUpdate")?,
-        cover: widget_color(objects, "Image_SkillUpdate_1")?,
-        right: moving(true)?,
-        left: moving(false)?,
-        cover_keys: float("Image_SkillUpdate_1")?,
-        fade: float("Overlay_SkillUpdate")?,
     })
 }
 
@@ -887,8 +785,10 @@ fn active(pak: &Pak, cache: &ArtCache) -> Result<BTreeMap<u8, SkillArt>> {
                 "地",
                 "闇",
                 "竜",
-            ][element as usize]
-                .to_owned();
+            ]
+            .get(usize::from(element))
+            .context("技の属性が範囲外です")?
+            .to_string();
             out.insert(
                 element,
                 SkillArt {
@@ -922,10 +822,28 @@ impl SkillPalette {
     pub(super) fn load(pak: &Pak, cache: &ArtCache) -> Self {
         Self {
             passive: passive(pak, cache).unwrap_or_default(),
-            active: active(pak, cache).unwrap_or_default(),
-            world_tree: world_tree(pak).ok().map(std::sync::Arc::new),
-            none_flame: none_flame(pak).ok().map(std::sync::Arc::new),
+            active: active(pak, cache)
+                .inspect_err(|e| eprintln!("Element art: {e:#}"))
+                .unwrap_or_default(),
+            world_tree: world_tree(pak)
+                .inspect_err(|e| eprintln!("World tree art: {e:#}"))
+                .ok()
+                .map(std::sync::Arc::new),
+            none_flame: none_flame(pak)
+                .inspect_err(|e| eprintln!("Flame art: {e:#}"))
+                .ok()
+                .map(std::sync::Arc::new),
             prism: prism(pak).ok().map(std::sync::Arc::new),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn grayscale_maps_require_one_byte_per_pixel() {
+    assert!(plane_ok(&(2, 2, vec![1; 4])));
+    assert!(!plane_ok(&(0, 1, vec![])));
+    assert!(!plane_ok(&(1, 0, vec![])));
+    assert!(!plane_ok(&(2, 2, vec![1; 3])));
+    assert!(!plane_ok(&(u32::MAX, u32::MAX, vec![])));
 }

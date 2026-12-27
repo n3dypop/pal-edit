@@ -22,8 +22,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 pub use copies::{CopyRequest, Variation};
-pub use growth::{WORK_LABELS, gender_name};
+pub use growth::{PAL_LEVEL_LIMIT, WORK_LABELS, gender_name};
 pub use skills::{SkillChoice, SkillSlot, Tone};
+pub(crate) use stats::scaled_stat;
 pub use stats::{CRAFT_STAR, STAT_NAMES, StatPart, StatSheet};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +64,21 @@ pub enum Mode {
     Cheat,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Validation {
+    Edit,
+    Earned,
+    Generation,
+}
+
+impl Validation {
+    // Only the form's appearance in normal play is optional. The generated
+    // starting skills and training must still pass their full checks.
+    fn require_form_route(self, mode: Mode) -> bool {
+        self != Self::Generation || mode != Mode::Cheat
+    }
+}
+
 enum Acquisition {
     Ordinary(String),
     Fixed(&'static str),
@@ -84,8 +100,22 @@ impl std::fmt::Display for Acquisition {
 
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// Issue indices with one unambiguous row in the current skill list.
+    /// Aggregate constraints are deliberately left without a link.
+    pub skill_rows: Vec<(usize, SkillSlot, usize)>,
     pub evidence: Vec<String>,
     pub issues: Vec<String>,
+}
+
+fn duplicates(ids: &[String]) -> bool {
+    let mut seen = BTreeSet::new();
+    ids.iter().any(|v| !seen.insert(v.to_ascii_lowercase()))
+}
+
+fn matches_level(exp: &BTreeMap<u8, i64>, level: u8, value: i64) -> bool {
+    (1..=limits::LEVEL).contains(&level)
+        && exp.get(&level).is_some_and(|floor| value >= *floor)
+        && (level == limits::LEVEL || exp.get(&(level + 1)).is_some_and(|next| value < *next))
 }
 
 fn includes(set: &[String], id: &str) -> bool {
@@ -104,6 +134,11 @@ fn first_of_each(ids: &mut Vec<String>) {
     });
 }
 
+fn excess_moves(ids: &mut Vec<String>, limit: usize) -> &[String] {
+    first_of_each(ids);
+    &ids[limit.min(ids.len())..]
+}
+
 // The quest egg and repeat quest yield a distinct companion row. The
 // shared display name does not transfer its fixed passive to other forms.
 const QUEST_FORM: &str = "boss_worldtreedragon_otomo";
@@ -118,7 +153,48 @@ pub fn cheat_only(pal: &Pal) -> bool {
 
 const MUTATION_BIRTH: &str = "突然変異で生まれた個体";
 
+impl Acquisition {
+    fn mutation_birth(&self) -> bool {
+        matches!(self, Self::Ordinary(k) if k == MUTATION_BIRTH)
+    }
+
+    fn conditional(&self) -> bool {
+        matches!(self, Self::Fixed(_) | Self::Inherited(..)) || self.mutation_birth()
+    }
+}
+
+fn exceeds_birth_slots(born: &[&str], mut can_inherit: impl FnMut(&str) -> bool) -> bool {
+    born.len() > 1 && born.iter().filter(|id| !can_inherit(id)).nth(1).is_some()
+}
+
+pub(crate) fn check_capture_level(id: &str, level: u8) -> Result<()> {
+    ensure!(
+        !id.eq_ignore_ascii_case("boss_kingwhale_otomo") || level >= 70,
+        "グランジーラの仲間版は通常戦のLv.70 以上が必要です"
+    );
+    Ok(())
+}
+
+pub(crate) mod limits {
+    pub const LEVEL: u8 = 80;
+    pub const RANK: u8 = 5;
+    pub const SOUL: u8 = 20;
+    pub const IV: u8 = 100;
+    pub const PASSIVES: usize = 4;
+    pub const EQUIPPED: usize = 3;
+    pub const LEARNED: usize = 4096;
+}
+
 pub const SUPPORTED_GAME: &str = crate::dex::facts::READ_FROM;
+
+/// Earlier versions whose IDs, limits and rules are the same, so presets,
+/// item sets and world rules saved with them still load.
+const SAME_RULES: [&str; 1] = ["1.1.0.106683"];
+
+/// Whether a file saved for game version `game` still applies.
+pub fn accepts(game: &str) -> bool {
+    game == SUPPORTED_GAME || SAME_RULES.contains(&game)
+}
 
 /// The hatch routes, from the character rows, the breeding recipes and
 /// the mutation and boss-birth settings.
@@ -148,13 +224,37 @@ fn hatching(
     let mut bred: Vec<&str> = pairs.iter().map(|p| p.child.as_str()).collect();
     bred.sort_unstable();
     bred.dedup();
-    Ok(Hatch::build(
+    let cake = settings
+        .breeding_items
+        .iter()
+        .map(|c| c.mutation)
+        .fold(0., f64::max);
+    let boost = if mutation.rules.rate <= 0. {
+        assets
+            .data_table("DT_PassiveSkill_Main")?
+            .rows
+            .iter()
+            .flat_map(|(_, row)| {
+                (1..=4).filter_map(move |n| {
+                    let effect = row.get(&format!("EffectType{n}"))?.text()?;
+                    if effect != "MutationRate" {
+                        return None;
+                    }
+                    row.get(&format!("EffectValue{n}"))?.number()
+                })
+            })
+            .fold(0., f64::max)
+    } else {
+        0.
+    };
+    Ok(Hatch::with_bonus(
         Hatch::forms(&table.rows),
         bred.into_iter(),
         &mutation,
         settings
             .get("Combi_BossPalRate")
             .unwrap_or(crate::dex::facts::BOSS_PAL_RATE),
+        cake + boost,
     ))
 }
 
@@ -220,7 +320,26 @@ impl Game {
     pub fn open(path: &Path) -> Result<Self> {
         // Any version opens; the editor warns first when it is not the
         // supported one, and reports what fails to read.
-        let assets = Assets::open(path)?;
+        let retry = || {
+            Assets::from_installation(path).and_then(Self::load).context(
+            "ゲームデータを読み込めません。設定の「ゲームデータ」で「読み込み直す」を選んでください"
+        )
+        };
+        let assets = match Assets::open(path) {
+            Ok(a) => a,
+            Err(_) if crate::assets::kept::find(path, &crate::assets::language()).is_some() => {
+                return retry();
+            }
+            Err(e) => return Err(e),
+        };
+        let kept = assets.is_kept();
+        match Self::load(assets) {
+            Err(_) if kept => retry(),
+            result => result,
+        }
+    }
+
+    pub(crate) fn load(assets: Assets) -> Result<Self> {
         // The skill rules and the decoded tables are read side by side;
         // the hatch routes need the tables.
         let warm = assets.is_kept() || crate::dex::dump::ready(&assets);
@@ -236,8 +355,21 @@ impl Game {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("技の表を読めません")));
             (learn, recipes)
         });
-        let (learn, recipes) = (learn?, recipes?);
-        let settings = assets.balance().unwrap_or_default();
+        let help = "ゲーム本体のバージョンを確認し、ゲームファイルの整合性を確認してから読み込み直してください";
+        let (learn, recipes) = (learn.context(help)?, recipes.context(help)?);
+        let settings = if assets.is_kept() {
+            if let Some((_, why)) = assets
+                .kept_tables()
+                .failures
+                .iter()
+                .find(|(id, _)| id == "*")
+            {
+                anyhow::bail!("{why}");
+            }
+            assets.balance()?
+        } else {
+            assets.balance().unwrap_or_default()
+        };
         let hatch = hatching(&assets, &recipes, &settings)?;
         Ok(Self {
             assets,
@@ -298,7 +430,11 @@ impl Game {
         self.acquire.get_or_init(|| {
             let kept = self.assets.kept_tables();
             let spots = self.assets.map_spots().unwrap_or_default();
-            acquire::Acquire::build(&kept.tables, &self.hatch, &spots)
+            let mut acquire = acquire::Acquire::build(&kept.tables, &self.hatch, &spots);
+            for (npc, companion) in crate::save::join_characters(self) {
+                acquire.add_pair(npc, companion);
+            }
+            acquire
         })
     }
 
@@ -397,10 +533,30 @@ impl Game {
                 && !includes(&stats.equipped, id)
             {
                 stats.learned.push(id.clone());
-                if stats.equipped.len() < 3 {
+                if stats.equipped.len() < limits::EQUIPPED {
                     stats.equipped.push(id.clone());
                 }
             }
+        }
+    }
+
+    pub(crate) fn high_origin(&self, raw: &str, id: &str) -> Result<String, String> {
+        self.high_source(raw, limits::LEVEL, id)
+            .map(|a| a.to_string())
+    }
+
+    pub(crate) fn story_passive(&self, raw: &str, id: &str) -> Option<&'static str> {
+        let fixed = |form: &str| self.learn.fixed.get(form).is_some_and(|v| includes(v, id));
+        if raw == QUEST_FORM && id.eq_ignore_ascii_case(HOMEOSTASIS) && fixed(raw) {
+            Some("ミッションのタマゴから孵化したゼロヴァースの固定パッシブ")
+        } else if raw == "boss_kingwhale_otomo"
+            && ["boss_kingwhale", "boss_kingwhale_2"]
+                .into_iter()
+                .all(fixed)
+        {
+            Some("捕獲したグランジーラの固定パッシブ")
+        } else {
+            None
         }
     }
 
@@ -419,20 +575,11 @@ impl Game {
         if !passive && id.ends_with("_Ultra") {
             return self.high_source(&raw, level, id);
         }
+        if passive && let Some(how) = self.story_passive(&raw, id) {
+            return Ok(Acquisition::Fixed(how));
+        }
         if passive && id.eq_ignore_ascii_case(HOMEOSTASIS) {
-            if raw != QUEST_FORM {
-                return Err("通常取得不可　孵化した仲間用ゼロヴァース専用です。抽選・手術台・配合からは取得できません".into());
-            }
-            if !l
-                .fixed
-                .get(QUEST_FORM)
-                .is_some_and(|fixed| includes(fixed, id))
-            {
-                return Err("本体の固定枠を確認できません".into());
-            }
-            return Ok(Acquisition::Fixed(
-                "ミッションのタマゴから孵化したゼロヴァースの固定パッシブ",
-            ));
+            return Err(if raw==QUEST_FORM {"本体の固定枠を確認できません"} else {"通常取得不可　孵化した仲間用ゼロヴァース専用です。抽選・手術台・配合からは取得できません"}.into());
         }
         if l.is_human(&raw) {
             return l
@@ -440,9 +587,8 @@ impl Game {
                 .map(Acquisition::Ordinary);
         }
         let key = self.species(pal);
-        let ordinary = self.recipes.has(&key);
-        let companion = matches!(raw.as_str(), QUEST_FORM | "boss_kingwhale_otomo")
-            && l.levels.contains_key(&raw);
+        let obtainable = self.acquisition().available(&raw, pal.npc.as_deref());
+        let companion = acquire::STORY_FORMS.contains(&raw.as_str());
         if passive {
             if !l.passives.contains(id) {
                 return Err("本体のパッシブ表にない ID".into());
@@ -457,15 +603,14 @@ impl Game {
                     return Ok(Acquisition::Fixed("希少個体の種族固定パッシブ"));
                 }
             }
-            // A mutation hatches its child with one passive drawn from
-            // these; the game gives them no other way.
+            // A surgery option never consumes a mutation-only birth slot.
+            if obtainable && l.surgery.contains(id) {
+                return Ok(Acquisition::Ordinary("手術台".into()));
+            }
             if l.mutation_passives.contains(id) && !pal.rare && self.hatch.mutation_born(&raw) {
                 return Ok(Acquisition::Ordinary(MUTATION_BIRTH.into()));
             }
-            if (ordinary || companion) && l.surgery.contains(id) {
-                return Ok(Acquisition::Ordinary("手術台".into()));
-            }
-            if ordinary && l.random_passives.contains(id) {
+            if obtainable && !companion && l.random_passives.contains(id) {
                 return Ok(Acquisition::Ordinary("通常抽選".into()));
             }
             if l.blocked_passives.contains(id) {
@@ -492,17 +637,17 @@ impl Game {
         {
             return Ok(Acquisition::Ordinary(format!("Lv.{lv} で習得")));
         }
-        if (ordinary || companion) && l.boss_fruits.contains(id) {
+        if obtainable && l.boss_fruits.contains(id) {
             return Ok(Acquisition::Ordinary(
                 "技の実 · 世界樹の塔のクリア報酬".into(),
             ));
         }
-        if (ordinary || companion) && l.farm_fruits.contains(id) {
+        if obtainable && l.farm_fruits.contains(id) {
             return Ok(Acquisition::Ordinary(
                 "技の実 · 同じ属性の実を植えたスキルの実農園".into(),
             ));
         }
-        if (ordinary || companion) && l.obtainable_fruits.contains(id) {
+        if obtainable && l.obtainable_fruits.contains(id) {
             return Ok(Acquisition::Ordinary("技の実".into()));
         }
         // A lucky wild pal appears with one move drawn from its form's row
@@ -534,69 +679,128 @@ impl Game {
         Err("親から到達できる経路が未確認".into())
     }
 
+    pub(crate) fn conditional_source(&self, p: &Pal, s: &Stats) -> bool {
+        self.source_set(p, s)
+            .any(|a| a.is_ok_and(|source| source.conditional()))
+    }
+    pub(crate) fn unresolved_source(&self, p: &Pal, s: &Stats) -> bool {
+        self.source_set(p, s).any(|a| a.is_err())
+    }
+    fn source_set<'a>(
+        &'a self,
+        p: &'a Pal,
+        s: &'a Stats,
+    ) -> impl Iterator<Item = Result<Acquisition, String>> + 'a {
+        s.passives
+            .iter()
+            .map(|v| (v, true))
+            .chain(s.learned.iter().chain(&s.equipped).map(|v| (v, false)))
+            .map(move |(id, passive)| self.acquire(p, s.level.unwrap_or(1), id, passive))
+    }
     pub fn audit(&self, pal: &Pal, s: &Stats) -> Report {
-        self.assessment(pal, s).0.with_progress(&s.training)
+        let mut report = self.assessment(pal, s, true).0.with_progress(&s.training);
+        self.note_experience(s, &mut report);
+        report
     }
 
-    fn assessment(&self, pal: &Pal, s: &Stats) -> (Report, Option<String>) {
+    // Legacy progress is carried through unchanged. Only edits to level
+    // or XP require a fresh value in the current table.
+    fn note_experience(&self, s: &Stats, out: &mut Report) {
+        if !matches_level(&self.learn.exp, s.level.unwrap_or(1), s.exp.unwrap_or(0)) {
+            out.issues.push(
+                "レベルと累計経験値が一致しません。複製・取り込みでは元の値を維持します".into(),
+            );
+        }
+    }
+
+    fn assessment(
+        &self,
+        pal: &Pal,
+        s: &Stats,
+        require_form_route: bool,
+    ) -> (Report, Option<String>) {
         let mut out = Report::default();
-        if cheat_only(pal) {
+        if require_form_route && cheat_only(pal) {
             out.issues.push("個体の形態　孵化した仲間用（BOSS_WorldTreeDragon_otomo）と異なる ID です。入手経路が不明なため、編集は Extended mode 限定です".into());
+        } else if require_form_route && !self.acquisition().available(&pal.id, pal.npc.as_deref()) {
+            out.issues.push(
+                "この形態の入手経路を確認できません。スキルの一括解消では形態は変わりません".into(),
+            );
+        }
+        if let Err(reason) = check_capture_level(&pal.id, s.level.unwrap_or(1)) {
+            out.issues.push(reason.to_string());
         }
         self.audit_training(pal, &s.training, &mut out);
+        if [&s.passives, &s.learned, &s.equipped]
+            .iter()
+            .any(|ids| duplicates(ids))
+        {
+            out.issues.push("同じスキルを重複して指定できません".into());
+        }
+        let mut lucky_moves = 0;
         let mut acts = vec![];
-        let mut fixed = false;
+        let mut born = vec![];
+        let mut fixed = pal.rare;
         let mut inherited = false;
         let mut seen = BTreeSet::new();
-        for (passive, ids) in [
-            (true, &s.passives),
-            (false, &s.learned),
-            (false, &s.equipped),
+        for (slot, ids) in [
+            (SkillSlot::Passive, &s.passives),
+            (SkillSlot::Learned, &s.learned),
+            (SkillSlot::Equipped, &s.equipped),
         ] {
-            for id in ids {
+            let passive = slot == SkillSlot::Passive;
+            for (index, id) in ids.iter().enumerate() {
                 if !seen.insert((passive, id)) {
                     continue;
                 }
                 let name = self.name(id, passive);
                 match self.acquire(pal, s.level.unwrap_or(1), id, passive) {
                     Ok(path) => {
+                        if passive && path.mutation_birth() {
+                            born.push(id.as_str());
+                        }
                         fixed |= matches!(path, Acquisition::Fixed(_));
+                        if matches!(path, Acquisition::Fixed(LUCKY_MOVE)) {
+                            lucky_moves += 1;
+                        }
                         if matches!(path, Acquisition::Inherited(..)) {
                             inherited = true;
                             if !passive {
                                 acts.push(name.clone())
                             }
                         }
-                        out.evidence.push(format!("{name}　{path}"));
+                        out.evidence
+                            .push(format!("{name}　{}", crate::i18n::text(&path.to_string())));
                     }
-                    Err(reason) => out.issues.push(format!("{name}　{reason}")),
+                    Err(reason) => {
+                        let target = if slot == SkillSlot::Learned
+                            && let Some(j) = s.equipped.iter().position(|v| v == id)
+                        {
+                            (SkillSlot::Equipped, j)
+                        } else {
+                            (slot, index)
+                        };
+                        out.skill_rows.push((out.issues.len(), target.0, target.1));
+                        out.issues
+                            .push(format!("{name}　{}", crate::i18n::text(&reason)));
+                    }
                 }
             }
         }
+        let constraints = out.issues.len();
         // A mutation gives one of its passives at birth; any more must come
         // from a parent.
         let key = self.species(pal);
-        let born: Vec<&String> = s
-            .passives
-            .iter()
-            .filter(|id| {
-                self.acquire(pal, s.level.unwrap_or(1), id, true)
-                    .is_ok_and(|a| a.to_string() == MUTATION_BIRTH)
-            })
-            .collect();
-        if born.len() > 1
-            && born
-                .iter()
-                .filter(|id| self.inheritance(&key, id, true).is_none())
-                .count()
-                > 1
-        {
+        if exceeds_birth_slots(&born, |id| self.inheritance(&key, id, true).is_some()) {
             out.issues.push(
                 "突然変異でだけ付くパッシブは、生まれたときに 1 つだけです。2 つ目からは親から受け継ぐ経路が必要です"
                     .into(),
             );
         }
-        let constraints = out.issues.len();
+        if lucky_moves > 1 {
+            out.issues
+                .push("ラッキー個体の出現時にだけ付く追加技は 1 つまでです".into());
+        }
         if let Err(reason) = self.high_set(s) {
             out.issues.push(reason.into());
         }
@@ -623,7 +827,7 @@ impl Game {
                 .insert(0, format!("同種配合＋スペシャルケーキ　{sides}"));
         }
         let conflict = out.issues.get(constraints).cloned();
-        if s.passives.len() > 4 || s.equipped.len() > 3 {
+        if s.passives.len() > limits::PASSIVES || s.equipped.len() > limits::EQUIPPED {
             out.issues.push("スキルの枠数を超えています".into());
         }
         (out, conflict)
@@ -640,7 +844,8 @@ impl Game {
         let mut removed = vec![];
         let level = s.level.unwrap_or(1);
         let mut inherited = vec![];
-        let mut fixed = false;
+        let mut lucky = None;
+        let mut fixed = pal.rare;
         for passive in [true, false] {
             let lists: Vec<&mut Vec<String>> = if passive {
                 vec![&mut out.passives]
@@ -648,7 +853,24 @@ impl Game {
                 vec![&mut out.equipped, &mut out.learned]
             };
             for list in lists {
+                let mut kept = BTreeSet::new();
+                list.retain(|id| {
+                    if kept.insert(id.to_ascii_lowercase()) {
+                        true
+                    } else {
+                        removed.push(self.name(id, passive));
+                        false
+                    }
+                });
                 list.retain(|id| match self.acquire(pal, level, id, passive) {
+                    Ok(Acquisition::Fixed(LUCKY_MOVE)) => {
+                        if lucky.get_or_insert_with(|| id.clone()) == id {
+                            true
+                        } else {
+                            removed.push(self.name(id, false));
+                            false
+                        }
+                    }
                     Ok(path) => {
                         fixed |= matches!(path, Acquisition::Fixed(_));
                         if !passive && matches!(path, Acquisition::Inherited(..)) {
@@ -665,6 +887,18 @@ impl Game {
         }
         // Inherited moves beyond what the parents can pass on, or any next
         // to a fixed individual's, go; the first ones are kept.
+        if fixed {
+            out.passives.retain(|id| {
+                if matches!(
+                    self.acquire(pal, level, id, true),
+                    Ok(Acquisition::Inherited(..))
+                ) {
+                    removed.push(self.name(id, true));
+                    return false;
+                }
+                true
+            });
+        }
         let limit = if fixed {
             0
         } else if self.learn.special_cake {
@@ -674,8 +908,7 @@ impl Game {
         };
         // One entry per move, in first-seen order: a move both equipped
         // and learned counts once.
-        first_of_each(&mut inherited);
-        for id in inherited.iter().skip(limit) {
+        for id in excess_moves(&mut inherited, limit) {
             removed.push(self.name(id, false));
             out.equipped.retain(|x| !x.eq_ignore_ascii_case(id));
             out.learned.retain(|x| !x.eq_ignore_ascii_case(id));
@@ -689,7 +922,10 @@ impl Game {
                 out.learned.retain(|x| !x.eq_ignore_ascii_case(id));
             }
         }
-        for (list, max, passive) in [(&mut out.passives, 4, true), (&mut out.equipped, 3, false)] {
+        for (list, max, passive) in [
+            (&mut out.passives, limits::PASSIVES, true),
+            (&mut out.equipped, limits::EQUIPPED, false),
+        ] {
             while list.len() > max {
                 let id = list.pop().unwrap();
                 removed.push(self.name(&id, passive));
@@ -700,7 +936,11 @@ impl Game {
     }
 
     pub fn validate(&self, pal: &Pal, s: &Stats, mode: Mode) -> Result<Report> {
-        self.validate_stats(pal, s, mode, false)
+        self.validate_stats(pal, s, mode, Validation::Edit)
+    }
+
+    pub(crate) fn validate_generation(&self, pal: &Pal, mode: Mode) -> Result<Report> {
+        self.validate_stats(pal, &pal.stats, mode, Validation::Generation)
     }
 
     /// Translate cumulative experience using the installed curve. Crossing a
@@ -709,7 +949,7 @@ impl Game {
     pub fn at_experience(&self, pal: &Pal, current: &Stats, exp: i64, mode: Mode) -> Result<Stats> {
         let mut target = None;
         let mut previous = None;
-        for lv in 1..=80u8 {
+        for lv in 1..=limits::LEVEL {
             let &threshold = self
                 .learn
                 .exp
@@ -737,10 +977,16 @@ impl Game {
 
     /// An earned reward may leave progress toward the next level.
     pub(crate) fn validate_growth(&self, pal: &Pal, s: &Stats) -> Result<Report> {
-        self.validate_stats(pal, s, Mode::Normal, true)
+        self.validate_stats(pal, s, Mode::Normal, Validation::Earned)
     }
 
-    fn validate_stats(&self, pal: &Pal, s: &Stats, mode: Mode, earned: bool) -> Result<Report> {
+    fn validate_stats(
+        &self,
+        pal: &Pal,
+        s: &Stats,
+        mode: Mode,
+        validation: Validation,
+    ) -> Result<Report> {
         ensure!(pal.editable, "この個体は読み取り専用です");
         let old = &pal.stats;
         ensure!(
@@ -750,28 +996,32 @@ impl Game {
         self.validate_training(pal, &s.training, mode)?;
         for (a, b) in old.iv.iter().zip(s.iv) {
             ensure!(
-                *a == b || b.is_some_and(|v| v <= 100),
+                *a == b || b.is_some_and(|v| v <= limits::IV),
                 "個体値の範囲は 0〜100 です"
             );
         }
         if s.level != old.level || s.exp != old.exp {
             let level = s
                 .level
-                .filter(|n| (1..=80).contains(n))
+                .filter(|n| (1..=limits::LEVEL).contains(n))
                 .context("レベルの範囲は 1〜80 です")?;
+            if level < old.level.unwrap_or(1) {
+                check_capture_level(&pal.id, level)?;
+            }
             let floor = *self
                 .learn
                 .exp
                 .get(&level)
                 .context("レベルの経験値がありません")?;
-            let valid = if level < 80 {
+            let valid = if level < limits::LEVEL {
                 let next = *self
                     .learn
                     .exp
                     .get(&(level + 1))
                     .context("次のレベルの経験値がありません")?;
                 s.exp.is_some_and(|n| {
-                    (floor..next).contains(&n) && (!earned || n >= old.exp.unwrap_or(0))
+                    (floor..next).contains(&n)
+                        && (validation != Validation::Earned || n >= old.exp.unwrap_or(0))
                 })
             } else {
                 s.exp == Some(floor)
@@ -781,9 +1031,27 @@ impl Game {
         let mut added = false;
         let mut new_lineage = false;
         for (before, after, allowed, max, passive) in [
-            (&old.passives, &s.passives, &self.learn.passives, 4, true),
-            (&old.learned, &s.learned, &self.learn.actions, 4096, false),
-            (&old.equipped, &s.equipped, &self.learn.actions, 3, false),
+            (
+                &old.passives,
+                &s.passives,
+                &self.learn.passives,
+                limits::PASSIVES,
+                true,
+            ),
+            (
+                &old.learned,
+                &s.learned,
+                &self.learn.actions,
+                limits::LEARNED,
+                false,
+            ),
+            (
+                &old.equipped,
+                &s.equipped,
+                &self.learn.actions,
+                limits::EQUIPPED,
+                false,
+            ),
         ] {
             if before == after {
                 continue;
@@ -812,18 +1080,13 @@ impl Game {
                             .map_err(|reason| {
                                 anyhow::anyhow!("{}　{reason}", self.name(id, passive))
                             })?;
-                        new_lineage |=
-                            matches!(path, Acquisition::Fixed(_) | Acquisition::Inherited(..));
+                        new_lineage |= path.conditional();
                     }
                 }
             }
         }
         for id in &s.equipped {
-            ensure!(
-                includes(&s.learned, id)
-                    || (includes(&old.equipped, id) && !includes(&old.learned, id)),
-                "未習得の技は装備できません"
-            );
+            ensure!(s.permits_equipped(old, id), "未習得の技は装備できません");
         }
         // Imports can remove only part of a capture set, unlike the picker.
         // A legacy incomplete set may be left untouched or removed as a unit.
@@ -838,16 +1101,21 @@ impl Game {
         }
         // Lowering a level may turn a native move into an inherited one or
         // remove its last possible route even when no skill ID changed.
-        if mode == Mode::Cheat && s.level < old.level {
+        if s.level.unwrap_or(1) < old.level.unwrap_or(1) {
             for id in s.learned.iter().chain(&s.equipped) {
                 if self.acquire(pal, old.level.unwrap_or(1), id, false).is_ok() {
                     self.acquire(pal, s.level.unwrap_or(1), id, false)
-                        .map_err(|reason| anyhow::anyhow!("{}　{reason}", self.name(id, false)))?;
+                        .map_err(|reason| {
+                            anyhow::anyhow!(
+                                "{}　{reason}。先に装備と習得技から外すか、レベルを戻してください",
+                                self.name(id, false)
+                            )
+                        })?;
                 }
             }
             new_lineage = true;
         }
-        let (report, conflict) = self.assessment(pal, s);
+        let (report, conflict) = self.assessment(pal, s, validation.require_form_route(mode));
         if new_lineage && let Some(reason) = conflict {
             anyhow::bail!(reason);
         }
@@ -864,6 +1132,7 @@ impl Game {
         mode: Mode,
     ) -> Result<()> {
         ensure!(!edits.is_empty() || world.pending(), "変更がありません");
+        crate::save::check_running()?;
         for (&index, s) in edits {
             self.validate_change(world, index, s, mode)?;
         }
@@ -903,22 +1172,51 @@ impl Game {
         mode: Mode,
         backups: &Path,
     ) -> Result<(crate::save::backup::Archive, Vec<std::path::PathBuf>)> {
+        self.save_with_progress(world, edits, mode, backups, |_| {})
+    }
+    /// Reports only phase boundaries actually reached by the worker.
+    pub fn save_with_progress(
+        &self,
+        world: &World,
+        edits: &BTreeMap<usize, Stats>,
+        mode: Mode,
+        backups: &Path,
+        progress: impl Fn(SavePhase),
+    ) -> Result<(crate::save::backup::Archive, Vec<std::path::PathBuf>)> {
         self.validate_export(world, edits, mode)?;
-        let archive = world
+        progress(SavePhase::Backup);
+        let mut archive = world
             .backup(backups)
             .context("自動バックアップを作成できないため、上書き保存を中止しました")?;
         let caps = self.hp_caps(world, edits);
-        let files = world
-            .while_saving(archive.path(), || world.overwrite(edits, &caps))
+        progress(SavePhase::Write);
+        let (files, marker) = world
+            .overwrite(edits, &caps, archive.path())
             .with_context(|| {
                 format!(
                     "上書き保存に失敗しました。保存前のバックアップ　{}",
                     archive.path().display()
                 )
             })?;
+        archive.retained_marker = marker;
         Ok((archive, files))
     }
 
+    /// Create a self-contained workspace snapshot without touching the open save.
+    pub fn export_draft(
+        &self,
+        world: &World,
+        dest: &Path,
+        edits: &BTreeMap<usize, Stats>,
+        mode: Mode,
+    ) -> Result<()> {
+        self.validate_export(world, edits, mode)?;
+        world.export_draft(dest, edits, &self.hp_caps(world, edits))
+    }
+
+    /// For offline verification of disposable fixtures only. This skips
+    /// backup creation. Use export_with_backup for user-facing exports.
+    #[doc(hidden)]
     pub fn export(
         &self,
         world: &World,
@@ -928,6 +1226,21 @@ impl Game {
     ) -> Result<()> {
         self.validate_export(world, edits, mode)?;
         world.export(dest, edits, &self.hp_caps(world, edits))
+    }
+
+    /// A copied Pal starts with the source's current HP. Only reduce it
+    /// when the source's saved HP agrees with the model and the cap fell.
+    pub(crate) fn limit_copy_hp(&self, source: &Pal, copy: &mut Pal) {
+        if let Some(limit) = self.lowered_cap(source, copy) {
+            copy.vitals.hp = Some(limit);
+        }
+    }
+
+    fn lowered_cap(&self, source: &Pal, after: &Pal) -> Option<i64> {
+        let hp = source.vitals.hp?;
+        let before = self.estimated_hp(source)?;
+        let max = self.estimated_hp(after)?;
+        reduced_hp(hp, before, max)
     }
 
     /// Max HP after each edit that lowers it (level, talent, stars, souls,
@@ -942,15 +1255,9 @@ impl Game {
             let Some(pal) = world.pals.get(i) else {
                 continue;
             };
-            let Some(hp) = pal.vitals.hp else { continue };
             let mut after = pal.clone();
             after.stats = stats.clone();
-            // Only where the estimate agrees with the saved value before the
-            // edit, so an estimate off by a little never cuts HP.
-            if let (Some(before), Some(max)) = (self.estimated_hp(pal), self.estimated_hp(&after))
-                && hp <= before
-                && hp > max
-            {
+            if let Some(max) = self.lowered_cap(pal, &after) {
                 caps.insert(i, max);
             }
         }
@@ -958,9 +1265,63 @@ impl Game {
     }
 }
 
+fn reduced_hp(hp: i64, before: i64, after: i64) -> Option<i64> {
+    (hp <= before && hp > after).then_some(after)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lower_cap_only_reduces_known_overflow() {
+        assert_eq!(super::reduced_hp(100_000, 100_000, 85_000), Some(85_000));
+        assert_eq!(super::reduced_hp(75_000, 100_000, 85_000), None);
+        assert_eq!(super::reduced_hp(105_000, 100_000, 85_000), None);
+        assert_eq!(super::reduced_hp(100_000, 100_000, 110_000), None);
+    }
+
     use super::*;
+
+    #[test]
+    fn mutation_birth_is_a_lineage_constraint_even_in_extended_mode() {
+        assert!(Acquisition::Ordinary(MUTATION_BIRTH.into()).conditional());
+        assert!(!Acquisition::Ordinary("手術台".into()).conditional());
+        assert!(!exceeds_birth_slots(&["A"], |_| false));
+        assert!(exceeds_birth_slots(&["A", "B"], |_| false));
+        assert!(!exceeds_birth_slots(&["A", "B"], |id| id == "B"));
+        assert!(exceeds_birth_slots(&["A", "B", "C"], |id| id == "B"));
+    }
+
+    #[test]
+    fn only_extended_generation_may_skip_the_form_route() {
+        for context in [Validation::Edit, Validation::Earned, Validation::Generation] {
+            assert!(context.require_form_route(Mode::Normal));
+            assert_eq!(
+                context.require_form_route(Mode::Cheat),
+                context != Validation::Generation
+            );
+        }
+    }
+
+    #[test]
+    fn companion_capture_floor_does_not_depend_on_having_high_moves() {
+        assert!(check_capture_level("BOSS_KingWhale_otomo", 69).is_err());
+        assert!(check_capture_level("boss_kingwhale_otomo", 70).is_ok());
+        assert!(check_capture_level("BOSS_WorldTreeDragon_otomo", 1).is_ok());
+    }
+
+    #[test]
+    fn files_of_versions_with_the_same_rules_load() {
+        assert!(accepts(SUPPORTED_GAME) && accepts("1.1.0.106683"));
+        assert!(!accepts("1.0.0.100000") && !accepts(""));
+    }
+
+    #[test]
+    fn overflow_removes_only_the_seventh_distinct_move() {
+        let mut moves = ["A", "B", "C", "a", "B", "c", "D", "E", "F", "G"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(excess_moves(&mut moves, 6), ["G"]);
+    }
 
     #[test]
     fn a_move_equipped_and_learned_counts_once() {
@@ -970,4 +1331,31 @@ mod tests {
         first_of_each(&mut ids);
         assert_eq!(ids, ["Fire_Ball", "Ice_Missile", "Thunder"]);
     }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    #[test]
+    fn existing_progress_has_a_floor_but_no_ceiling_at_the_cap() {
+        let table = BTreeMap::from([(1, 0), (2, 10), (limits::LEVEL, 500)]);
+        assert!(matches_level(&table, 1, 0));
+        assert!(matches_level(&table, 1, 9));
+        for value in [-1, 10, 500] {
+            assert!(!matches_level(&table, 1, value));
+        }
+        assert!(!matches_level(&table, limits::LEVEL, 499));
+        assert!(matches_level(&table, limits::LEVEL, 501));
+        assert!(!matches_level(&table, 255, 501));
+        assert!(duplicates(&["Move".into(), "move".into()]));
+        assert!(!duplicates(&["Move".into(), "Other".into()]));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SavePhase {
+    Check,
+    Backup,
+    Write,
+    Reload,
 }

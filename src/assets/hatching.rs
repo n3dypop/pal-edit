@@ -144,7 +144,10 @@ pub(super) fn labels(
     let mut result = BTreeMap::new();
     for (region, grades) in REGIONS {
         for grade in 1..=grades {
-            let Ok(pool) = spawn(a, region, grade) else {
+            let Ok(pool) = spawn(a, region, grade).inspect_err(|e| {
+                a.pak
+                    .issue(format!("タマゴの抽選　{region} {grade}: {e:#}"))
+            }) else {
                 continue;
             };
             for id in pool {

@@ -53,7 +53,7 @@ fn id(key: Guid) -> String {
 fn number(min: i64, max: i64, step: i64) -> Control {
     Control::Number { min, max, step }
 }
-fn display(g: &Game, pal: &Pal) -> String {
+pub(super) fn display(g: &Game, pal: &Pal, box_cap: u32) -> String {
     let place = match pal.location {
         Location::Party => "手持ちパル".to_string(),
         Location::Box => "パルボックス".into(),
@@ -65,12 +65,30 @@ fn display(g: &Game, pal: &Pal) -> String {
         .character(&pal.id, pal.npc.as_deref())
         .unwrap_or_else(|| pal.id.clone());
     let nickname = &pal.stats.training.nickname;
-    let title = if nickname.is_empty() {
+    let title = if nickname.is_empty() || *nickname == species {
         species
     } else {
         format!("{species}（{nickname}）")
     };
-    format!("{place} {:02}　{title}", pal.slot)
+    let width = match pal.location {
+        Location::Party => 1,
+        Location::Box => box_width(box_cap),
+        _ => 2,
+    };
+    format!("{place} {:0width$}　{title}", pal.slot)
+}
+
+pub(super) fn box_width(cap: u32) -> usize {
+    cap.to_string().len().max(2)
+}
+
+pub(super) fn box_cap(w: &World, player: usize, parsed: &Parsed) -> u32 {
+    parsed
+        .routes
+        .caps
+        .get(&w.profiles[player].storage)
+        .copied()
+        .unwrap_or_default()
 }
 
 // Only previously registered, positive-count skins with an explicit matching
@@ -160,6 +178,7 @@ fn skins(
 }
 
 struct Form<'a> {
+    box_cap: u32,
     mode: Mode,
     game: &'a Game,
     food: &'a food_buffs::Menu,
@@ -177,6 +196,7 @@ impl Form<'_> {
         control: Control,
     ) -> Result<Option<String>> {
         let mut s = Setting {
+            category: None,
             section: section.into(),
             key: key.into(),
             name: name.into(),
@@ -209,17 +229,45 @@ impl Form<'_> {
         styles: &HashMap<String, Vec<String>>,
         player_uid: Guid,
     ) -> Result<()> {
-        let label = display(self.game, pal);
+        let label = display(self.game, pal, self.box_cap);
         let f = &l.fields;
         let prefix = id(pal.instance);
         let key = |field: &str| format!("{prefix}/{field}");
         let cheat = self.mode == Mode::Cheat;
         let delta = patch.delta;
-        if let Some(t) = f.optional("Hp", "StructProperty:FixedPoint64")? {
-            let hp = t.fields(d)?;
-            let value = hp.get("Value", "Int64Property")?;
-            let old = i64::from_le_bytes(value.value(d)?);
-            if old > 0 {
+        for (field, title) in [
+            ("FriendshipOtomoSec", "手持ち"),
+            ("FriendshipActiveOtomoSec", "召喚"),
+            ("FriendshipBasecampSec", "拠点"),
+        ] {
+            let Some(t) = f.optional(field, "IntProperty")? else {
+                continue;
+            };
+            let old = i32::from_le_bytes(t.value(d)?);
+            if old < 0 {
+                continue;
+            }
+            let (title, max, detail) = (
+                format!("信頼度・{title}"),
+                299,
+                "前回の加算から経過した秒数",
+            );
+            if let Some(v) = self.add(
+                CONDITION,
+                &key(field),
+                &format!("{label}　{title}"),
+                detail,
+                old,
+                number(0, max, 1),
+            )? {
+                patch.replace(t.body.clone(), v.parse::<i32>()?.to_le_bytes().to_vec());
+            }
+        }
+        if let Some(status) = recovery::vitals(d, f)?
+            && !status.dying
+        {
+            let old = status.hp;
+            if let Some(value) = status.value {
                 let max = if cheat { 1_000_000_000 } else { old };
                 let detail = self.game.estimated_hp(pal).map_or_else(
                     || "1,000 で 1HP。通常は現在値まで".to_string(),
@@ -233,76 +281,59 @@ impl Form<'_> {
                     old,
                     number(1, max, 1000),
                 )? {
-                    patch.replace(value.body.clone(), v.parse::<i64>()?.to_le_bytes().to_vec());
+                    patch.replace(value, v.parse::<i64>()?.to_le_bytes().to_vec());
                 }
             }
-        }
-        for (field, title) in [("SanityValue", "正気度"), ("FullStomach", "満腹度")] {
-            let t = f.optional(field, "FloatProperty")?;
-            if t.is_none() && field == "FullStomach" {
-                continue;
-            }
-            let old = t
-                .map(|t| t.value(d).map(f32::from_le_bytes))
-                .transpose()?
-                .unwrap_or(100.);
-            if !old.is_finite() || old < 0. {
-                continue;
-            }
-            let (limit, detail) = if field == "SanityValue" {
-                (100, "0〜100　整数表示".to_string())
-            } else {
-                let cap = self.game.growth(pal).and_then(|g| g.max_food);
-                (
-                    if cheat {
-                        2000
+            for (field, title) in [("FullStomach", "満腹度"), ("SanityValue", "SAN")] {
+                let t = f.optional(field, "FloatProperty")?;
+                if t.is_none() && field == "FullStomach" {
+                    continue;
+                }
+                let old = t
+                    .map(|t| t.value(d).map(f32::from_le_bytes))
+                    .transpose()?
+                    .unwrap_or(100.);
+                if !old.is_finite() || old < 0. {
+                    continue;
+                }
+                let (limit, detail) = if field == "SanityValue" {
+                    (100, "0〜100　整数表示".to_string())
+                } else {
+                    let cap = self.game.growth(pal).and_then(|g| g.max_food);
+                    (
+                        if cheat {
+                            2000
+                        } else {
+                            cap.map(i64::from).unwrap_or(old.floor() as i64)
+                        },
+                        cap.map_or_else(
+                            || "上限不明。通常は現在値まで".to_string(),
+                            |n| format!("種族上限 {n}　整数表示"),
+                        ),
+                    )
+                };
+                if let Some(v) = self.add(
+                    CONDITION,
+                    &key(field),
+                    &format!("{label}　{title}"),
+                    &detail,
+                    if field == "FullStomach"
+                        && !cheat
+                        && self.game.growth(pal).and_then(|g| g.max_food).is_none()
+                    {
+                        old.floor() as i64
                     } else {
-                        cap.map(i64::from).unwrap_or(old.floor() as i64)
+                        old.round() as i64
                     },
-                    cap.map_or_else(
-                        || "上限不明。通常は現在値まで".to_string(),
-                        |n| format!("種族上限 {n}　整数表示"),
-                    ),
-                )
-            };
-            if let Some(v) = self.add(
-                CONDITION,
-                &key(field),
-                &format!("{label}　{title}"),
-                &detail,
-                old.round() as i64,
-                number(0, limit, 1),
-            )? {
-                patch.field(
-                    l,
-                    field,
-                    "FloatProperty",
-                    (v.parse::<i64>()? as f32).to_le_bytes().to_vec(),
-                )?;
-            }
-        }
-        for (field, title) in [
-            ("FriendshipOtomoSec", "手持ち"),
-            ("FriendshipActiveOtomoSec", "召喚"),
-            ("FriendshipBasecampSec", "拠点"),
-        ] {
-            let Some(t) = f.optional(field, "IntProperty")? else {
-                continue;
-            };
-            let old = i32::from_le_bytes(t.value(d)?);
-            if old < 0 {
-                continue;
-            }
-            let (title, max, detail) = (format!("信頼度・{title}"), 299, "次の加算までの経過秒数");
-            if let Some(v) = self.add(
-                CONDITION,
-                &key(field),
-                &format!("{label}　{title}"),
-                detail,
-                old,
-                number(0, max, 1),
-            )? {
-                patch.replace(t.body.clone(), v.parse::<i32>()?.to_le_bytes().to_vec());
+                    number(0, limit, 1),
+                )? {
+                    patch.field(
+                        l,
+                        field,
+                        "FloatProperty",
+                        (v.parse::<i64>()? as f32).to_le_bytes().to_vec(),
+                    )?;
+                }
             }
         }
         self.food_effect(d, pal, l, patch, &label, &prefix)?;
@@ -516,6 +547,10 @@ impl Form<'_> {
             left,
             number(0, if cheat { food_buffs::LONGEST } else { left }, 10),
         )?;
+        if !self.changes.contains_key(&food_key) && !self.changes.contains_key(&time_key) {
+            return Ok(());
+        }
+        food_buffs::time_without_food(&chosen, self.changes.get(&time_key))?;
         let seconds = if chosen == food_buffs::NONE {
             0
         } else if let Some(v) = &timed {
@@ -619,7 +654,7 @@ impl Form<'_> {
                 continue;
             }
             let key = id(pal.instance);
-            choices.push((key.clone(), display(self.game, pal)));
+            choices.push((key.clone(), display(self.game, pal, self.box_cap)));
             candidates.insert(key, (pal, layout));
         }
         let options = Arc::new(choices);
@@ -673,6 +708,7 @@ impl Form<'_> {
                             .get(value)
                             .is_some_and(|(pal, l)| pal.id == cached_id && l.uid == player_key)
                     {
+                        duplicate |= !used.insert(source.clone());
                         self.add(
                             PRESET,
                             &format!("preset/{i}/{j}"),
@@ -738,9 +774,7 @@ fn parse(w: &World, data: &[u8]) -> Result<Parsed> {
     Ok(parsed)
 }
 fn with_local(w: &World, player: usize) -> bool {
-    // LocalData is the host's local file, never assign it to another player.
-    let owner = w.profiles[player].user;
-    (owner[..12] == [0; 12] && owner[12..] == 1u32.to_le_bytes())
+    w.is_host(player)
         && w.files
             .as_ref()
             .is_some_and(|f| f.contains(Path::new("LocalData.sav")))
@@ -751,6 +785,7 @@ pub(super) fn inspect(w: &World, player: usize, g: &Game, mode: Mode) -> Result<
     let parsed = parse(w, &d)?;
     let menu = food_buffs::Menu::load(g)?;
     let mut form = Form {
+        box_cap: box_cap(w, player, &parsed),
         mode,
         game: g,
         food: &menu,
@@ -788,6 +823,7 @@ pub(super) fn apply(
     let mut parsed = parse(w, &d)?;
     let menu = food_buffs::Menu::load(g)?;
     let mut form = Form {
+        box_cap: box_cap(w, player, &parsed),
         mode,
         game: g,
         food: &menu,
@@ -795,6 +831,7 @@ pub(super) fn apply(
         fields: vec![],
     };
     let mut verify = Form {
+        box_cap: box_cap(w, player, &parsed),
         mode,
         game: g,
         food: &menu,
@@ -811,7 +848,7 @@ pub(super) fn apply(
     if changes.keys().any(|key| key.starts_with("preset/manage/")) {
         ensure!(
             changes.len() == 1 && with_local(w, player),
-            "手持ちプリセットのセット操作はホストの 1 件ずつ反映してください"
+            "手持ちプリセットの操作はホストのみ可能です。1 件ずつ反映してください"
         );
         let local = Path::new("LocalData.sav");
         let bytes = w.setting_read(updates, local)?;
@@ -828,6 +865,18 @@ pub(super) fn apply(
         parsed = parse(w, &d)?;
         verify.world(w, player, &d, &parsed, &styles)?;
         w.setting_write(updates, path, &d)?;
+        if with_local(w, player) {
+            let changed = changes
+                .keys()
+                .filter_map(|key| {
+                    let (prefix, _) = key.split_once('/')?;
+                    (prefix.len() == 32)
+                        .then(|| u128::from_str_radix(prefix, 16).ok().map(u128::to_le_bytes))
+                        .flatten()
+                })
+                .collect();
+            super::transform::cache_refresh(w, player, updates, &changed)?;
+        }
     }
     if changes.keys().any(|k| k.starts_with("preset/")) {
         ensure!(
@@ -877,7 +926,20 @@ impl World {
         only: Option<usize>,
     ) -> Result<(World, usize)> {
         let fields = inspect(self, player, g, mode)?;
-        let wanted = only.map(|i| id(self.pals[i].instance));
+        let wanted = only
+            .map(|i| {
+                let p = self.pals.get(i).context("選択した個体がありません")?;
+                ensure!(
+                    matches!(
+                        p.location,
+                        Location::Party | Location::Box | Location::Camp(_)
+                    ) && self.may_edit(player, p)
+                        && self.find_pal(self.pal_key(p)) == Some(i),
+                    "この個体は読み取り専用です。所属と操作権限を確認してください"
+                );
+                Ok::<_, anyhow::Error>(id(p.instance))
+            })
+            .transpose()?;
         let changes: Changes = fields
             .iter()
             .filter_map(|f| {
@@ -903,5 +965,12 @@ impl World {
         );
         let n = changes.len();
         Ok((self.configure(player, g, mode, &changes)?, n))
+    }
+}
+
+#[test]
+fn storage_labels_use_the_number_of_digits_in_capacity() {
+    for (cap, width) in [(99, 2), (100, 3), (999, 3), (1000, 4)] {
+        assert_eq!(box_width(cap), width);
     }
 }

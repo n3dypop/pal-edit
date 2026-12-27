@@ -64,7 +64,7 @@ pub(super) fn paths(t: &Table, count: u32, mut r: Reader<'_>) -> Result<HashMap<
     Ok(out)
 }
 
-fn products(a: &Assets) -> Result<HashMap<String, Stock>> {
+fn item_shops(a: &Assets) -> Result<HashMap<String, Stock>> {
     let mut stock = HashMap::new();
     let t = Table::load(&a.pak, "DT_ItemShopSettingData")?;
     let (count, mut r) = t.rows()?;
@@ -88,6 +88,7 @@ fn products(a: &Assets) -> Result<HashMap<String, Stock>> {
         let n = r.u32()?;
         ensure!(n <= 512, "店舗の商品数が不正です");
         let mut products = Vec::new();
+        let mut valid = true;
         for _ in 0..n {
             r.expect(&[128, 11])?;
             let mask = r.take(1)?[0];
@@ -99,16 +100,19 @@ fn products(a: &Assets) -> Result<HashMap<String, Stock>> {
             if mask & 16 == 0 {
                 r.u32()?;
             }
-            ensure!(
-                amount > 0 && (currency.is_none() || cost.is_some()),
-                "交換個数か価格が不正です"
-            );
+            if amount == 0 || (currency.is_some() && cost.is_none()) {
+                a.pak.issue(format!("{table}　交換個数か価格が不正です"));
+                valid = false;
+            }
             products.push(Product {
                 name: a.item(&id).unwrap_or_else(|| id.clone()),
                 id,
                 amount,
                 cost,
             });
+        }
+        if !valid {
+            continue;
         }
         let entry = Stock {
             table: table.clone(),
@@ -146,16 +150,23 @@ fn products(a: &Assets) -> Result<HashMap<String, Stock>> {
         }
     }
     t.check_end(&r)?;
+    Ok(pools)
+}
+
+fn sale_levels(min: u32, max: u32, limit: f64) -> bool {
+    min > 0 && min <= max && limit.is_finite() && limit.fract() == 0. && f64::from(max) <= limit
+}
+
+fn pal_shops(a: &Assets) -> Result<HashMap<String, Stock>> {
+    let mut pools = HashMap::new();
+    let limit = a.balance()?.number("CharacterMaxLevel");
     let t = Table::load(&a.pak, "DT_PalShopCreateData")?;
     let (count, mut r) = plain(&t, "PalPalShopCreateDataRow")?;
     for _ in 0..count {
         let table = r.name(&t.names)?;
         r.expect(&[0, 11])?;
         let (min, max, n) = (r.u32()?, r.u32()?, r.u32()?);
-        ensure!(
-            min > 0 && min <= max && max <= n && n <= 512,
-            "パル抽選数が不正です"
-        );
+        ensure!(n <= 512, "パル抽選数が不正です");
         let mut products = Vec::new();
         for _ in 0..n {
             r.expect(&[0, 3])?;
@@ -169,10 +180,16 @@ fn products(a: &Assets) -> Result<HashMap<String, Stock>> {
             });
         }
         let (min_level, max_level) = (r.u32()?, r.u32()?);
-        ensure!(
-            min_level > 0 && min_level <= max_level && max_level <= 80,
-            "販売レベルが不正です"
-        );
+        if min == 0 || min > max || max > n {
+            a.pak.issue(format!("{table}　パル抽選数が不正です"));
+            continue;
+        }
+        if !sale_levels(min_level, max_level, limit) {
+            a.pak.issue(format!(
+                "{table}　販売レベルが不正です　{min_level}〜{max_level} / {limit}"
+            ));
+            continue;
+        }
         let entry = Stock {
             table: table.clone(),
             kind: Kind::Pals {
@@ -244,7 +261,12 @@ fn load(a: &Assets) -> Result<Catalog> {
     let t = Table::load(&a.pak, "DT_NPCTalkFlow")?;
     let (count, r) = plain(&t, "PalNPCTalkFlowDataTable")?;
     let flows = paths(&t, count, r)?;
-    let pools = products(a)?;
+    let items = item_shops(a)
+        .inspect_err(|e| a.pak.issue(format!("商品表: {e:#}")))
+        .unwrap_or_default();
+    let creatures = pal_shops(a)
+        .inspect_err(|e| a.pak.issue(format!("販売パル表: {e:#}")))
+        .unwrap_or_default();
     let mut results = HashMap::new();
     for (talk, path) in flows {
         let pals = match path.rsplit('/').next().unwrap_or("") {
@@ -261,7 +283,10 @@ fn load(a: &Assets) -> Result<Catalog> {
         let Some(path) = a.names.human_classes.get(id).and_then(|k| classes.get(k)) else {
             continue;
         };
-        if let Some(stock) = linked(a, path, pals, &pools)? {
+        let pools = if pals { &creatures } else { &items };
+        if let Ok(Some(stock)) =
+            linked(a, path, pals, pools).inspect_err(|e| a.pak.issue(format!("商人　{id}: {e:#}")))
+        {
             let merchant = Merchant {
                 stock,
                 unique: unique.map(|_| talk.clone()),
@@ -321,4 +346,14 @@ impl Assets {
         }
         out
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shop_levels_follow_the_open_game() {
+    assert!(sale_levels(1, 80, 80.));
+    assert!(!sale_levels(1, 81, 80.));
+    assert!(sale_levels(1, 81, 81.));
+    assert!(!sale_levels(0, 1, 81.));
+    assert!(!sale_levels(12, 11, 81.));
 }

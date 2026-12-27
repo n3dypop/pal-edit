@@ -4,20 +4,10 @@
 //! text colour; the rest, and every symbol when no game is loaded, are the
 //! editor's own drawings in glyphs/ (16 px grid, filled or 1.75 px lines).
 //!
-//! Every symbol fills its square the same way, so one size shows one size
-//! whichever drawing is used: the visible part is centred with its long
-//! side 92% of the square (the game's are redrawn so, and each file in
-//! glyphs/ has its viewBox set so), and the line operators (check, close,
-//! minus, the chevrons and arrows, the grip) 80%. Sizes by role: 12 beside
-//! 11-12 px text and in chips, 16 at the head of a row, 18 beside a
-//! section title, 20 in a 32 px tool button.
-//!
-//! A narrow or flat symbol (the paldex book, an eye, a lock) still looks
-//! smaller than a square one with the same long side. Such a symbol is
-//! drawn larger about its centre, until the side of a square of its visible
-//! area is `OPTICAL` of the frame, by at most 15% and with its long side at
-//! most 104% (it may spill 2% past the frame, which keeps its layout size).
-//! The operators keep their size.
+//! Every symbol in a row uses the same frame and visible long edge,
+//! including the SVG fallback. Fit the ink without stretching the drawing,
+//! then centre it on physical pixels. Interactive controls own the frame,
+//! focus and halo, so no state change moves the glyph.
 use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,9 +21,6 @@ macro_rules! icons {
             fn drawing(self) -> &'static [u8] {
                 match self { $(Self::$name => include_bytes!(concat!("glyphs/", $file, ".svg")),)* }
             }
-            fn file(self) -> &'static str {
-                match self { $(Self::$name => $file,)* }
-            }
             /// The game's symbol for the same thing, by its path in
             /// `ui_glyphs::TEXTURES`.
             fn game(self) -> Option<&'static str> {
@@ -45,6 +32,39 @@ macro_rules! icons {
     (@game $g:literal) => { Some($g) };
 }
 icons! {
+    GlobalBox => "global-box",
+    PalBox => "pal-box",
+    Dimension => "dimension",
+    OtherStorage => "other-storage",
+    AllStorage => "all-storage",
+    Language => "language",
+    Gallery => "gallery",
+    WorldMap => "world-map",
+    Pin => "pin",
+    Dock => "dock",
+    NewPal => "new-pal",
+    SelectPage => "select-page",
+    SelectResults => "select-results",
+    Density => "density",
+    Bag => "bag",
+    Technology => "chip",
+    Passive => "passive",
+    Export => "export",
+    Template => "template",
+    Proof => "proof",
+    ShiftArea => "shift-area",
+    Batch => "batch",
+    Random => "shuffle",
+    Changes => "changes",
+    Progress => "progress",
+    Research => "research",
+    Pal => "paw",
+    Version => "version",
+    Build => "building",
+    Recharge => "restock",
+    Boost => "boost",
+    Calculate => "calculate",
+    Tag => "tag",
     LockClosed => "lock" | "Main_Menu/T_Icon_lock",
     Settings => "settings",
     Folder => "folder" | "InGame/T_FolderIcon",
@@ -56,7 +76,6 @@ icons! {
     Download => "download" | "Main_Menu/T_icon_drop",
     List => "list",
     Duplicate => "copy" | "Main_Menu/T_icon_option_copy",
-    Copy => "copy" | "Main_Menu/T_icon_option_copy",
     ArrowLeftArrowRight => "swap",
     Move => "move",
     Grip => "grip",
@@ -73,6 +92,8 @@ icons! {
     Reset => "reset",
     Close => "close",
     Check => "check",
+    TwoPages => "two-pages",
+    SelectMany => "select-many",
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
     ChevronDown => "chevron-down",
@@ -81,6 +102,8 @@ icons! {
     ThemeSystem => "theme-system",
     ThemeDark => "moon",
     Sun => "sun",
+    TimeDay => "daytime" | "Main_Menu/T_icon_timezone_daytime",
+    TimeNight => "nighttime" | "Main_Menu/T_icon_timezone_night",
     InfoCircle => "info",
     Eye => "eye" | "Main_Menu/T_icon_option_visibility_show",
     Hidden => "eye-off" | "Main_Menu/T_icon_option_visibility_hide",
@@ -93,7 +116,7 @@ icons! {
     Maximize => "maximize",
     Minus => "minus",
     ArrowUp => "arrow-up",
-    RankUp => "arrow-up" | "Main_Menu/T_icon_skillstatus_rank_arrow_01",
+    RankUp => "rank-up" | "Main_Menu/T_icon_skillstatus_rank_arrow_01",
     ArrowDown => "arrow-down",
     MapPin => "map-pin",
     Camp => "camp" | "IngameMenu/T_icon_camp",
@@ -104,7 +127,8 @@ icons! {
     Account => "account",
     Star => "star",
     Target => "target",
-    Rename => "edit" | "Main_Menu/T_icon_Guild_Edit",
+    Rename => "rename",
+    Shield => "mode-shield",
     CircleCheckFilled => "circle-check",
     CircleCross => "ban" | "IngameMenu/T_icon_Ban_L",
     Heal => "heal" | "InGame/SkillIcon/T_icon_skill_pal_HPRecovery",
@@ -115,28 +139,28 @@ icons! {
     StatDefense => "shield" | "Main_Menu/T_icon_status_03",
     StatWork => "hammer" | "Main_Menu/T_icon_status_05",
     StatFood => "bread" | "InGame/T_gauge_icon_hunger",
-    WorkRelax => "pulse" | "IngameMenu/T_prt_monitoring_button_0",
-    WorkNormal => "hammer" | "IngameMenu/T_prt_monitoring_button_1",
-    WorkHard => "hammer" | "IngameMenu/T_prt_monitoring_button_2",
-    WorkVeryHard => "bolt" | "IngameMenu/T_prt_monitoring_button_3",
-    CampAlarm => "sword" | "IngameMenu/T_icon_basecamp_info_alarmmode",
-    CampWork => "hammer" | "IngameMenu/T_icon_basecamp_info_workmode",
-    MissionCheck => "circle-check" | "IngameMenu/T_prt_mission_check",
-    GaugeHp => "heart" | "InGame/T_gauge_icon_HP",
+    WorkRelax => "relax" | "IngameMenu/T_prt_monitoring_button_0",
+    WorkNormal => "work-normal" | "IngameMenu/T_prt_monitoring_button_1",
+    WorkHard => "work-hard" | "IngameMenu/T_prt_monitoring_button_2",
+    WorkVeryHard => "overdrive" | "IngameMenu/T_prt_monitoring_button_3",
+    CampAlarm => "alarm" | "IngameMenu/T_icon_basecamp_info_alarmmode_0",
+    CampWork => "camp-work",
+    MissionCheck => "mission-check" | "IngameMenu/T_prt_mission_check",
+    GaugeHp => "hp-plus" | "InGame/T_gauge_icon_HP",
     Weight => "weight" | "Main_Menu/T_icon_weight",
-    RelicCapture => "target" | "IngameMenu/Buildup/T_icon_Buildup_Player_00",
-    RelicHunger => "bread" | "IngameMenu/Buildup/T_icon_Buildup_Player_01",
-    RelicSwim => "pulse" | "IngameMenu/Buildup/T_icon_Buildup_Player_02",
-    RelicFoodKeep => "bread" | "IngameMenu/Buildup/T_icon_Buildup_Player_03",
-    RelicJump => "arrow-up" | "IngameMenu/Buildup/T_icon_Buildup_Player_04",
-    RelicGlide => "move" | "IngameMenu/Buildup/T_icon_Buildup_Player_05",
-    RelicClimb => "arrow-up" | "IngameMenu/Buildup/T_icon_Buildup_Player_06",
-    RelicResist => "shield" | "IngameMenu/Buildup/T_icon_Buildup_Player_07",
-    RelicStamina => "pulse" | "IngameMenu/Buildup/T_icon_Buildup_Player_08",
-    RelicHoming => "target" | "IngameMenu/Buildup/T_icon_Buildup_Player_09",
-    RelicExp => "star" | "IngameMenu/Buildup/T_icon_Buildup_Player_10",
-    RelicRainbow => "star" | "IngameMenu/Buildup/T_icon_Buildup_Player_11",
-    RelicMove => "bolt" | "IngameMenu/Buildup/T_icon_Buildup_Player_12",
+    RelicCapture => "capture" | "IngameMenu/Buildup/T_icon_Buildup_Player_00",
+    RelicHunger => "hunger" | "IngameMenu/Buildup/T_icon_Buildup_Player_01",
+    RelicSwim => "swim" | "IngameMenu/Buildup/T_icon_Buildup_Player_02",
+    RelicFoodKeep => "food-keep" | "IngameMenu/Buildup/T_icon_Buildup_Player_03",
+    RelicJump => "jump" | "IngameMenu/Buildup/T_icon_Buildup_Player_04",
+    RelicGlide => "glide" | "IngameMenu/Buildup/T_icon_Buildup_Player_05",
+    RelicClimb => "climb" | "IngameMenu/Buildup/T_icon_Buildup_Player_06",
+    RelicResist => "resist" | "IngameMenu/Buildup/T_icon_Buildup_Player_07",
+    RelicStamina => "stamina" | "IngameMenu/Buildup/T_icon_Buildup_Player_08",
+    RelicHoming => "homing" | "IngameMenu/Buildup/T_icon_Buildup_Player_09",
+    RelicExp => "exp" | "IngameMenu/Buildup/T_icon_Buildup_Player_10",
+    RelicRainbow => "rainbow" | "IngameMenu/Buildup/T_icon_Buildup_Player_11",
+    RelicMove => "speed" | "IngameMenu/Buildup/T_icon_Buildup_Player_12",
 }
 
 /// The statue skills' symbols, in the game's order of the kinds (the
@@ -158,107 +182,124 @@ pub(crate) const RELIC_ICONS: [Icon; 13] = [
     Icon::RelicMove,
 ];
 
-/// A game symbol's mask, and the same painted at one side and ink.
-type Painted = HashMap<(&'static str, u32, u32), Arc<RenderImage>>;
+type Painted = HashMap<(Icon, u32, u32), Arc<RenderImage>>;
 
 thread_local! {
-    static MASKS: RefCell<HashMap<&'static str, Arc<image::RgbaImage>>> = Default::default();
+    static MASKS: RefCell<HashMap<Icon, Arc<image::RgbaImage>>> = Default::default();
     static PAINTED: RefCell<Painted> = Default::default();
-    /// Each game symbol's optical enlargement; see `optical`.
-    static OPTICAL_GAME: RefCell<HashMap<&'static str, f32>> = Default::default();
 }
 
-/// The side of a square of a symbol's visible area, as a share of its
-/// frame, that the square symbols have (their long side, 92%, by 86-92%).
-const OPTICAL: f32 = 0.86;
-
-/// How much larger to draw a symbol whose visible part is `w` by `h` of
-/// its frame. See the module comment.
-fn enlarge(w: f32, h: f32) -> f32 {
-    let area = (w * h).sqrt();
-    if area <= 0. {
-        return 1.;
-    }
-    (OPTICAL / area).min(1.15).min(1.04 / w.max(h)).max(1.)
-}
-
-/// The visible part of each of the editor's own drawings that is narrower
-/// or flatter than its square, as a share of its frame: width, height.
-/// Measured from glyphs/ with the drawings as they ship; the rest fill
-/// their squares to 86% or more and are drawn as they are.
-fn drawing_extent(file: &str) -> Option<(f32, f32)> {
-    Some(match file {
-        "pulse" => (0.92, 0.57),
-        "eye" => (0.92, 0.66),
-        "bolt" | "clipboard" | "camp" => (0.68, 0.92),
-        "file" => (0.69, 0.92),
-        "hammer" => (0.70, 0.92),
-        "lock" => (0.71, 0.92),
-        "map-pin" => (0.72, 0.92),
-        "egg" => (0.73, 0.92),
-        "list" => (0.92, 0.73),
-        "folder" => (0.92, 0.74),
-        "crown" => (0.92, 0.76),
-        "archive" => (0.92, 0.78),
-        _ => return None,
-    })
-}
-
-/// A mask's visible part (alpha over 48) as a share of its square.
-fn mask_extent(mask: &image::RgbaImage) -> (f32, f32) {
+fn ink_bounds(mask: &image::RgbaImage, threshold: u8) -> Option<[u32; 4]> {
     let (w, h) = mask.dimensions();
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
     for (x, y, p) in mask.enumerate_pixels() {
-        if p[3] > 48 {
+        if p[3] > threshold {
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
         }
     }
-    if x1 <= x0 || y1 <= y0 {
-        return (1., 1.);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+// Downsampling can lose the faint edge of an asymmetric game glyph.
+// Centre the visible pixels once at cache creation, never during layout.
+fn center_ink(mask: &mut image::RgbaImage) {
+    let Some([x0, y0, x1, y1]) = ink_bounds(mask, 95) else {
+        return;
+    };
+    let dx = (i64::from(mask.width()) - i64::from(x0 + x1)) / 2;
+    let dy = (i64::from(mask.height()) - i64::from(y0 + y1)) / 2;
+    if dx != 0 || dy != 0 {
+        let mut aligned = image::RgbaImage::new(mask.width(), mask.height());
+        image::imageops::replace(&mut aligned, mask, dx, dy);
+        *mask = aligned;
     }
-    let side = w.max(h) as f32;
-    ((x1 - x0) as f32 / side, (y1 - y0) as f32 / side)
 }
 
 /// Use the symbols of `game` (or only the editor's drawings without one).
 pub(crate) fn install(game: Option<&Game>) {
-    let masks: HashMap<&'static str, Arc<image::RgbaImage>> = game
-        .map(|g| {
-            g.assets
-                .glyphs()
-                .iter()
-                .map(|(&k, v)| (k, Arc::new(v.clone())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut masks = HashMap::new();
+    if let Some(game) = game {
+        let glyphs = game.assets.glyphs();
+        for &icon in Icon::ALL {
+            if let Some(mask) = icon.game().and_then(|p| glyphs.get(p)).and_then(trim_ink) {
+                masks.insert(icon, Arc::new(mask));
+            }
+        }
+    }
     debug_assert!(
         Icon::ALL
             .iter()
             .filter_map(|i| i.game())
             .all(|p| { pal_edit::assets::ui_glyphs::TEXTURES.contains(&p) })
     );
-    OPTICAL_GAME.with(|o| {
-        *o.borrow_mut() = masks
-            .iter()
-            .map(|(&k, v)| {
-                let (w, h) = mask_extent(v);
-                (k, enlarge(w, h))
-            })
-            .collect()
-    });
     MASKS.with(|m| *m.borrow_mut() = masks);
     PAINTED.with(|m| m.borrow_mut().clear());
 }
 
-fn painted(path: &'static str, size: f32, color: u32) -> Option<Arc<RenderImage>> {
+/// Trim once, before downsampling. Thin tips and strokes keep their aspect ratio.
+fn trim_ink(mask: &image::RgbaImage) -> Option<image::RgbaImage> {
+    let [x0, y0, x1, y1] = ink_bounds(mask, 48)?;
+    Some(image::imageops::crop_imm(mask, x0, y0, x1 - x0, y1 - y0).to_image())
+}
+
+fn mask_for(icon: Icon) -> Option<Arc<image::RgbaImage>> {
+    MASKS.with_borrow_mut(|m| {
+        if let Some(mask) = m.get(&icon) {
+            return Some(mask.clone());
+        }
+        let svg = std::str::from_utf8(icon.drawing()).ok()?;
+        let mask = Arc::new(trim_ink(&super::splash::raster(svg, 128)?)?);
+        m.insert(icon, mask.clone());
+        Some(mask)
+    })
+}
+
+fn fit_ink(mask: &image::RgbaImage, side: u32) -> image::RgbaImage {
+    // One physical pixel of padding at 1× for 12–20 px icons. Equal
+    // insets also keep an odd-sized frame aligned at fractional scaling.
+    let inset = (side as f32 * 0.05).round() as u32;
+    let target = side - 2 * inset;
+    // A spike or a single thin stroke can disappear after resampling.
+    // Recover that edge within the frame, without changing the aspect ratio.
+    let mut glyph = pal_edit::assets::icon_art::fit(mask, target);
+    let extent = |glyph: &image::RgbaImage| {
+        ink_bounds(glyph, 95).map_or(0, |[l, t, r, b]| (r - l).max(b - t))
+    };
+    let mut length = extent(&glyph);
+    for n in target + 1..=side {
+        if length >= target {
+            break;
+        }
+        let candidate = pal_edit::assets::icon_art::fit(mask, n);
+        let actual = extent(&candidate);
+        if actual.abs_diff(target) < length.abs_diff(target) {
+            glyph = candidate;
+            length = actual;
+        }
+        if actual >= target {
+            break;
+        }
+    }
+    let mut small = image::RgbaImage::new(side, side);
+    image::imageops::replace(
+        &mut small,
+        &glyph,
+        ((side - glyph.width()) / 2).into(),
+        ((side - glyph.height()) / 2).into(),
+    );
+    center_ink(&mut small);
+    small
+}
+
+fn painted(icon: Icon, size: f32, color: u32) -> Option<Arc<RenderImage>> {
     let scale = FIT_SCALE.with(std::cell::Cell::get);
     let side = ((size * scale).round() as u32).clamp(1, 256);
-    let key = (path, color, side);
-    if let Some(image) = PAINTED.with(|m| m.borrow().get(&key).cloned()) {
+    let key = (icon, color, side);
+    if let Some(image) = PAINTED.with_borrow(|m| m.get(&key).cloned()) {
         return Some(image);
     }
-    let mask = MASKS.with(|m| m.borrow().get(path).cloned())?;
-    let mut small = pal_edit::assets::icon_art::fit(&mask, side);
+    let mask = mask_for(icon)?;
+    let mut small = fit_ink(&mask, side);
     // The renderer takes BGRA.
     let [r, g, b] = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
     for p in small.pixels_mut() {
@@ -276,65 +317,47 @@ fn painted(path: &'static str, size: f32, color: u32) -> Option<Arc<RenderImage>
 }
 
 impl Icon {
-    /// The line operators, which keep the 80% of the module comment.
-    fn operator(self) -> bool {
-        use Icon::*;
-        matches!(
-            self,
-            Close
-                | Check
-                | Minus
-                | Grip
-                | ChevronLeft
-                | ChevronRight
-                | ChevronDown
-                | ChevronUp
-                | ArrowLeft
-                | ArrowUp
-                | ArrowDown
-        )
-    }
+    const SMALL: f32 = 12.;
+    const INLINE: f32 = 16.;
+    const ACTION: f32 = 18.;
+    pub(super) const TOOL: f32 = 20.;
 
-    /// How much larger than its frame this symbol is drawn, by whichever
-    /// drawing is in use. See the module comment.
-    fn optical(self, game: Option<&'static str>) -> f32 {
-        if self.operator() {
-            return 1.;
-        }
-        match game {
-            Some(path) => OPTICAL_GAME.with(|o| o.borrow().get(path).copied()),
-            None => drawing_extent(self.file()).map(|(w, h)| enlarge(w, h)),
-        }
-        .unwrap_or(1.)
-    }
-
-    /// The symbol `size` logical pixels square in `color`.
     pub(crate) fn view(self, size: f32, color: u32) -> Div {
+        let size = if size < 14. {
+            Self::SMALL
+        } else if size < 17. {
+            Self::INLINE
+        } else if size < 19. {
+            Self::ACTION
+        } else {
+            Self::TOOL
+        };
         let frame = div().flex_none().size(px(size));
-        let game = self
-            .game()
-            .filter(|p| MASKS.with(|m| m.borrow().contains_key(p)));
-        let k = self.optical(game);
-        let drawn = size * k;
-        let content = match game.and_then(|p| painted(p, drawn, color)) {
-            Some(image) => img(image).size(px(drawn)).into_any_element(),
+        let scale = FIT_SCALE.with(std::cell::Cell::get).max(1.);
+        let content = match painted(self, size, color) {
+            Some(image) => img(image).size(px(size)).into_any_element(),
             None => svg()
                 .data(self.drawing())
-                .size(px(drawn))
+                .size(px(size))
                 .text_color(rgb(color))
                 .into_any_element(),
         };
-        if k == 1. {
+        // The crescent's ink is concentrated below and left of its
+        // geometric centre. Keep the hit box and its halo on the grid.
+        let optical = if self == Self::ThemeDark {
+            (size * scale / 16.).round() / scale
+        } else {
+            0.
+        };
+        if optical == 0. {
             return frame.child(content);
         }
-        // Centred on the frame, spilling evenly past it.
-        let inset = (size - drawn) / 2.;
         frame.relative().child(
             div()
                 .absolute()
-                .top(px(inset))
-                .left(px(inset))
-                .size(px(drawn))
+                .top(px(-optical))
+                .left(px(optical))
+                .size(px(size))
                 .child(content),
         )
     }
@@ -393,23 +416,46 @@ fn tip_parts(label: &str) -> TipParts {
     }
 }
 
-struct Tip(Palette, SharedString, std::time::Instant);
+enum TipContent {
+    Label(Palette, SharedString),
+    Notice(WeakEntity<Editor>),
+}
+
+struct Tip(TipContent, std::time::Instant);
+
 impl Render for Tip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = self.0;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A hoverable tooltip stays alive briefly after the pointer leaves.
+        // Keep a live status message in sync even across consecutive jobs.
+        let (t, label) = match &self.0 {
+            TipContent::Label(t, label) => (*t, label.clone()),
+            TipContent::Notice(editor) => {
+                let Some(editor) = editor.upgrade() else {
+                    return div();
+                };
+                let e = editor.read(cx);
+                if e.notice.is_empty() {
+                    return div();
+                }
+                (e.colors, tr(e.notice.clone()))
+            }
+        };
         let dim = glass::dim(t);
-        let parts = tip_parts(&self.1);
+        let parts = tip_parts(&label);
+        const WIDTH: f32 = 320.;
         let mut body = col()
             .font(sans())
-            .max_w(px(320.))
+            .max_w(px(WIDTH))
             .gap_1()
             .py(px(10.))
             .px_3();
         let headed = parts.title.is_some() || parts.keys.is_some();
         if headed {
-            let mut head = row().gap_2().min_w_0();
+            // Even a short title can exceed the card in a wide script. Let
+            // GPUI wrap the measured text and move the keycap as a unit.
+            let mut head = row().flex_wrap().gap_x_2().gap_y_1().min_w_0();
             if let Some(title) = parts.title {
-                head = head.child(bold(title, 13., t.fg).min_w_0());
+                head = head.child(bold(title, 13., t.fg).min_w_0().whitespace_normal());
             }
             if let Some(keys) = parts.keys {
                 head = head.child(
@@ -419,7 +465,8 @@ impl Render for Tip {
                         .rounded(px(4.))
                         .border_1()
                         .border_color(rgb(t.line))
-                        .child(mono(keys, 11., dim)),
+                        .max_w(px(WIDTH - 24.))
+                        .child(mono(keys, 11., dim).min_w_0().whitespace_normal()),
                 );
             }
             body = body.child(head);
@@ -427,27 +474,52 @@ impl Render for Tip {
         if let Some(detail) = parts.detail {
             body = body.child(
                 note(detail, if headed { dim } else { t.fg })
-                    .text_size(px(12.))
+                    .text_size(font_px(12.))
                     .line_height(px(18.)),
             );
         }
-        glass::card(t, None, self.2, window, body)
+        if matches!(self.0, TipContent::Notice(_)) {
+            body = glass::scrollable(body, window);
+        }
+        glass::card(t, None, self.1, window, body)
     }
 }
 pub(super) trait Hint {
     fn hint(self, theme: Palette, label: impl Into<SharedString>) -> Self;
+    fn notice_hint(self, cx: &Context<Editor>) -> Self;
 }
+
 impl Hint for Stateful<Div> {
     /// A tooltip that also names the element for screen readers. Set a
     /// fuller `aria_label` after this call when the tip is only a summary.
     fn hint(self, theme: Palette, label: impl Into<SharedString>) -> Self {
-        let label = crate::ui::tr(label);
-        self.aria_label(tr(label.clone()))
+        let label = tr(label);
+        self.aria_label(label.clone())
             .tooltip(move |_, cx| {
-                let born = std::time::Instant::now();
-                cx.new(|_| Tip(theme, label.clone(), born)).into()
+                cx.new(|_| {
+                    Tip(
+                        TipContent::Label(theme, label.clone()),
+                        std::time::Instant::now(),
+                    )
+                })
+                .into()
             })
             .tooltip_show_delay(std::time::Duration::from_millis(310))
+    }
+
+    /// Notices can include multiple errors and unbroken file paths.
+    fn notice_hint(self, cx: &Context<Editor>) -> Self {
+        let editor = cx.weak_entity();
+        self.hoverable_tooltip(move |_, cx| {
+            cx.new(|_| {
+                Tip(
+                    TipContent::Notice(editor.clone()),
+                    std::time::Instant::now(),
+                )
+            })
+            .into()
+        })
+        .tooltip_show_delay(std::time::Duration::from_millis(310))
     }
 }
 
@@ -498,7 +570,7 @@ impl RenderOnce for Disclosure {
             .when(open, |d| {
                 d.child(
                     note(self.body, t.dim)
-                        .text_size(px(12.))
+                        .text_size(font_px(12.))
                         .line_height(px(19.)),
                 )
             })
@@ -543,9 +615,37 @@ impl Palette {
                     self.soft
                 }))
             })
-            .child(icon.view(20., color))
+            .group("tool-button")
+            .child(
+                icon.view(Icon::TOOL, color)
+                    .rounded_full()
+                    .when(color != self.gold, |d| {
+                        let light = (self.surface > 0x808080) != (color == self.surface);
+                        d.group_hover("tool-button", move |s| {
+                            s.shadow(lighting::mono_halo(light, 0.14))
+                        })
+                    }),
+            )
             .aria_label(tr(label.clone()))
             .hint(self, label)
+    }
+
+    /// Persistent toolbar choices use the same selected ink, background,
+    /// hover treatment and accessibility state in both themes.
+    #[track_caller]
+    pub(super) fn toggle_tool(
+        self,
+        id: impl Into<ElementId>,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        selected: bool,
+        cx: &mut Context<Editor>,
+        f: impl Fn(&mut Editor, &mut Context<Editor>) + 'static,
+    ) -> Stateful<Div> {
+        let ink = if selected { self.surface } else { self.fg };
+        self.tool(id, icon, label, ink, cx, f)
+            .when(selected, |d| d.bg(rgb(self.fg)))
+            .aria_selected(selected)
     }
 
     /// A button with its symbol and its name in words, `ink` for both.
@@ -563,8 +663,10 @@ impl Palette {
     ) -> Stateful<Div> {
         let label: SharedString = words.0.into();
         let hint: SharedString = words.1.into();
-        let speech = if hint.is_empty() || hint == label {
+        let speech = if hint.is_empty() {
             label.clone()
+        } else if hint.starts_with(label.as_ref()) {
+            hint.clone()
         } else {
             format!("{label}　{hint}").into()
         };
@@ -622,5 +724,95 @@ impl Palette {
             .ml(px(left))
             .mr(px(right))
             .bg(rgb(self.border))
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::{center_ink, ink_bounds};
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn distinct_icons_have_distinct_sources_and_silhouettes() {
+        use super::{Icon, fit_ink, mask_for};
+        use std::collections::HashMap;
+        let mut game = HashMap::new();
+        let mut silhouettes = HashMap::new();
+        for &icon in Icon::ALL {
+            if let Some(key) = icon.game() {
+                assert_eq!(
+                    game.insert(key, icon),
+                    None,
+                    "shared game texture: {icon:?}"
+                );
+            }
+            let mask = mask_for(icon).unwrap();
+            for size in [12, 16, 18, 20] {
+                let pixels = fit_ink(&mask, size);
+                let alpha: Vec<_> = pixels.pixels().map(|p| p[3] >= 95).collect();
+                assert_eq!(
+                    silhouettes.insert((size, alpha), icon),
+                    None,
+                    "shared silhouette: {icon:?} at {size}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_frames_share_visible_size_and_centre() {
+        use super::{Icon, fit_ink, mask_for};
+        for &icon in Icon::ALL {
+            let mask = mask_for(icon).unwrap_or_else(|| panic!("missing ink for {icon:?}"));
+            for side in [12, 15, 16, 18, 20, 24, 25, 30, 32, 40] {
+                let glyph = fit_ink(&mask, side);
+                let [x, y, right, bottom] = ink_bounds(&glyph, 95).unwrap();
+                let expected = side - 2 * (side as f32 * 0.05).round() as u32;
+                let long = (right - x).max(bottom - y);
+                assert!(
+                    long.abs_diff(expected) <= 1,
+                    "{icon:?} {side}: expected {expected}, got {long}"
+                );
+                assert!(
+                    (x + right).abs_diff(side) <= 1 && (y + bottom).abs_diff(side) <= 1,
+                    "{icon:?} {side}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mode_icons_have_equal_height() {
+        use super::{Icon, fit_ink, mask_for};
+        for icon in [Icon::LightningBolt, Icon::Shield] {
+            let glyph = fit_ink(&mask_for(icon).unwrap(), 16);
+            let [_, top, _, bottom] = ink_bounds(&glyph, 95).unwrap();
+            assert_eq!(bottom - top, 14);
+        }
+    }
+
+    #[test]
+    fn uneven_margins_center_without_cropping_ink() {
+        let mut mask = RgbaImage::new(16, 16);
+        for y in 1..13 {
+            for x in 4..16 {
+                mask.put_pixel(x, y, Rgba([255; 4]));
+            }
+        }
+        center_ink(&mut mask);
+        assert_eq!(ink_bounds(&mask, 95), Some([2, 2, 14, 14]));
+        let aligned = mask.clone();
+        center_ink(&mut mask);
+        assert_eq!(mask, aligned);
+    }
+
+    #[test]
+    fn transparent_and_half_pixel_margins_stay_put() {
+        let mut mask = RgbaImage::new(16, 16);
+        center_ink(&mut mask);
+        assert!(ink_bounds(&mask, 95).is_none());
+        mask.put_pixel(8, 7, Rgba([255; 4]));
+        center_ink(&mut mask);
+        assert_eq!(ink_bounds(&mask, 95), Some([8, 7, 9, 8]));
     }
 }

@@ -24,7 +24,7 @@ fn weights(s: &GameSettings, field: &str, default: &[f64]) -> Vec<f64> {
 }
 
 fn pct(p: f64) -> String {
-    format!("{}%", fmt_num((p * 1000.).round() / 10.))
+    super::percent(p * 100.)
 }
 
 fn entry(id: &str, name: &str, subtitle: &str, icon: Icon, sections: Vec<Section>) -> Entry {
@@ -32,6 +32,12 @@ fn entry(id: &str, name: &str, subtitle: &str, icon: Icon, sections: Vec<Section
     for s in &sections {
         search.push(' ');
         search.push_str(&s.title);
+        for line in &s.lines {
+            search.push(' ');
+            search.push_str(&line.label);
+            search.push(' ');
+            search.push_str(&line.value);
+        }
     }
     Entry {
         id: id.to_owned(),
@@ -47,17 +53,7 @@ fn entry(id: &str, name: &str, subtitle: &str, icon: Icon, sections: Vec<Section
 /// A name for a character row: a Pal's name, else the human's own name
 /// from the human table.
 fn who(cx: &Ctx, id: &str) -> String {
-    cx.x.pal(id)
-        .or_else(|| {
-            cx.rows("DT_PalHumanParameter")
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(id))
-                .and_then(|(_, r)| text(r, "OverrideNameTextID"))
-                .and_then(|k| cx.x.get(k))
-                .map(|s| cx.x.rich(s))
-        })
-        .or_else(|| cx.x.get(&format!("NAME_{id}")).map(|s| cx.x.rich(s)))
-        .unwrap_or_else(|| cx.pal_label(id))
+    cx.pal_label(id)
 }
 
 /// "DefeatGrassBoss" and the like as a sentence.
@@ -69,26 +65,39 @@ fn condition(cx: &Ctx, c: &str) -> String {
         Some(b) => (b, "（ハード）"),
         None => (rest, ""),
     };
-    format!("{}{hard}を倒す", super::tower_boss(&cx.x, boss))
+    crate::i18n::format(
+        "{0}{1}を倒す",
+        &[&super::tower_boss(&cx.x, boss), &crate::i18n::text(hard)],
+    )
+}
+
+// Translate fields while their boundaries are still known. Otherwise
+// an adjacent value (e.g. a percentage) becomes part of the lookup key.
+fn point_text(p: &Point) -> String {
+    if !crate::i18n::active() {
+        return format!("{}{}", p.lead, p.strong);
+    }
+    [&p.lead, &p.strong]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::i18n::text(s))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A line of points: its text for speech and search, the points drawn.
 fn points(label: &str, list: Vec<Point>) -> Line {
     let said = list
         .iter()
-        .map(|p| format!("{}{}", p.lead, p.strong))
+        .map(point_text)
         .collect::<Vec<_>>()
-        .join("。");
+        .join(if crate::i18n::active() { " · " } else { "。" });
     line(label, said).with(Visual::Points(list))
 }
 
 /// A line of effect chips, spoken as one list.
 fn effects(label: &str, list: Vec<Point>) -> Line {
-    let said = list
-        .iter()
-        .map(|p| format!("{}{}", p.lead, p.strong))
-        .collect::<Vec<_>>()
-        .join("・");
+    let said = list.iter().map(point_text).collect::<Vec<_>>().join("・");
     line(label, said).with(Visual::Effects(list))
 }
 
@@ -96,7 +105,7 @@ fn effects(label: &str, list: Vec<Point>) -> Line {
 fn formula(label: &str, terms: Vec<(&'static str, Point)>) -> Line {
     let said = terms
         .iter()
-        .map(|(op, p)| format!("{op} {}{}", p.lead, p.strong))
+        .map(|(op, p)| format!("{op} {}", point_text(p)))
         .collect::<Vec<_>>()
         .join(" ");
     line(label, said.trim().to_owned()).with(Visual::Formula(terms))
@@ -104,11 +113,7 @@ fn formula(label: &str, terms: Vec<(&'static str, Point)>) -> Line {
 
 /// Entries with what they do as chips.
 fn card(label: &str, tiles: Vec<Tile>, list: Vec<Point>) -> Line {
-    let said = list
-        .iter()
-        .map(|p| format!("{}{}", p.lead, p.strong))
-        .collect::<Vec<_>>()
-        .join("・");
+    let said = list.iter().map(point_text).collect::<Vec<_>>().join("・");
     line(label, said).with(Visual::Card {
         tiles,
         points: list,
@@ -133,7 +138,7 @@ fn split(label: &str, l: &[f64], from: usize, things: bool) -> Line {
         .collect();
     let said = parts
         .iter()
-        .map(|(name, p)| format!("{name} {}", pct(*p)))
+        .map(|(name, p)| format!("{} {}", crate::i18n::text(name), pct(*p)))
         .collect::<Vec<_>>()
         .join("・");
     line(label, said).with(Visual::Split(parts))
@@ -159,7 +164,6 @@ fn pal_tile(cx: &Ctx, id: &str, badge: Option<String>, rate: Option<f64>) -> Til
     t
 }
 
-/// Every topic page, and the fishing lines each Pal's own page gets.
 /// Lines for Pal pages: lowercase Pal ID to (section title, line).
 pub(super) type PalLines = HashMap<String, Vec<(&'static str, Line)>>;
 
@@ -213,7 +217,14 @@ pub fn capture_chance(d: f64, hp: f64) -> (f64, f64) {
     } else {
         256. * a.powi(9)
     };
-    let p = p.clamp(0., 1.);
+    adjusted_chance(p, &[], 1., 1.)
+}
+
+// CalcCaptureRate applies the summed status and trap bonus to P before
+// species and world multipliers. Only the combined result is clamped.
+fn adjusted_chance(p: f64, bonuses: &[f32], species: f64, world: f64) -> (f64, f64) {
+    let factor = bonuses.iter().copied().sum::<f32>() + 1.;
+    let p = (p * f64::from(factor) * species * world).clamp(0., 1.);
     (p.powf(1. / 3.), p.powf(1.25 / 3.))
 }
 
@@ -265,7 +276,7 @@ fn capture(cx: &Ctx, s: &GameSettings) -> Entry {
                 point(Cue::Info, "A が 0.5 未満なら", "256 × A の 9 乗"),
                 point(
                     Cue::Boost,
-                    "さらに掛ける",
+                    "補正を反映",
                     "状態異常・種族・ワールド設定の補正",
                 ),
             ],
@@ -379,25 +390,50 @@ fn capture(cx: &Ctx, s: &GameSettings) -> Entry {
         ],
     ));
     let mut status = vec![];
+    let mut example = BTreeMap::new();
     for (k, v) in s.list("CaptureRateAddByStatusMap") {
-        let name = match k.as_str() {
-            "Poison" => "毒",
-            "Burn" => "火傷",
-            "Wetness" => "水濡れ",
-            "Freeze" => "凍結",
-            "Electrical" => "感電",
-            "Muddy" => "泥まみれ",
-            "IvyCling" => "ツタ",
-            "Darkness" => "暗闇",
-            _ => continue,
-        };
+        if k.ends_with("_MAX") {
+            continue;
+        }
+        let name = super::status_name(k);
+        if k == "Poison" || k == "Sleep" {
+            example.insert(k.as_str(), *v as f32);
+        }
         status.push(point(Cue::Boost, name, format!("+{}", fmt_num(*v))).up());
     }
-    let status = if status.is_empty() {
+    if let Some(bonus) = s.get("CaptureRateAdd_ByLegHold") {
+        status.push(
+            point(
+                Cue::Boost,
+                cx.build_name("Trap_LegHold"),
+                format!("+{}", fmt_num(bonus)),
+            )
+            .up(),
+        );
+    }
+    let mut status = if status.is_empty() {
         vec![]
     } else {
-        vec![effects("捕獲率に足す（推定）", status)]
+        vec![effects("P × (1 + Σ)", status)]
     };
+    if let (Some(poison), Some(sleep)) = (example.get("Poison"), example.get("Sleep")) {
+        let (chance, shown) = adjusted_chance(0.5, &[*poison, *sleep], 1., 1.);
+        status.push(line(
+            format!(
+                "{} + {}",
+                crate::i18n::text("毒"),
+                crate::i18n::text("睡眠")
+            ),
+            format!(
+                "P = 0.5 × (1 + {} + {})   →   {}   ({} {})",
+                fmt_num(f64::from(*poison)),
+                fmt_num(f64::from(*sleep)),
+                super::percent(chance * 100.),
+                crate::i18n::text("照準に出る確率"),
+                super::percent(shown * 100.)
+            ),
+        ));
+    }
     let sections = [
         section("捕獲の計算", rule),
         section("スフィアの捕獲レベル", spheres),
@@ -440,14 +476,31 @@ fn inherit(cx: &Ctx, s: &GameSettings) -> Entry {
             vec![
                 point(Cue::Parents, "能力ごとに", "父か母を半々で選ぶ"),
                 point(Cue::Random, "受け継がない能力は", "0〜100 の乱数"),
-                point(Cue::Hp, "2 つ受け継ぐときは", "HP を必ず含む"),
+                point(
+                    Cue::Hp,
+                    "2 つの抽選では",
+                    "HP を必ず含み、1/3 の確率で 3 つとも受け継ぐ",
+                ),
             ],
         ),
     ];
-    let inherit = weights(s, "Combi_PassiveInheritNum", &[4., 3., 2., 1.]);
-    let add = weights(s, "Combi_PassiveRandomAddNum", &[4., 3., 2., 1.]);
+    let draw = |label, field, from| {
+        let values = weights(s, field, &[]);
+        if crate::gate::odds::valid_weights(&values) {
+            split(label, &values, from, true)
+        } else {
+            points(
+                label,
+                vec![point(
+                    Cue::Info,
+                    "算出不能",
+                    "配合の抽選設定を確認できません",
+                )],
+            )
+        }
+    };
     let passives = vec![
-        split("受け継ぐ数", &inherit, 1, true),
+        draw("受け継ぐ数", "Combi_PassiveInheritNum", 1),
         points(
             "選び方",
             vec![
@@ -455,7 +508,7 @@ fn inherit(cx: &Ctx, s: &GameSettings) -> Entry {
                 point(Cue::Info, "合わせた数が少なければ", "すべて受け継ぐ"),
             ],
         ),
-        split("ランダムに足す数", &add, 0, true),
+        draw("ランダムに足す数", "Combi_PassiveRandomAddNum", 0),
         points(
             "足し方",
             vec![
@@ -580,11 +633,11 @@ fn inherit(cx: &Ctx, s: &GameSettings) -> Entry {
         section(
             "そのほか",
             vec![points(
-                "ボス個体",
+                "アルファパル",
                 vec![point(
                     Cue::Alpha,
                     "通常の配合でも",
-                    format!("{} でボス個体になる", pct(boss)),
+                    format!("{} でアルファパルになる", pct(boss)),
                 )],
             )],
         ),
@@ -650,10 +703,26 @@ fn egg_lines(cx: &Ctx, s: &GameSettings) -> Vec<(String, Line)> {
             continue;
         }
         let rarity = num(r, "Rarity");
-        let Some((_, scale, div)) = ranks.values().find(|(top, _, _)| rarity <= *top) else {
+        let Some((step, (_, scale, div))) = ranks
+            .values()
+            .enumerate()
+            .find(|(_, (top, _, _))| rarity <= *top)
+        else {
             continue;
         };
         let work = hours * 3600. / div.max(1e-9);
+        // The egg it hatches from: its first element's, in the size step
+        // of its rarity, drawn at the game's scale for that step.
+        let element = text(r, "ElementType1").map_or("Normal", super::bare);
+        let egg = format!("PalEgg_{element}_{:02}", step + 1);
+        let picture = cx.x.item(&egg).map(|name| {
+            let caption = format!("×{}", fmt_num(*scale));
+            line("タマゴ", format!("{name}　{caption}")).with(Visual::Sizes(vec![(
+                tile(Cat::Item, &egg, name, None),
+                *scale as f32,
+                caption,
+            )]))
+        });
         out.push((
             low(k),
             effects(
@@ -669,6 +738,9 @@ fn egg_lines(cx: &Ctx, s: &GameSettings) -> Vec<(String, Line)> {
                 ],
             ),
         ));
+        if let Some(l) = picture {
+            out.push((low(k), l));
+        }
     }
     out
 }
@@ -763,7 +835,7 @@ fn hatch(cx: &Ctx, s: &GameSettings) -> Entry {
             ("", point(Cue::Work, "", "作業量")),
             ("÷", point(Cue::Work, "孵化器の", "作業")),
             ("÷", point(Cue::Info, "温度の", "倍率")),
-            ("÷", point(Cue::Boost, "1 ＋", "パッシブと研究の加算")),
+            ("÷", point(Cue::Boost, "（1 ＋", "パッシブと研究の加算）")),
             ("÷", point(Cue::Work, "作業速度の", "倍率")),
             ("＝", point(Cue::Time, "", "秒数")),
         ],
@@ -805,7 +877,7 @@ fn hatch(cx: &Ctx, s: &GameSettings) -> Entry {
     temps.push(effects(
         "孵化を速める",
         vec![
-            point(Cue::Passive, "子守好き", "+30%").up(),
+            point(Cue::Passive, "ベビーシッター", "+30%").up(),
             point(Cue::Skill, "一部のパートナースキル", "+20〜40%").up(),
             point(Cue::Info, "研究", "最大 +60%").up(),
         ],
@@ -881,13 +953,49 @@ fn hatch(cx: &Ctx, s: &GameSettings) -> Entry {
 /// time of day and difficulty.
 type Bite = (String, String, f64, f64, f64, Option<String>, f64);
 
+// The draw uses a 15-bit sample and selects the first cumulative
+// weight >= sample. Keep the table order until after the draw. Count
+// samples rather than rounding ideal shares separately for each row.
+fn fishing_draw(rows: &[Bite], time: &str) -> Vec<(usize, f64)> {
+    let mut total = 0f32;
+    let mut cutoffs = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let weight = row.2 as f32;
+        if row.5.as_deref().is_some_and(|t| t != time) || !weight.is_finite() || weight <= 0. {
+            continue;
+        }
+        total += weight;
+        cutoffs.push((i, total));
+    }
+    let mut first = 0;
+    const SAMPLES: usize = 1 << 15;
+    const SCALE: f32 = 1. / (SAMPLES - 1) as f32;
+    cutoffs
+        .into_iter()
+        .map(|(i, cutoff)| {
+            let (mut lo, mut hi) = (first, SAMPLES);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if (mid as f32 * SCALE) * total <= cutoff {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let probability = (lo - first) as f64 * 100. / SAMPLES as f64;
+            first = lo;
+            (i, probability)
+        })
+        .collect()
+}
+
 fn fishing(cx: &Ctx) -> (Entry, HashMap<String, Vec<Line>>) {
     let shadows: HashMap<String, (String, String)> = cx
         .rows("DT_PalFishShadowDataTable")
         .iter()
         .filter_map(|(k, r)| {
             let kind = if k.ends_with("_Boss") {
-                "ボス個体"
+                "アルファパル"
             } else if k.ends_with("_Nushi") {
                 "ぬし"
             } else {
@@ -901,15 +1009,17 @@ fn fishing(cx: &Ctx) -> (Entry, HashMap<String, Vec<Line>>) {
         let (Some(spot), Some(sh)) = (text(r, "LotteryName"), text(r, "FishShadowId")) else {
             continue;
         };
-        if spot.contains("Test") {
+        if !(spot.starts_with("FishingSpot_") || spot.starts_with("FisihingSpot_")) {
             continue;
         }
-        let Some((pal, kind)) = shadows.get(&low(sh)) else {
-            continue;
-        };
+        // An unresolved shadow still takes part in the draw.
+        let (pal, kind) = shadows
+            .get(&low(sh))
+            .cloned()
+            .unwrap_or_else(|| (sh.to_owned(), String::new()));
         spots.entry(spot.to_owned()).or_default().push((
-            pal.clone(),
-            kind.clone(),
+            pal,
+            kind,
             num(r, "Weight"),
             num(r, "MinLevel"),
             num(r, "MaxLevel"),
@@ -930,51 +1040,68 @@ fn fishing(cx: &Ctx) -> (Entry, HashMap<String, Vec<Line>>) {
             "水辺"
         };
         let rare = if k.ends_with("_Rare") {
-            "・珍しい魚影"
+            crate::i18n::text("・珍しい魚影")
         } else {
-            ""
+            String::new()
         };
         let region = sources::region(k)
             .map(|r| format!("（{r}）"))
             .unwrap_or_default();
-        format!("{water}の釣り場{region}{rare}　{k}")
+        let area = k
+            .split('_')
+            .nth(1)
+            .filter(|n| n.len() == 1)
+            .map(|n| format!(" {n}"))
+            .unwrap_or_default();
+        if crate::i18n::active() {
+            format!(
+                "{} {}{area}{}{rare}",
+                crate::i18n::text(water),
+                crate::i18n::text("釣り場"),
+                crate::i18n::text(&region)
+            )
+        } else {
+            format!("{water}の釣り場{area}{region}{rare}")
+        }
     };
     let mut lines = vec![];
     let mut by_pal: HashMap<String, Vec<Line>> = HashMap::new();
     for (spot, rows) in &spots {
-        let total: f64 = rows.iter().map(|r| r.2).sum::<f64>().max(1e-9);
-        let mut tiles = vec![];
-        let mut seen: BTreeMap<String, f64> = BTreeMap::new();
-        for (pal, kind, w, lo, hi, time, diff) in rows {
-            *seen.entry(pal.clone()).or_default() += w / total * 100.;
-            let when = match time.as_deref() {
-                Some("Day") => "昼だけ・",
-                Some("Night") => "夜だけ・",
-                _ => "",
-            };
-            let tag = if kind.is_empty() {
-                String::new()
+        let restricted = rows.iter().any(|r| r.5.is_some());
+        for (time, when) in [("Day", "昼"), ("Night", "夜")] {
+            if !restricted && time == "Night" {
+                continue;
+            }
+            let mut group = fishing_draw(rows, time);
+            if group.is_empty() {
+                continue;
+            }
+            let mut tiles = Vec::new();
+            let label = if restricted {
+                format!("{} · {}", spot_name(spot), crate::i18n::text(when))
             } else {
-                format!("{kind}・")
+                spot_name(spot)
             };
-            by_pal
-                .entry(low(super::strip_variant(pal)))
-                .or_default()
-                .push(line(
-                    spot_name(spot),
-                    format!(
-                        "{tag}{when}Lv.{}〜{}・難しさ {}・{}%",
-                        fmt_num(*lo),
-                        fmt_num(*hi),
-                        fmt_num(*diff),
-                        fmt_num((w / total * 1000.).round() / 10.)
-                    ),
-                ));
+            group.sort_by_key(|&(i, _)| cx.pal_order(&rows[i].0));
+            for (i, p) in group {
+                let (pal, kind, _, lo, hi, _, diff) = &rows[i];
+                let tag = if kind.is_empty() {
+                    String::new()
+                } else {
+                    format!("{kind}・")
+                };
+                let lv = format!("{tag}Lv.{}", super::range(*lo, *hi));
+                by_pal
+                    .entry(low(super::strip_variant(pal)))
+                    .or_default()
+                    .push(line(
+                        &label,
+                        format!("{lv}・難しさ {}・{}", fmt_num(*diff), super::percent(p)),
+                    ));
+                tiles.push(pal_tile(cx, pal, Some(lv), Some(p)));
+            }
+            lines.push(line(label, "").with(Visual::Set(tiles)));
         }
-        for (pal, share) in seen {
-            tiles.push(pal_tile(cx, &pal, None, Some((share * 10.).round() / 10.)));
-        }
-        lines.push(line(spot_name(spot), "").with(Visual::Set(tiles)));
     }
     let mut bait = vec![];
     for (k, r) in cx.rows("DT_FishingBaitItem") {
@@ -1079,7 +1206,7 @@ fn dungeons(cx: &Ctx) -> Entry {
         let mut by_rank: BTreeMap<(u8, &str), Levels> = BTreeMap::new();
         for (rank, sp) in spawners.get(area).into_iter().flatten() {
             let label = match rank.as_str() {
-                "Boss" => (4, "ボス"),
+                "Boss" => (4, "アルファパル"),
                 "MidBoss" => (3, "中ボス"),
                 "FishPal" => (1, "水辺のパル"),
                 "NPCHuman" => (2, "人間"),
@@ -1095,16 +1222,11 @@ fn dungeons(cx: &Ctx) -> Entry {
                 e.1 = e.1.max(*hi);
             }
         }
-        let mut shown: Vec<Vec<String>> = vec![];
         for ((_, label), list) in by_rank {
-            // A mid-boss spawner that is the boss's own adds nothing.
-            let ids: Vec<String> = list.keys().cloned().collect();
-            if shown.contains(&ids) {
-                continue;
-            }
-            shown.push(ids);
-            let tiles = list
-                .iter()
+            let mut entries: Vec<_> = list.iter().collect();
+            entries.sort_by_key(|(id, _)| cx.pal_order(id));
+            let tiles = entries
+                .into_iter()
                 .map(|(w, (lo, hi))| {
                     let badge = Some(format!("Lv.{}〜{}", fmt_num(*lo), fmt_num(*hi)));
                     if cx.x.pal(w).is_some() || cx.x.pal(super::strip_variant(w)).is_some() {
@@ -1122,7 +1244,14 @@ fn dungeons(cx: &Ctx) -> Entry {
             .map(|r| format!("　{r}"))
             .unwrap_or_default();
         out.extend(section(
-            format!("{}{region}　{area}", cx.x.rich(name)),
+            format!(
+                "{}{region}",
+                if name.starts_with('？') {
+                    "ダンジョン".into()
+                } else {
+                    cx.x.rich(name)
+                }
+            ),
             lines,
         ));
     }
@@ -1194,7 +1323,14 @@ fn base(cx: &Ctx, s: &GameSettings) -> Entry {
             parts.push(format!(
                 "{}（{} 個）",
                 build_info
-                    .replace("{ObjectName}", &names.join(" か "))
+                    .replace(
+                        "{ObjectName}",
+                        &names.join(if crate::i18n::active() {
+                            " / "
+                        } else {
+                            " か "
+                        })
+                    )
                     .trim_end_matches('。'),
                 fmt_num(count)
             ));
@@ -1206,6 +1342,9 @@ fn base(cx: &Ctx, s: &GameSettings) -> Entry {
                     Some(format!("×{}", fmt_num(count))),
                 ));
             }
+        }
+        if parts.is_empty() && chips.is_empty() && tiles.is_empty() {
+            continue;
         }
         missions.push(
             line(
@@ -1289,11 +1428,14 @@ fn base(cx: &Ctx, s: &GameSettings) -> Entry {
         ],
     ));
     let mut events = vec![];
-    for (_, r) in cx.rows("DT_BaseCampWorkerEventDataTable") {
+    for (id, r) in cx.rows("DT_BaseCampWorkerEventDataTable") {
         if field(r, "Invalid") == &crate::assets::datatable::Value::Bool(true) {
             continue;
         }
-        let Some(name) = text(r, "Debug_DisplayName") else {
+        let Some(name) =
+            cx.x.get(&format!("BASECAMP_EVENT_TYPE_{id}"))
+                .or_else(|| text(r, "Debug_DisplayName"))
+        else {
             continue;
         };
         events.push(effects(
@@ -1375,22 +1517,24 @@ fn base(cx: &Ctx, s: &GameSettings) -> Entry {
 /// Each lottery table's items: item, chance in percent, fewest, most.
 fn by_field(cx: &Ctx) -> HashMap<String, Vec<(String, f64, f64, f64)>> {
     let mut out: HashMap<String, Vec<(String, f64, f64, f64)>> = HashMap::new();
-    for (item, list) in sources::lottery_sources(cx) {
+    for (item, list) in &cx.lottery {
         for s in list {
-            out.entry(s.field.clone())
-                .or_default()
-                .push((item.clone(), s.chance, s.min, s.max));
+            out.entry(s.field.clone()).or_default().push((
+                item.clone(),
+                s.chance.unwrap_or(0.),
+                s.min,
+                s.max,
+            ));
         }
     }
     for v in out.values_mut() {
-        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     }
     out
 }
 
-fn item_tiles(cx: &Ctx, list: &[(String, f64, f64, f64)], cap: usize) -> Vec<Tile> {
+fn item_tiles(cx: &Ctx, list: &[(String, f64, f64, f64)]) -> Vec<Tile> {
     list.iter()
-        .take(cap)
         .map(|(i, p, lo, hi)| {
             let badge = if lo == hi {
                 fmt_num(*lo)
@@ -1398,11 +1542,7 @@ fn item_tiles(cx: &Ctx, list: &[(String, f64, f64, f64)], cap: usize) -> Vec<Til
                 format!("{}〜{}", fmt_num(*lo), fmt_num(*hi))
             };
             // Items are listed by their lowercase ID; the tile links by it.
-            let id = cx
-                .rows("DT_ItemDataTable")
-                .iter()
-                .find(|(k, _)| low(k) == *i)
-                .map_or(i.clone(), |(k, _)| k.clone());
+            let id = cx.items.get(i).cloned().unwrap_or_else(|| i.clone());
             let mut t = tile(Cat::Item, &id, cx.item_name(&id), Some(badge));
             // A reward the blueprint gives no chance for shows none.
             t.rate = (*p > 0.).then_some(*p);
@@ -1443,7 +1583,7 @@ fn expedition(cx: &Ctx) -> Entry {
         }
         let mut lines = vec![effects("条件", need)];
         if let Some(list) = text(r, "ItemFieldLotteryName").and_then(|f| loot.get(f)) {
-            lines.push(line("報酬", "").with(Visual::Set(item_tiles(cx, list, 24))));
+            lines.push(line("報酬", "").with(Visual::Set(item_tiles(cx, list))));
         }
         out.extend(section(name, lines));
     }
@@ -1582,9 +1722,7 @@ fn raid(cx: &Ctx, s: &GameSettings) -> Entry {
         .collect();
     let mut by_biome: BTreeMap<String, Vec<Line>> = BTreeMap::new();
     for (_, r) in cx.rows("DT_PalInvader") {
-        if num(r, "Wave") != 1. {
-            continue;
-        }
+        let wave = num(r, "Wave");
         let biome = text(r, "BiomeID").unwrap_or("None").to_owned();
         let mut tiles = vec![];
         for k in ["A", "B", "C", "D", "E"] {
@@ -1607,15 +1745,22 @@ fn raid(cx: &Ctx, s: &GameSettings) -> Entry {
             .map(|b| format!("・{}がある拠点だけ", cx.build_name(b)))
             .unwrap_or_default();
         let offset = num(r, "WaveLevelOffset");
-        let value = format!(
-            "重み {}{}・敵のレベル＝グレード{}",
-            fmt_num(num(r, "Weight")),
-            cond,
-            if offset == 0. {
-                String::new()
-            } else {
-                format!("{offset:+}")
-            }
+        let heading = crate::i18n::format(
+            "{0}・第 {1} 波",
+            &[&crate::i18n::text(&grade), &fmt_num(wave)],
+        );
+        let shift = if offset == 0. {
+            String::new()
+        } else {
+            format!("{offset:+}")
+        };
+        let value = crate::i18n::format(
+            "重み {0}{1}・敵のレベル＝グレード{2}",
+            &[
+                &fmt_num(num(r, "Weight")),
+                &crate::i18n::text(&cond),
+                &shift,
+            ],
         );
         let mut chips = vec![point(Cue::Random, "重み", fmt_num(num(r, "Weight")))];
         if let Some(b) = text(r, "ConditionBuildObjectId") {
@@ -1628,24 +1773,17 @@ fn raid(cx: &Ctx, s: &GameSettings) -> Entry {
         chips.push(point(
             Cue::Attack,
             "敵のレベル",
-            format!(
-                "グレード{}",
-                if offset == 0. {
-                    String::new()
-                } else {
-                    format!("{offset:+}")
-                }
-            ),
+            format!("{}{shift}", crate::i18n::text("グレード")),
         ));
         let list = by_biome.entry(biome).or_default();
-        list.push(line(grade.clone(), value).with(Visual::Card {
+        list.push(line(heading, value).with(Visual::Card {
             tiles,
             points: chips,
         }));
-        if let Some(rw) = text(r, "GroupName").and_then(|g| rewards.get(g)) {
-            list.push(
-                line(format!("{grade} の報酬"), "").with(Visual::Set(item_tiles(cx, rw, 12))),
-            );
+        if wave == 1.
+            && let Some(rw) = text(r, "GroupName").and_then(|g| rewards.get(g))
+        {
+            list.push(line(format!("{grade} の報酬"), "").with(Visual::Set(item_tiles(cx, rw))));
         }
     }
     let mut out: Vec<Section> = section("襲撃の決まり", rules).into_iter().collect();
@@ -1718,12 +1856,12 @@ fn upgrade(cx: &Ctx) -> Entry {
         money += reset;
         let name = cx.item_name(&item);
         lines.push(card(
-            &format!("★{} にする", fmt_num(rank)),
+            &format!("{} 段目", fmt_num(rank)),
             vec![tile(Cat::Item, &item, name, Some(fmt_num(n)))],
             vec![
                 point(
                     Cue::Level,
-                    "ここまでの合計",
+                    "この素材の累計",
                     format!("{} 個", fmt_num(items[&item])),
                 ),
                 point(Cue::Money, "やり直し", format!("{} 金貨", fmt_num(reset))),
@@ -1867,7 +2005,12 @@ fn bosses(cx: &Ctx, s: &GameSettings) -> Entry {
             let opened = l
                 .unlocked_by
                 .as_ref()
-                .map(|(boss, d)| format!("・{}（{}）を倒すと挑める", title_of(boss), difficulty(d)))
+                .map(|(boss, d)| {
+                    crate::i18n::format(
+                        "・{0}（{1}）を倒すと挑める",
+                        &[&title_of(boss), &crate::i18n::text(difficulty(d))],
+                    )
+                })
                 .unwrap_or_default();
             let mut chips = vec![
                 point(Cue::Level, boss_pal(cx, &l.pal), format!("Lv.{}", l.level)),
@@ -1883,11 +2026,14 @@ fn bosses(cx: &Ctx, s: &GameSettings) -> Entry {
             lines.push(
                 line(
                     name,
-                    format!(
-                        "{} Lv.{}・制限時間 {} 分{opened}",
-                        boss_pal(cx, &l.pal),
-                        l.level,
-                        l.time_limit / 60
+                    crate::i18n::format(
+                        "{0} Lv.{1}・制限時間 {2} 分{3}",
+                        &[
+                            &boss_pal(cx, &l.pal),
+                            &l.level.to_string(),
+                            &(l.time_limit / 60).to_string(),
+                            &opened,
+                        ],
                     ),
                 )
                 .with(Visual::Card {
@@ -1902,14 +2048,14 @@ fn bosses(cx: &Ctx, s: &GameSettings) -> Entry {
                     .map(|(i, r, a, z)| (low(i), *r, f64::from(*a), f64::from(*z)))
                     .collect();
                 lines.push(
-                    line(format!("{name}の報酬"), "").with(Visual::Set(item_tiles(cx, &list, 16))),
+                    line(format!("{name}の報酬"), "").with(Visual::Set(item_tiles(cx, &list))),
                 );
             }
         }
         if !b.once.is_empty() {
             let list: Vec<(String, f64, f64, f64)> =
                 b.once.iter().map(|i| (low(i), 100., 1., 1.)).collect();
-            lines.push(line("初回だけの報酬", "").with(Visual::Set(item_tiles(cx, &list, 8))));
+            lines.push(line("初回だけの報酬", "").with(Visual::Set(item_tiles(cx, &list))));
         }
         let title = title_of(&b.key);
         out.extend(section(
@@ -2034,7 +2180,7 @@ fn elements(cx: &Ctx, s: &GameSettings) -> Entry {
                 vec![point(Cue::Attack, "どの属性にも", "同じだけ効く")],
             ));
         }
-        out.extend(section(format!("{}の技", name(a)), lines));
+        out.extend(section(crate::i18n::format("{0}の技", &[&name(a)]), lines));
     }
     out.extend(section(
         if measured {
@@ -2250,7 +2396,7 @@ fn recruit(cx: &Ctx, s: &GameSettings) -> Entry {
             .map(|(_, r)| num(r, "Weight"))
             .sum::<f64>()
             .max(1e-9);
-        let tiles = rows
+        let mut tiles = rows
             .iter()
             .filter_map(|(_, r)| {
                 let id = field(r, "PalName").get("Key").and_then(|v| v.text())?;
@@ -2262,10 +2408,11 @@ fn recruit(cx: &Ctx, s: &GameSettings) -> Entry {
                         fmt_num(num(r, "LevelMin")),
                         fmt_num(num(r, "LevelMax"))
                     )),
-                    Some((num(r, "Weight") / total * 10000.).round() / 100.),
+                    Some(num(r, "Weight") / total * 100.),
                 ))
             })
             .collect::<Vec<_>>();
+        tiles.sort_by_cached_key(|t| cx.pal_order(&t.id));
         if !tiles.is_empty() {
             out.extend(section(
                 format!("{name}の表"),
@@ -2277,7 +2424,7 @@ fn recruit(cx: &Ctx, s: &GameSettings) -> Entry {
         "recruit",
         "パルの勧誘",
         "はずれ個体・パッシブ・地域ごとのパル",
-        Icon::Art("Pal/Content/Pal/Texture/PalIcon/Normal/T_Visitor_Recruiter_icon_normal".into()),
+        Icon::Art(crate::assets::RECRUITER_ART.into()),
         out,
     )
 }
@@ -2308,7 +2455,7 @@ fn arena(cx: &Ctx, s: &GameSettings) -> Entry {
         ranks.push(point(Cue::Level, name, format!("{n} pt から")));
     }
     let ranks = vec![points("", ranks)];
-    let score = vec![
+    let mut score = vec![
         effects(
             "勝ち",
             vec![
@@ -2338,6 +2485,17 @@ fn arena(cx: &Ctx, s: &GameSettings) -> Entry {
             ],
         ),
     ];
+    let diff = s.list("Arena_RankPointDiffRate");
+    if !diff.is_empty() {
+        score.push(effects(
+            "ランク差による倍率",
+            diff.iter()
+                .map(|(k, v)| point(Cue::Level, k.clone(), format!("×{}", fmt_num(*v))))
+                .collect(),
+        ));
+    } else {
+        score.push(line("ランク差", "ランク差による倍率は表から確認できません"));
+    }
     let loot: Vec<Line> = cx
         .rows("DT_ArenaSoloRewardTable")
         .iter()
@@ -2363,7 +2521,7 @@ fn arena(cx: &Ctx, s: &GameSettings) -> Entry {
                 "2 回目から"
             };
             let rank = names.get(&k).cloned().unwrap_or(k);
-            line(format!("{rank}　{when}"), "").with(Visual::Set(item_tiles(cx, &list, 8)))
+            line(format!("{rank}　{when}"), "").with(Visual::Set(item_tiles(cx, &list)))
         })
         .collect();
     let sections = [
@@ -2375,14 +2533,53 @@ fn arena(cx: &Ctx, s: &GameSettings) -> Entry {
         "arena",
         "アリーナ",
         "ランクの境目・ポイント・報酬",
-        Icon::Art("Pal/Content/Pal/Texture/UI/Arena/T_icon_arena_rank_06".into()),
+        Icon::Art(crate::assets::ARENA_RANK_ART.into()),
         sections.into_iter().flatten().collect(),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::capture_chance;
+    use super::{adjusted_chance, capture_chance};
+
+    #[test]
+    fn capture_combines_bonuses_before_the_final_clamp() {
+        let (p, shown) = adjusted_chance(0.5, &[0.3, 0.35], 1., 1.);
+        assert!((p.powi(3) - 0.825).abs() < 1e-6);
+        assert!((shown.powf(3. / 1.25) - 0.825).abs() < 1e-6);
+        assert_eq!(adjusted_chance(0.8, &[0.5], 1., 1.), (1., 1.));
+        assert!((adjusted_chance(0.8, &[0.5], 0.5, 0.5).0.powi(3) - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fishing_filters_before_drawing_and_keeps_table_order_at_ties() {
+        let row = |w, time: Option<&str>| {
+            (
+                String::new(),
+                String::new(),
+                w,
+                1.,
+                2.,
+                time.map(str::to_owned),
+                1.,
+            )
+        };
+        let rows = [
+            row(1., None),
+            row(0., None),
+            row(1., Some("Day")),
+            row(2., Some("Night")),
+        ];
+        assert_eq!(super::fishing_draw(&rows, "Day"), [(0, 50.), (2, 50.)]);
+        let night = super::fishing_draw(&rows, "Night");
+        assert_eq!(
+            night,
+            [(0, 10923. * 100. / 32768.), (3, 21845. * 100. / 32768.)]
+        );
+        assert!(super::fishing_draw(&rows[1..3], "Night").is_empty());
+        let tie = [row(1., None), row(32766., None)];
+        assert_eq!(super::fishing_draw(&tie, "Day")[0].1, 200. / 32768.);
+    }
 
     #[test]
     fn capture_is_monotonic() {

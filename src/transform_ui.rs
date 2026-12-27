@@ -11,7 +11,8 @@ struct Species {
 }
 
 impl Species {
-    fn image(&self, n: f32, t: Palette) -> Div {
+    fn image(&self, n: f32, editor: &Editor) -> Div {
+        let t = editor.colors;
         row()
             .size(px(n))
             .flex_none()
@@ -20,6 +21,9 @@ impl Species {
             .bg(rgb(t.avatar))
             .border_1()
             .border_color(rgb(t.ring))
+            .when(self.icon.is_none(), |d| {
+                d.when_some(editor.unknown_pic(n * 0.7), |d, i| d.child(i))
+            })
             .when_some(self.icon.as_ref(), |d, icon| {
                 d.child(img(fitted(icon, n - 2.)).rounded_full().size(px(n - 2.)))
             })
@@ -28,6 +32,7 @@ impl Species {
 
 pub(crate) struct Transform {
     catalog: Vec<Species>,
+    current: usize,
     selected: usize,
     shape: Shape,
     reset: bool,
@@ -36,7 +41,7 @@ pub(crate) struct Transform {
 fn label(s: Shape) -> &'static str {
     match s {
         Shape::Base => "通常",
-        Shape::Alpha => "ボス",
+        Shape::Alpha => "アルファパル",
         Shape::Lucky => "希少",
     }
 }
@@ -64,21 +69,15 @@ impl Editor {
                             }),
                         })
                         .collect::<Vec<_>>();
-                catalog.sort_by_cached_key(|c| {
-                    (
-                        c.id != base,
-                        g.dex_order(&c.id),
-                        c.name.clone(),
-                        c.id.clone(),
-                    )
-                });
-                ensure!(
-                    catalog.first().is_some_and(|c| c.id == base),
-                    "現在の種族を特定できません"
-                );
+                catalog.sort_by_cached_key(|c| (g.dex_order(&c.id), c.name.clone(), c.id.clone()));
+                let current = catalog
+                    .iter()
+                    .position(|c| c.id == base)
+                    .context("現在の種族を特定できません")?;
                 Ok(Transform {
                     catalog,
-                    selected: 0,
+                    current,
+                    selected: current,
                     shape,
                     reset: false,
                 })
@@ -119,7 +118,7 @@ impl Editor {
         );
         if req.reset
             && !confirm(&format!(
-                "{title}\n技・パッシブ・専門書の追加値を変更先の初期値に戻しますか？\n保存するまでは「変更」から取り消せます。"
+                "{title}\n技とパッシブを変更先の初期状態に戻し、専門書による強化をリセットしますか？\n保存するまでは「変更」から取り消せます。"
             ))
         {
             return;
@@ -141,7 +140,7 @@ impl Editor {
                     ),
                     pal_edit::Change::note("個体ID・所有者を保持"),
                     pal_edit::Change::note(if v.reset {
-                        "技・パッシブ・専門書の追加値を再設定"
+                        "技・パッシブ・専門書による強化を再設定"
                     } else {
                         "育成値とスキルを引き継ぎ"
                     }),
@@ -211,7 +210,7 @@ impl Editor {
                     .bg(rgb(if active { t.soft } else { t.surface }))
                     .border_color(rgb(if active { t.fg } else { t.line }))
                     .hover(move |d| d.bg(rgb(t.hover)))
-                    .child(c.image(42., t))
+                    .child(c.image(42., self))
                     .child(
                         col()
                             .min_w_0()
@@ -220,7 +219,7 @@ impl Editor {
                             .child(bold(c.name.clone(), 13., t.fg).truncate())
                             .child(txt(c.id.clone(), 11., t.dim).truncate()),
                     )
-                    .when(i == 0, |d| d.child(t.badge("現在", t.dim))),
+                    .when(i == v.current, |d| d.child(t.badge("現在", t.dim))),
                 );
             }
             for _ in group.len()..cols {
@@ -250,6 +249,7 @@ impl Editor {
                         }
                     },
                 )
+                .checked(Role::RadioButton, active)
                 .flex_1()
                 .when(active, |d| d.bg(rgb(t.fg))),
             );
@@ -274,7 +274,7 @@ impl Editor {
                         t.dim,
                     )),
             );
-        let to = row().gap_3().flex_none().child(c.image(46., t)).child(
+        let to = row().gap_3().flex_none().child(c.image(46., self)).child(
             col()
                 .min_w_0()
                 .flex_1()
@@ -294,8 +294,10 @@ impl Editor {
             }
         })
         .checked(Role::CheckBox, v.reset)
-        .aria_label(tr("技・パッシブ・専門書を初期化"))
-        .h(px(34.))
+        .aria_label(tr("技・パッシブ・専門書による強化をリセット"))
+        .min_h(px(34.))
+        .py_1()
+        .flex_none()
         .w_full()
         .gap_2()
         .px_2()
@@ -310,12 +312,16 @@ impl Editor {
             }
             .view(16., if v.reset { t.gold } else { t.dim }),
         )
-        .child(txt(
-            "技・パッシブ・専門書を初期化",
-            13.,
-            if v.reset { t.gold } else { t.fg },
-        ))
-        .child(gap());
+        .child(
+            txt(
+                "技・パッシブ・専門書による強化をリセット",
+                13.,
+                if v.reset { t.gold } else { t.fg },
+            )
+            .min_w_0()
+            .flex_1()
+            .whitespace_normal(),
+        );
         let help=t.help("transform-help","変更時の扱い",
             "個体ID・所有者・保管枠・レベル・個体値は維持します。HPと満腹度は変更先の推定上限までに制限します。希少形態は専用パッシブを追加します。",cx);
         let mut detail = col()
@@ -327,7 +333,12 @@ impl Editor {
             .child(from)
             .child(t.line())
             .child(to)
-            .child(forms)
+            .child(
+                forms
+                    .id("shapes")
+                    .role(Role::RadioGroup)
+                    .aria_label(tr("種族・形態")),
+            )
             .child(reset)
             .child(help);
         let visible = matches.iter().any(|(id, _)| *id == v.selected);

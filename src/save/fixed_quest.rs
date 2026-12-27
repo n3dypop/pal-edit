@@ -230,14 +230,16 @@ impl Report {
             let name = id.to_ascii_lowercase();
             ensure!(
                 journal.done.keys.contains(&name) && !journal.active.contains_key(&name),
-                "{id} の完了が必要です"
+                "「{}」の完了が必要です",
+                journal.title(id)
             );
         }
         for id in self.later {
             let name = id.to_ascii_lowercase();
             ensure!(
                 !journal.done.keys.contains(&name) && !journal.active.contains_key(&name),
-                "後続の {id} がすでに進んでいます"
+                "後続の「{}」がすでに進んでいます",
+                journal.title(id)
             );
         }
         Ok(())
@@ -357,6 +359,29 @@ fn player_fields(w: &World, player: usize, d: &[u8]) -> Result<(Fields, Fields)>
     Ok((top, fields))
 }
 
+// Preflight only against disposable updates. Re-evaluate using the
+// actual pending inventory and party when applying the transaction.
+fn deliver(w: &World, player: usize, g: &Game, q: &Quest, plan: &mut Updates) -> Result<()> {
+    if q.id == MEDICINE {
+        inventory::consume(w, player, g, "Elixir_attack_01", 1, plan)?;
+    }
+    if !q.fixed_items.is_empty() {
+        let exchanges = q
+            .fixed_items
+            .iter()
+            .map(|(id, n)| inventory::Exchange {
+                take: None,
+                give: (id.clone(), *n),
+                // Currency uses the display quest's allowed money stack.
+                display: id == "Money",
+            })
+            .collect::<Vec<_>>();
+        inventory::exchange(w, player, g, &exchanges, plan)?;
+    }
+    quest_xp::grant(w, player, g, q.fixed_xp.context("経験値が不明です")?, plan)?;
+    Ok(())
+}
+
 pub(in crate::save) fn inspect(
     w: &World,
     player: usize,
@@ -365,15 +390,19 @@ pub(in crate::save) fn inspect(
 ) -> Result<Vec<Setting>> {
     let d = w.setting_read(&Updates::new(), player_path(w, player)?)?;
     let (_, fields) = player_fields(w, player, &d)?;
-    let journal = Journal::read(&d, &fields)?;
     let quests = tables::quest_keys(g)?;
+    let journal = Journal::read(&d, &fields)?.with_titles(&quests);
     let mut rows = Vec::new();
     for r in REPORTS {
         let q = quests.iter().find(|q| q.id == r.id);
         let done = journal.done.keys.contains(&r.id.to_ascii_lowercase());
-        let ready = q
-            .context("本体の依頼が見つかりません")
-            .and_then(|q| r.ready(g, q, &d, &fields, &journal));
+        let ready = q.context("本体の依頼が見つかりません").and_then(|q| {
+            r.ready(g, q, &d, &fields, &journal)?;
+            if mode == Mode::Cheat && w.copies.is_empty() {
+                deliver(w, player, g, q, &mut Updates::new())?;
+            }
+            Ok(())
+        });
         let control = if ready.is_ok() && mode == Mode::Cheat && w.copies.is_empty() {
             Control::Toggle
         } else {
@@ -381,7 +410,9 @@ pub(in crate::save) fn inspect(
         };
         let mut status = match ready {
             Err(e) => e.to_string(),
-            Ok(_) if !w.copies.is_empty() => "個体の複製を保存してから受け取ってください".into(),
+            Ok(_) if !w.copies.is_empty() => {
+                "複製した個体を先に保存してから、報酬を受け取ってください".into()
+            }
             Ok(_) if r.id == MEDICINE => {
                 "バッグの猛撃の秘薬 1 個を納品し、経験値を受け取ります".into()
             }
@@ -400,14 +431,17 @@ pub(in crate::save) fn inspect(
             }
         }
         rows.push(Setting {
+            category: None,
             key: format!("claim/{}", r.id),
             section: "クエスト報酬".into(),
-            name: format!("{} ・ 最終報告", q.map_or(r.id, |q| q.title.as_str())),
+            name: format!(
+                "{} ・ 最終報告",
+                q.map_or("未確認の依頼", |q| q.title.as_str())
+            ),
             detail: format!(
-                "{status}　基礎経験値 {} ・  Extended mode 専用 ・ {}",
+                "{status}　基礎経験値 {} ・ Extended mode 専用",
                 q.and_then(|q| q.fixed_xp)
-                    .map_or_else(|| "不明".into(), |v| v.to_string()),
-                r.id
+                    .map_or_else(|| "不明".into(), |v| v.to_string())
             ),
             value: u8::from(done).to_string(),
             control,
@@ -430,7 +464,7 @@ pub(in crate::save) fn apply(
     );
     ensure!(
         w.copies.is_empty(),
-        "個体の複製を保存してから受け取ってください"
+        "複製した個体を先に保存してから、報酬を受け取ってください"
     );
     let r = REPORTS
         .iter()
@@ -448,7 +482,7 @@ pub(in crate::save) fn apply(
     let path = player_path(w, player)?;
     let d = w.setting_read(updates, path)?;
     let (top, fields) = player_fields(w, player, &d)?;
-    let journal = Journal::read(&d, &fields)?;
+    let journal = Journal::read(&d, &fields)?.with_titles(&quests);
     let flow = r.ready(g, q, &d, &fields, &journal)?;
     let mut journal = journal;
     let child = if q.id == WOLF_FIRST {
@@ -475,32 +509,10 @@ pub(in crate::save) fn apply(
     )?;
     let mut plan = updates.clone();
     w.setting_write(&mut plan, path, &patch.finish(&d)?)?;
-    if q.id == MEDICINE {
-        inventory::consume(w, player, g, "Elixir_attack_01", 1, &mut plan)?;
-    }
-    if !q.fixed_items.is_empty() {
-        let exchanges = q
-            .fixed_items
-            .iter()
-            .map(|(id, n)| inventory::Exchange {
-                take: None,
-                give: (id.clone(), *n),
-                // Currency uses the display quest's allowed money stack.
-                display: id == "Money",
-            })
-            .collect::<Vec<_>>();
-        inventory::exchange(w, player, g, &exchanges, &mut plan)?;
-    }
-    quest_xp::grant(
-        w,
-        player,
-        g,
-        q.fixed_xp.context("経験値が不明です")?,
-        &mut plan,
-    )?;
+    deliver(w, player, g, q, &mut plan)?;
     let after = w.setting_read(&plan, path)?;
     let (_, fields) = player_fields(w, player, &after)?;
-    let journal = Journal::read(&after, &fields)?;
+    let journal = Journal::read(&after, &fields)?.with_titles(&quests);
     let key = r.id.to_ascii_lowercase();
     ensure!(
         (journal.active.len(), journal.done.keys.len()) == counts

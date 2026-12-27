@@ -76,11 +76,16 @@ pub(super) fn text_rows(g: &Game) -> Result<HashMap<String, String>> {
         if ns == "DT_MapObjectNameText_Common"
             && id.eq_ignore_ascii_case(&format!("{key}_TextData"))
             && !matches!(text.trim(), "" | "-")
-            && let Some(code) = key.to_ascii_lowercase().strip_prefix("mapobject_name_")
+            && key.to_ascii_lowercase().starts_with("mapobject_name_")
         {
-            labels.insert(code.to_owned(), text);
+            labels.insert(key.to_ascii_lowercase(), text);
         }
     }
+    crate::save::player::tables::translate(g, "DT_MapObjectNameText", &mut labels);
+    let labels = labels
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix("mapobject_name_")?.to_owned(), v)))
+        .collect();
     Ok(labels)
 }
 
@@ -153,7 +158,7 @@ pub(super) fn fractional_xy(key: &str, value: &str, min: i64, max: i64) -> bool 
     let Some((whole, fraction)) = value.strip_prefix('-').unwrap_or(value).split_once('.') else {
         return false;
     };
-    matches!(axis, "x" | "y")
+    matches!(axis, "x" | "y" | "z")
         && n.parse::<usize>().is_ok_and(|n| n > 0)
         && value.len() <= 36
         && !whole.is_empty()
@@ -215,6 +220,7 @@ fn spawners(d: &[u8], world: &Fields, out: &mut Vec<Entry>) -> Result<()> {
                 let ready = next == now;
                 out.push(Entry {
                     setting: Setting {
+                        category: None,
                         section: "フィールド".into(),
                         key: format!("lottery/{stage}/{group}/{slot}"),
                         name: format!("再抽選　エリア{stage} 地点 {group} 枠{}", slot as i64 + 1),
@@ -341,6 +347,7 @@ fn inspect_level(
     g: &Game,
     d: &[u8],
     palette: Option<&paint::Palette>,
+    mut identities: Option<&mut HashMap<usize, (Guid, Guid)>>,
 ) -> Result<Vec<Entry>> {
     let profile = w.profiles.get(player).context("プレイヤーがいません")?;
     let top = gvas::open(d, "/Script/Pal.PalWorldSaveGame")?;
@@ -357,10 +364,45 @@ fn inspect_level(
         "プレイヤーとギルドを照合できません"
     );
     let jobs = production(d, &world)?;
-    let labels = text_rows(g).unwrap_or_default();
+    let mut warning = |key: &str, name: &str, detail: String| {
+        out.push(Entry {
+            setting: Setting {
+                category: None,
+                section: "建築物".into(),
+                key: format!("notice/{key}"),
+                name: name.into(),
+                detail,
+                value: "確認できません".into(),
+                control: Control::ReadOnly,
+            },
+            field: Field::View,
+        });
+    };
+    let labels = match text_rows(g) {
+        Ok(v) if !v.is_empty() => v,
+        result => {
+            let detail = result.err().map_or_else(
+                || "対象の建築名がありません".to_string(),
+                |e| format!("{e:#}"),
+            );
+            warning(
+                "names",
+                "建築物の名称",
+                format!("DT_MapObjectNameText　{detail}"),
+            );
+            HashMap::new()
+        }
+    };
     let (n, mut r) = world.get("BaseCampSaveData", MAP)?.map(d)?;
     let mut camps = HashMap::new();
     let mut mapping = placement::Mapping::default();
+    if let Err(e) = mapping.area.read_limits(w, g) {
+        warning(
+            "limits",
+            "建築数の上限",
+            format!("WorldOption.sav・DT_BuildObjectDataTable　{e:#}"),
+        );
+    }
     let mut colors = paint::Groups::default();
     for number in 1..=n {
         let id: Guid = r.take(16)?.try_into()?;
@@ -393,6 +435,9 @@ fn inspect_level(
             "建築物の ID が空か重複しています"
         );
         let base: Guid = m[32..48].try_into()?;
+        if let Some(ids) = identities.as_deref_mut() {
+            ids.insert(no, (id, m[16..32].try_into()?));
+        }
         mapping.area.observe(d, &object, &model, m, no, id)?;
         let Some(camp) = camps.get(&base) else {
             continue;
@@ -425,6 +470,7 @@ fn inspect_level(
                         field: Field| {
             out.push(Entry {
                 setting: Setting {
+                    category: Some(label.as_str().into()),
                     section: section.into(),
                     key: format!("{key}/{no}"),
                     name: format!("{title} {attr}"),
@@ -651,7 +697,7 @@ fn inspect_level(
                     "設備",
                     "growth",
                     "生育",
-                    format!("{crop}　生育中・10000 で収穫期"),
+                    format!("{crop}　生育中・0〜9999。収穫期への移行はゲーム内で行います"),
                     (growth * 10000.).round().min(9999.) as i64,
                     number(0, 9999),
                     Field::Growth(pos, total),
@@ -696,14 +742,34 @@ fn read_with_plan(
 ) -> Result<(Vec<Setting>, Arc<FloorPlan>)> {
     let data = w.setting_read(&Updates::new(), Path::new(files::LEVEL))?;
     let palette = paint::palette(w, player, &Updates::new());
-    let entries = inspect_level(w, player, g, &data, palette.as_ref())?;
-    let plan = Arc::new(FloorPlan::capture(entries.iter().filter_map(
-        |entry| match &entry.field {
+    let mut ids = HashMap::new();
+    let entries = inspect_level(w, player, g, &data, palette.as_ref(), Some(&mut ids))?;
+    let plan = Arc::new(FloorPlan::capture(
+        ids,
+        entries.iter().filter_map(|entry| match &entry.field {
             Field::Move(t) => Some(t.as_ref()),
             _ => None,
-        },
-    )));
+        }),
+    ));
     let mut settings = Vec::new();
+    if palette.is_none()
+        && w.is_host(player)
+        && w.files
+            .as_ref()
+            .is_some_and(|f| f.contains(Path::new("LocalData.sav")))
+    {
+        settings.push(Setting {
+            category: None,
+            section: "建築物".into(),
+            key: "notice/palette".into(),
+            name: "建築色".into(),
+            detail:
+                "LocalData.sav の建築パレットを確認できません。一括塗装と色の編集を保護しています"
+                    .into(),
+            value: "確認できません".into(),
+            control: Control::ReadOnly,
+        });
+    }
     if mode == Mode::Cheat {
         settings.extend(entries.iter().filter_map(|e| match &e.field {
             Field::Move(t) => t.build_setting(),
@@ -751,7 +817,7 @@ pub(super) fn apply(
         );
         let path = Path::new(files::LEVEL);
         let data = w.setting_read(updates, path)?;
-        let records = inspect_level(w, player, g, &data, None)?;
+        let records = inspect_level(w, player, g, &data, None, None)?;
         let donor = records
             .iter()
             .find_map(|r| match &r.field {
@@ -772,7 +838,7 @@ pub(super) fn apply(
             donor.check_external(w, updates)?;
         }
         let next = donor.edit_piece(&data, value, remove, |bytes| {
-            inspect_level(w, player, g, bytes, None)
+            inspect_level(w, player, g, bytes, None, None)
         })?;
         return w.setting_write(updates, path, &next);
     }
@@ -785,7 +851,7 @@ pub(super) fn apply(
     let path = Path::new(files::LEVEL);
     let mut data = w.setting_read(updates, path)?;
     let mut expected = HashMap::new();
-    let records = inspect_level(w, player, g, &data, palette.as_ref())?;
+    let records = inspect_level(w, player, g, &data, palette.as_ref(), None)?;
     let mut batch = Patches::default();
     for record in &records {
         if let Some(value) = changes.get(&record.setting.key) {
@@ -810,7 +876,7 @@ pub(super) fn apply(
         placement::resize(&data, &mut batch)?;
     }
     let data = batch.finish(&data)?;
-    let after = inspect_level(w, player, g, &data, palette.as_ref())?;
+    let after = inspect_level(w, player, g, &data, palette.as_ref(), None)?;
     // Ordinary controls display whole centimetres. Compare the actual
     // reread doubles for both horizontal axes before accepting a group edit.
     for record in &after {
@@ -824,7 +890,7 @@ pub(super) fn apply(
                 Field::Paint(group) => group.check(&data, colors()?, &value)?,
                 _ => ensure!(
                     record.setting.value == value,
-                    "設備の再読込結果が一致しません"
+                    "設備の再読み込み結果が一致しません"
                 ),
             }
         }

@@ -64,10 +64,15 @@ fn locations((names, data): (Vec<String>, Vec<u8>)) -> Result<Points> {
 impl Geography {
     pub(crate) fn load(a: &Assets) -> Self {
         Self {
-            locations: a.table(LOCATIONS).and_then(locations).unwrap_or_default(),
+            locations: a
+                .table(LOCATIONS)
+                .and_then(locations)
+                .inspect_err(|e| a.pak.issue(format!("目標地点　{LOCATIONS}: {e:#}")))
+                .unwrap_or_default(),
             dragon: a
                 .quest_package(DRAGON)
                 .and_then(locations)
+                .inspect_err(|e| a.pak.issue(format!("目標地点　{DRAGON}: {e:#}")))
                 .unwrap_or_default(),
         }
     }
@@ -238,18 +243,9 @@ impl Assets {
             });
         made.ok_or_else(|| error.unwrap_or_else(|| anyhow::anyhow!("画像がありません")))
     }
+
     /// A small UI texture, such as an item icon, prepared as the faces are
     /// and kept with the other art.
-    /// A game texture as stored, before any processing, for checks.
-    #[doc(hidden)]
-    pub fn texture_for_qa(&self, path: &str) -> Result<RgbaImage> {
-        portraits::texture(&self.pak, path).or_else(|e| {
-            let (w, h, grey) = portraits::g8(&self.pak, path).map_err(|_| e)?;
-            let pixels = grey.iter().flat_map(|&v| [v, v, v, 255]).collect();
-            RgbaImage::from_raw(w, h, pixels).context("寸法が不正です")
-        })
-    }
-
     pub fn ui_art(&self, path: &str) -> Result<RgbaImage> {
         let key = format!(
             "ui-{}",

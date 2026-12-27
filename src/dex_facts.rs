@@ -13,7 +13,7 @@ use crate::assets::GameSettings;
 use std::collections::BTreeMap;
 
 /// The game version every value below was read from or checked against.
-pub const READ_FROM: &str = "1.1.0.106683";
+pub const READ_FROM: &str = "1.1.1.106792";
 
 /// `Combi_BossPalRate` as read, for when the settings cannot be.
 pub const BOSS_PAL_RATE: f64 = 0.05;
@@ -105,7 +105,7 @@ macro_rules! default {
             source: $name,
             baseline: $base,
             used_by: $used,
-            read: Some(|r| setting(r, $name).or_else(|| Some($base.to_owned()))),
+            read: Some(|r| setting(r, $name)),
         }
     };
 }
@@ -191,7 +191,7 @@ const LOOKS: &str = "プレイヤーの外見";
 pub const FACTS: &[Fact] = &[
     // Breeding and mutation.
     setting!(
-        "配合の子がボス個体になる確率",
+        "配合の子がアルファパルになる確率",
         "Combi_BossPalRate",
         "0.05",
         BREED
@@ -385,52 +385,92 @@ pub const FACTS: &[Fact] = &[
         "nearest-rank",
         "最も近い配合ランクの子",
         "0x142EF3770",
-        "min |CombiRank − t|, then max CombiDuplicatePriority, then row order; ¬IsBoss ∧ ¬IgnoreCombi",
+        "min |CombiRank − t| → max CombiDuplicatePriority → min i · ¬IsBoss ∧ ¬IgnoreCombi",
         MUTATE
     ),
     code!(
         "mutation-alpha",
-        "突然変異の子はボス個体",
+        "突然変異の子はアルファパル",
         "FindRarePalNameByNomalName (0x142EF42D0), 0x142EF5250",
-        "first row: Tribe = Tribe ∧ IsBoss ∧ ¬IsTowerBoss ∧ ¬IsRaidBoss ∧ BattleBGM ≠ Predator; if none, itself",
+        "min i (Tribe[i] = Tribe ∧ IsBoss ∧ ¬IsTowerBoss ∧ ¬IsRaidBoss ∧ BattleBGM ≠ Predator) · ∅ → ID",
         BOTH
     ),
     code!(
         "breed-alpha",
-        "配合の子がボス個体になる",
+        "配合の子がアルファパルになる",
         "0x142EF5EE0",
-        "if ¬mutation ∧ rand < Combi_BossPalRate: FindRarePalNameByNomalName",
+        "¬Mutation ∧ rand < Combi_BossPalRate → FindRarePalNameByNomalName",
         BREED
     ),
     code!(
         "special",
         "特別な突然変異の候補と形態",
         "0x142EF5250, 0x142EEB460, FindBossPalNameByCharacterID (0x142EF2720)",
-        "weight 1 per ¬IsBoss ∧ ¬IgnoreCombi ∧ CombiRank > 0 row + ExtraCandidates; IsBoss: itself, else BOSS_id, else FindRarePalNameByNomalName, else itself",
+        "w = 1 (¬IsBoss ∧ ¬IgnoreCombi ∧ CombiRank > 0) + ExtraCandidates · IsBoss ? ID : BOSS_id ?? FindRarePalNameByNomalName ?? ID",
         MUTATE
     ),
     code!(
         "mutation-talent",
         "突然変異の個体値と濃縮",
         "0x142EF5250 (egg +0x80…0x83)",
-        "Talent ∈ [MinTalent, 100] ×3, special 100; Rank = InitialRank, special CharacterMaxRank",
+        "Talent ∈ [MinTalent, 100] ×3 · Rank = InitialRank · Special → (100 ×3, CharacterMaxRank)",
         MUTATE
     ),
     code!(
         "mutation-passives",
         "突然変異のパッシブ",
-        "0x142EF5250 calls 0x1431FCE10 (pool AddPal ∧ Rank ≥ 4), 0x1431FCDD0 (pool AddMutationPal); pools 0x143200290",
-        "+1 each to the inherited passives, at most 4",
+        "0x142EF5250 → 0x1431FCE10 (AddPal ∧ Rank ≥ 4), 0x1431FCDD0 (AddMutationPal) · 0x143200290",
+        "min(4, n + 1[AddPal] + 1[AddMutationPal])",
         MUTATE
     ),
     code!(
         "mutation-rate",
         "突然変異の確率",
         "0x142EF5EE0",
-        "Combi_MutationRate + cake + passive (%), clamp [0, 1]",
+        "clamp(Combi_MutationRate + Cake + Passive (%), 0, 1)",
         MUTATE
     ),
+    code!(
+        "捕獲のレベル差と残り HP",
+        "捕獲の確率",
+        "-50 / 50 / 99 / 1.3",
+        CAUGHT
+    ),
+    code!(
+        "捕獲の基本確率と揺れ",
+        "捕獲判定",
+        "0.5 / 9 / 256 / 3 / 1.25",
+        CAUGHT
+    ),
+    code!(
+        "孵化器の速度",
+        "HatchingPalEgg / Electric / Multi / MultiElectric / WithBreed",
+        "1 / 1.5 / 1 / 2 / 1200",
+        "タマゴの孵化"
+    ),
+    code!("ベビーシッター", "孵化速度ボーナス", "30%", "タマゴの孵化"),
+    code!(
+        "博士の手術の成功率と個体値の増減",
+        "手術",
+        "50% / +15 / -30",
+        "手術"
+    ),
     // Damage.
+    default!(
+        "技のレベル補正の指数",
+        "WazaAttackerLevelDamage_Power",
+        "0.5",
+        CALC
+    ),
+    default!("技の最終倍率", "FinalDamageRate_Waza", "0.8", CALC),
+    default!("ダメージ乱数の下限", "DamageRandomRate_Min", "0.9", CALC),
+    default!("ダメージ乱数の上限", "DamageRandomRate_Max", "1.1", CALC),
+    default!(
+        "手持ちの技のクールタイム倍率",
+        "OtomoWazaCoolDownSpeedRate",
+        "1",
+        CALC
+    ),
     setting!(
         "自分の属性の技の倍率",
         "DamageElementMatchRate",
@@ -471,8 +511,8 @@ pub const FACTS: &[Fact] = &[
     },
     code!(
         "属性の強弱",
-        "dex_reference.rs STRONG",
-        "Fire > Leaf, Ice; Leaf > Earth; Earth > Electricity; Electricity > Water; Water > Fire; Ice > Dragon; Dragon > Dark; Dark > Normal; same element resists; Normal never resists",
+        "IsElementStrong (0x1433E8410)",
+        "炎 > 草, 氷 · 草 > 地 > 雷 > 水 > 炎 · 氷 > 竜 > 闇 > 無 · 同属性は軽減、無属性は軽減なし",
         CALC
     ),
     timing!(
@@ -499,14 +539,14 @@ pub const FACTS: &[Fact] = &[
     timing!(
         "bow",
         "弓の溜めと発射",
-        "AM_Player_Female_FireCharge_Bow: last PalWeaponNotify + AM_Player_Female_Fire_Bow: PalWeaponNotify",
+        "AM_Player_Female_FireCharge_Bow: PalWeaponNotify[-1] + AM_Player_Female_Fire_Bow: PalWeaponNotify",
         "0.6193829 + 0.71775836 s",
         CALC
     ),
     timing!(
         "melee",
         "近接武器の 1 振り",
-        "AM_Player_Female_Attack_Melee_Combo: (SequenceLength − Loop section) ÷ 2",
+        "AM_Player_Female_Attack_Melee_Combo: (SequenceLength − Loop) ÷ 2",
         "(1.6666666 − 0.33262914) ÷ 2 s",
         CALC
     ),
@@ -520,14 +560,14 @@ pub const FACTS: &[Fact] = &[
     timing!(
         "reloads",
         "武器ごとの装填時間",
-        "AM_Player_{Male,Female}_Reload_{weapon}: SequenceLength ÷ RateScale (dex_reference.rs PACES)",
+        "AM_Player_{Male,Female}_Reload_{weapon}: SequenceLength ÷ RateScale (dex_reference.rs::PACES)",
         "22 / 22",
         CALC
     ),
     timing!(
         "武器ごとの射撃間隔・装填・オーバーヒート",
-        "weapon BP: GetShootInterval, ShotInterval; load and cool montages (dex_reference.rs PACES)",
-        "72",
+        "BP · GetShootInterval, ShotInterval · Montage (dex_reference.rs::PACES)",
+        "58",
         CALC
     ),
     // Where Pals are caught.
@@ -608,7 +648,7 @@ pub const FACTS: &[Fact] = &[
         "0.03",
         STATUS
     ),
-    default!("信頼度の下限", "FriendshipPoint_Min", "-15000", STATUS),
+    setting!("信頼度の下限", "FriendshipPoint_Min", "0", STATUS),
     default!("信頼度の上限", "FriendshipPoint_Max", "250000", STATUS),
     default!("ニックネームの長さ", "NickNameMaxLength", "24", SAVE),
     default!(
@@ -624,61 +664,61 @@ pub const FACTS: &[Fact] = &[
     code!(
         "パッシブによる作業適性の加算",
         "0x1430087C0, 0x1431FEC00",
-        "rank = min(MaxRank, base + saved + stars + Σ ToSelf effects 182 + i (WorkSuitabilityAddRank_*)); 0 where the species base is 0",
+        "Base = 0 → 0 · Base > 0 → min(MaxRank, Base + Saved + ★ + Σ ToSelf[182 + i] (WorkSuitabilityAddRank_*))",
         STATUS
     ),
     code!(
         "攻撃・防御・HP の切り捨て",
-        "CalcShotAttack 0x142FCF300, defense 0x142FD03E0, HP 0x142FD09B0",
+        "CalcShotAttack 0x142FCF300, DEF 0x142FD03E0, HP 0x142FD09B0",
         "a = trunc(Lv·LevelMultiply·(1 + IV·Talent_PerAdd)·X + ConstPlus); b = trunc(a·(1 + (Rank − 1)·GenkaiToppa_PerAdd)); c = trunc(b·(1 + Souls·AddXPerXRank))",
         STATUS
     ),
     code!(
         "作業速度の式",
-        "0x142FCFB60 (constant 0x146843930), final 0x142EF8960",
+        "0x142FCFB60 (constant 0x146843930), → 0x142EF8960",
         "b = trunc(trunc((CraftSpeed + trust) · TribeMultiply_CraftSpeed) · (1 + 0.1·(Rank − 1))); shown = RoundToInt(b · (1 + Souls·AddWorkSpeedPerWorkSpeedRank) · (1 + Σ passives %)) (0x1430027D0)",
         STATUS
     ),
-    default!(
+    setting!(
         "連れ歩きのレベル差の上限",
         "OtomoLevelSyncAddMaxLevel",
-        "3",
+        "0",
         STATUS
     ),
     code!(
         "連れ歩きのレベル補正",
         "CalcCorrectedLevel 0x142F032D0, UI 0x142EE99A0",
-        "OverrideLevel > 0 wins; a spawned partner fights at min(Level, TrainerLevel + 3) for attack and defense; HP keeps the saved level",
+        "OverrideLevel > 0 → OverrideLevel · Otomo → ATK, DEF = f(min(Level, TrainerLevel + OtomoLevelSyncAddMaxLevel)), HP = f(Level)",
         STATUS
     ),
     code!(
         "拠点での作業量",
         "WorkAmountBySec 0x14342D190, 0x143002810, GetCraftSpeedBuffRate 0x1430021C0",
-        "suitable work: RoundToInt(CraftSpeeds[kind][rank] · M); Anyone and players: RoundToInt(CraftSpeed · M); M = souls · sickness · food · hunger % · passives · camp; × WorkSpeedRate",
+        "RoundToInt(CraftSpeeds[kind][rank] · M) · (Anyone ∨ Player) → RoundToInt(CraftSpeed · M) · M = Souls × Sickness × Food × Hunger% × Passives × Camp · × WorkSpeedRate",
         STATUS
     ),
     code!(
         "スキルの実農園",
         "0x1430BC290, DT_MapObjectFarmSkillFruitsLottery, FarmSkillFruitsLotteryExcludeItemIds",
-        "the planted fruit 15, same element rarity 1 / 2 / 3: 15 / 7 / 3, nothing 60; never SkillCard_Psychokinesis",
+        "植えた実 15、同属性のレア度 1 / 2 / 3 → 15 / 7 / 3、∅ 60、SkillCard_Psychokinesis 0",
         CAUGHT
     ),
     code!(
         "アイテムの売値",
-        "CalcItemSellPrice 0x1432F5CA0, callers 0x142CE7EF1, 0x1431731C9",
+        "CalcItemSellPrice 0x1432F5CA0, ← 0x142CE7EF1, 0x1431731C9",
         "⌊n · Price · round₆(buff · SellItemRate) + 0.0001⌋",
         PRICE
     ),
     code!(
         "パルの売値",
         "CalcPalSellPrice 0x1432F6180",
-        "imported: ImportedPalSellPrice; else max(1, ⌊trunc((1 + (Lv − 1)·PalPriceConstantValueA) · Price) · round₆(buff)⌋)",
+        "Imported ? ImportedPalSellPrice : max(1, ⌊trunc((1 + (Lv − 1)·PalPriceConstantValueA) · Price) · round₆(buff)⌋)",
         PRICE
     ),
     Fact {
         label: "濃縮に必要な数（★0 から）",
         kind: Kind::Setting,
-        source: "CharacterRankUpRequiredNumMap; load fix-up 0x14300A470 raises the rank while RankUpExp reaches the step",
+        source: "CharacterRankUpRequiredNumMap · 0x14300A470 · RankUpExp ≥ CharacterRankUpRequiredNumMap[Rank] → Rank++",
         baseline: "4 / 8 / 12 / 24",
         used_by: SAVE,
         read: Some(|r| {
@@ -695,31 +735,31 @@ pub const FACTS: &[Fact] = &[
     code!(
         "経験値不足の補正",
         "0x14300DD90",
-        "Exp < Total(Level) → Exp = Total(Level); the level is never lowered",
+        "Exp < Total(Level) → Exp = Total(Level), ΔLevel = 0",
         SAVE
     ),
     code!(
         "個別アイテムの ID 検査",
         "InvalidDynamicItemStaticId 0x1432D1A80 → 0x1432EDD70",
-        "one DynamicItemSaveData ID missing from DT_ItemDataTable fails the world load",
+        "DynamicItemSaveData.ID ∉ DT_ItemDataTable → ワールドを読み込めません",
         SAVE
     ),
     code!(
         "プレイヤーの収納先の作り直し",
         "RepairSaveData 0x142FDE070",
-        "a party, box or item container missing from Level.sav is made anew and empty",
+        "手持ち・ボックス・持ち物の欠けた入れ物を空で再作成",
         SAVE
     ),
     code!(
-        "読込時の整え",
+        "読み込み時の整え",
         "0x14300A470, 0x143017A30",
-        "nickname cut to NickNameMaxLength, blank → empty; the six status entries added at 0; rank raised while RankUpExp reaches the step",
+        "len(NickName) ≤ NickNameMaxLength · trim(NickName) = ∅ → ∅ · StatusPoint[i] ?? 0 (i = 1…6) · RankUpExp ≥ CharacterRankUpRequiredNumMap[Rank] → Rank++",
         SAVE
     ),
     code!(
         "旧アイテム ID の置き換え",
         "DT_PalStaticItemIdRedirectData",
-        "SourceItemIds → DestinationItemId on load",
+        "SourceItemIds → DestinationItemId",
         "アイテムの追加"
     ),
     code!(
@@ -730,8 +770,8 @@ pub const FACTS: &[Fact] = &[
     ),
     code!(
         "野生のパッシブの個数",
-        "PassiveSkillAppendNumWeights (constructor 0x142FBE0F0)",
-        "0 / 1 / 2 / 3 / 4 at 10 / 76 / 10 / 3 / 1, capped by 4 − fixed",
+        "PassiveSkillAppendNumWeights (0x142FBE0F0)",
+        "min(n, 4 − n_fixed) · n = 0 / 1 / 2 / 3 / 4 → 10 / 76 / 10 / 3 / 1 %",
         CAUGHT
     ),
     Fact {
@@ -767,6 +807,7 @@ pub enum State {
 pub struct Status {
     pub fact: usize,
     pub state: State,
+    pub reason: Option<String>,
 }
 
 /// Every fact against its baseline.
@@ -774,16 +815,30 @@ pub fn check(r: &Read) -> Vec<Status> {
     FACTS
         .iter()
         .enumerate()
-        .map(|(i, f)| Status {
-            fact: i,
-            state: match f.read {
+        .map(|(fact, f)| {
+            let mut reason = None;
+            let state = match f.read {
                 None => State::ByHand,
                 Some(read) => match read(r) {
+                    None if f.kind == Kind::Default => State::ByHand,
                     None => State::Missing,
+                    Some(v)
+                        if matches!(f.kind, Kind::Code | Kind::Timing)
+                            && (v.starts_with("確かめられません（")
+                                || v.starts_with("測れません（")) =>
+                    {
+                        reason = Some(v);
+                        State::Missing
+                    }
                     Some(v) if v == f.baseline => State::Same,
                     Some(v) => State::Changed(v),
                 },
-            },
+            };
+            Status {
+                fact,
+                state,
+                reason,
+            }
         })
         .collect()
 }
@@ -803,8 +858,11 @@ mod tests {
         let at = |label: &str| FACTS.iter().position(|f| f.label == label).unwrap();
         let s = check(&r);
         // A code default stands until the blueprint sets it.
-        assert_eq!(s[at("突然変異の基本確率")].state, State::Same);
-        assert_eq!(s[at("配合の子がボス個体になる確率")].state, State::Missing);
+        assert_eq!(s[at("突然変異の基本確率")].state, State::ByHand);
+        assert_eq!(
+            s[at("配合の子がアルファパルになる確率")].state,
+            State::Missing
+        );
         assert_eq!(s[at("属性の強弱")].state, State::ByHand);
         settings.values.insert("Combi_MutationRate".into(), 0.02);
         settings
@@ -820,7 +878,7 @@ mod tests {
             s[at("突然変異の基本確率")].state,
             State::Changed("0.02".into())
         );
-        assert_eq!(s[at("配合の子がボス個体になる確率")].state, State::Same);
+        assert_eq!(s[at("配合の子がアルファパルになる確率")].state, State::Same);
     }
 
     /// The ledger keeps step with the values the editor holds itself.
@@ -832,7 +890,7 @@ mod tests {
             super::super::reference::PACE_COUNT.to_string()
         );
         assert_eq!(
-            at("配合の子がボス個体になる確率").baseline,
+            at("配合の子がアルファパルになる確率").baseline,
             BOSS_PAL_RATE.to_string()
         );
         let rules = super::super::reference::MutationRules::default();

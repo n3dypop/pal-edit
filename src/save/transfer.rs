@@ -30,6 +30,7 @@ pub enum Operation {
     },
     Delete,
 }
+#[derive(Clone)]
 pub struct Order {
     pub player: usize,
     pub selected: Vec<usize>,
@@ -41,6 +42,8 @@ pub struct Order {
 pub struct Target {
     pub location: Location,
     pub capacity: u32,
+    /// One-based slot numbers in placement order. A requested first
+    /// slot of zero means automatic placement, never a displayed slot.
     pub free: Vec<u32>,
 }
 
@@ -87,7 +90,14 @@ impl World {
             })
     }
     fn container_id(&self, loc: Location, player: usize) -> Result<Guid> {
-        let owner = world_owner(loc, player).map(|i| self.profiles[i].user);
+        let owner = world_owner(loc, player)
+            .map(|i| {
+                self.profiles
+                    .get(i)
+                    .map(|p| p.user)
+                    .context("プレイヤーを確認できません")
+            })
+            .transpose()?;
         let guild = self.guild(player)?;
         if let Location::Camp(n) = loc {
             ensure!(
@@ -112,7 +122,8 @@ impl World {
         let cap = g
             .camp_caps()
             .zip(self.camp_level(n))
-            .and_then(|(caps, level)| caps.get(level).copied())?;
+            .and_then(|(caps, level)| caps.get(level).copied())
+            .unwrap_or(0);
         let at = || self.pals.iter().filter(|p| p.location == Location::Camp(n));
         let high = at().map(|p| p.slot as usize).max().unwrap_or(0);
         Some(cap.max(at().count()).max(high))
@@ -132,6 +143,9 @@ impl World {
         result
     }
     pub(super) fn all_targets(&self, player: usize) -> Vec<Target> {
+        if player >= self.profiles.len().max(1) {
+            return Vec::new();
+        }
         let mut result = vec![];
         let mut locs = self
             .index
@@ -152,7 +166,7 @@ impl World {
             let (capacity, free) = if archive(location) {
                 let Some(s) = self
                     .storage(location, player)
-                    .filter(|s| s.problem.is_none())
+                    .filter(|s| s.problem.is_none() && s.writable)
                 else {
                     continue;
                 };
@@ -195,6 +209,11 @@ impl World {
         }
         result
     }
+    /// Validate a move preview without materializing files or applying it.
+    pub fn check_move(&self, game: &Game, mode: Mode, order: &Order) -> bool {
+        matches!(order.operation, Operation::Move) && self.plan(game, mode, order).is_ok()
+    }
+
     pub fn transfer(
         &self,
         g: &Game,
@@ -207,11 +226,7 @@ impl World {
             for id in &mut order.selected {
                 let p = self.pals.get(*id).context("選択した個体がありません")?;
                 *id = w
-                    .pals
-                    .iter()
-                    .position(|q| {
-                        p.instance == q.instance && p.location == q.location && p.player == q.player
-                    })
+                    .find_pal(self.pal_key(p))
                     .context("編集後の個体を特定できません")?;
             }
             return w.transfer(g, mode, &BTreeMap::new(), order);
@@ -280,7 +295,7 @@ impl World {
                 self.index
                     .account
                     .as_ref()
-                    .context("グローバル保管がありません")?
+                    .context("グローバルパルボックスがありません")?
                     .read()?
             };
             let d = codec::decode(&packed)?;
@@ -363,7 +378,7 @@ impl World {
         }
         ensure!(
             actual == expected,
-            "再読込時の保管枠・所有者・個体情報に差があります"
+            "再読み込み時の保管枠・所有者・個体情報に差があります"
         );
         let focus = plan
             .entries
@@ -423,6 +438,11 @@ impl World {
                 moves.push((selected[0], destination, first));
                 moves.push((index, src.location, src.slot));
             } else {
+                ensure!(
+                    first != 0 || target.free.len() >= total,
+                    "空き枠が {} 枠足りません",
+                    total - target.free.len()
+                );
                 let mut slots = target.free.into_iter().filter(|&i| i >= first);
                 for &id in selected {
                     for _ in 0..count {
@@ -431,7 +451,7 @@ impl World {
                             destination,
                             slots
                                 .next()
-                                .context("指定位置以降の空き枠が不足しています")?,
+                                .context("指定した枠から後の空き枠が足りません")?,
                         ));
                     }
                 }
@@ -557,10 +577,9 @@ impl World {
         }
         for (id, location, slot) in moves {
             let old = self.pals.get(id).context("個体がありません")?;
-            ensure!(
-                old.editable && old.player.is_none_or(|p| p == player),
-                "対象の個体は読み取り専用、または別プレイヤーの所有です"
-            );
+            if let Some(reason) = self.edit_block(player, old) {
+                anyhow::bail!("{}　{reason}", old.id);
+            }
             ensure!(
                 !cheat_only(old) || mode == Mode::Cheat,
                 "Extended mode 専用の個体が含まれます"
@@ -605,7 +624,7 @@ impl World {
                 }
                 (old.instance, old.stats.clone())
             };
-            let pal = Pal {
+            let mut pal = Pal {
                 instance,
                 location,
                 slot,
@@ -615,7 +634,11 @@ impl World {
                 stats,
                 ..old.clone()
             };
+            if matches!(operation, Operation::Copy { .. }) {
+                g.limit_copy_hp(old, &mut pal);
+            }
             plan.entries.push(Entry {
+                world_row: None,
                 source: Some(id),
                 pal,
                 key: vec![],
@@ -639,6 +662,8 @@ impl World {
     }
 }
 struct Entry {
+    /// Same-world transfers keep the complete original character map row.
+    world_row: Option<Vec<u8>>,
     // None is a freshly serialized character, with no source row to capture.
     source: Option<usize>,
     pal: Pal,
@@ -738,6 +763,11 @@ impl Plan {
             if src.stats != a.pal.stats {
                 patch.pal(d, layout, &src.stats, &a.pal.stats)?;
             }
+            if a.pal.vitals.hp != src.vitals.hp
+                && let Some(limit) = a.pal.vitals.hp
+            {
+                patch.cap_hp(d, layout, limit)?;
+            }
             let cross = src.location == Location::Global && loc != Location::Global;
             a.uid = if cross {
                 w.profiles[self.player].user
@@ -759,14 +789,6 @@ impl Plan {
                     "StructProperty:PalCharacterSlotId",
                     slot_fields(id, a.pal.slot - 1),
                 )?;
-                for field in ["UniqueNPCID", "SkinName"] {
-                    if let Some(t) = f.optional(field, "NameProperty")? {
-                        let name = t.text(d)?;
-                        if name.is_empty() || name.eq_ignore_ascii_case("None") {
-                            patch.clear(layout, field, "NameProperty")?;
-                        }
-                    }
-                }
             } else if !f.map.contains_key("SlotId") {
                 patch.field(
                     layout,
@@ -806,6 +828,14 @@ impl Plan {
                     GUID,
                 )?;
                 patch.clear(layout, "ItemContainerId", "StructProperty:PalContainerId")?;
+            }
+            if !archive(src.location) && !archive(loc) {
+                if src.instance != a.pal.instance {
+                    patch.replace(layout.iid.clone(), a.pal.instance.to_vec());
+                }
+                patch.resize_pal(layout, patch.delta)?;
+                a.world_row = Some(patch.section(d, layout.row.clone())?);
+                continue;
             }
             let body = patch.section(d, layout.parameter.body.clone())?;
             a.param = tag_bytes("SaveParameter", PARAM, &body);
@@ -908,6 +938,16 @@ impl Plan {
             let version = &d[ver.start_offset..ver.body.end];
             let mut records = Vec::new();
             for a in &active {
+                if let Some(original) = &a.world_row {
+                    ensure!(
+                        records.len().saturating_add(original.len()) <= codec::LIMIT,
+                        "個体データが大きすぎます"
+                    );
+                    records.extend(original);
+                    guilds_added.extend(a.uid);
+                    guilds_added.extend(a.pal.instance);
+                    continue;
+                }
                 ensure!(!a.param.is_empty(), "移動元を確認できません");
                 let mut value = Vec::from([0u8; 4]);
                 value.extend(&a.param);
@@ -982,7 +1022,7 @@ impl Plan {
                         );
                     }
                 }
-                release_items(d, &world, &mut batch, &mut items)?;
+                release_items(d, &world, &mut batch, items.clone())?;
             }
         }
         if !locker.is_empty()
@@ -1020,6 +1060,7 @@ impl Plan {
         }
         batch.resize(&parsed.world, batch.delta)?;
         let out = batch.finish(d)?;
+        check_released_items(&out, &items)?;
         let check = roster::parse(&out, &w.profiles, true)?;
         for a in active.iter().filter(|a| a.source.is_none()) {
             let ix = check
@@ -1073,10 +1114,10 @@ impl Plan {
             .filter_map(|&i| {
                 let p = &w.pals[i];
                 (!archive(p.location)
-                    && !self
-                        .entries
-                        .iter()
-                        .any(|a| a.source == Some(i) && !archive(a.pal.location)))
+                    && !self.entries.iter().any(|a| {
+                        a.source == Some(i)
+                            && matches!(a.pal.location, Location::Box | Location::Party)
+                    }))
                 .then_some(p.instance)
             })
             .collect::<HashSet<_>>();
@@ -1145,17 +1186,27 @@ fn write_slots(
     }
     let mut seen = HashSet::new();
     let mut version = None;
+    let mut had_slots = false;
+    let mut missing = vec![];
     let mut waiting = Vec::new();
     for _ in 0..n {
         let id = r.fields()?.guid(d, "ID")?;
         let mut v = r.fields()?;
         let reference = v.flag("bReferenceSlot")?;
         let Some(outer) = v.map.remove("Slots") else {
+            if !reference && let Some(additions) = targets.remove(&id) {
+                let entries = additions
+                    .iter()
+                    .map(|a| (a.pal.slot - 1, a.uid, a.pal.instance))
+                    .collect();
+                missing.push((v.terminator, entries));
+            }
             continue;
         };
         let (len, inner) = outer
             .reader(d)
             .array_tag("Slots", "StructProperty:PalCharacterSlotSaveData")?;
+        had_slots |= !reference && len != 0;
         let mut items = inner.reader(d);
         let mut rest = Vec::new();
         let mut drop_count = 0;
@@ -1207,6 +1258,27 @@ fn write_slots(
         seen == *removed && targets.is_empty(),
         "収納先と個体の対応が異なります"
     );
+    // Empty containers have no slot from which to copy CustomVersionData.
+    // Use the supported version only for a world without any real slots.
+    // A populated world with unknown rows must still fail closed.
+    let empty_version;
+    if !had_slots && version.is_none() {
+        empty_version = tag_bytes(
+            "CustomVersionData",
+            RAW,
+            &[
+                24, 0, 0, 0, 1, 0, 0, 0, 56, 11, 0, 222, 73, 73, 215, 206, 151, 223, 45, 153, 192,
+                193, 195, 105, 1, 0, 0, 0,
+            ],
+        );
+        version = Some(empty_version.as_slice());
+    }
+    for (pos, entries) in missing {
+        batch.replace(
+            pos..pos,
+            duplicate::initial_slots(entries, version.context("枠の形式を確認できません")?),
+        );
+    }
     for (outer, inner, len, rest, mut adds, drop_count, mut delta) in waiting {
         batch.length(
             outer.body.start,
@@ -1215,15 +1287,13 @@ fn write_slots(
         )?;
         adds.sort_by_key(|a| a.pal.slot);
         for a in adds {
-            let mut raw = 38u32.to_le_bytes().to_vec();
-            raw.extend(a.uid);
-            raw.extend(a.pal.instance);
-            raw.extend([0; 6]);
             let slot = a.pal.slot - 1;
-            let mut data = tag_bytes("SlotIndex", "IntProperty", &slot.to_le_bytes());
-            data.extend(tag_bytes("RawData", RAW, &raw));
-            data.extend(version.context("枠の形式を確認できません")?);
-            data.extend(END);
+            let data = duplicate::slot_row(
+                slot,
+                a.uid,
+                a.pal.instance,
+                version.context("枠の形式を確認できません")?,
+            );
             delta += data.len() as isize;
             let at = rest
                 .iter()
@@ -1279,11 +1349,34 @@ pub(super) fn release_work(
     delta_tag(batch, &inner, before)?;
     delta_tag(batch, work, before)
 }
+
+// The Pal and its private empty cargo row are gone. A surviving reference
+// (for example from a chest) means the container was not private after all.
+fn check_released_items(level: &[u8], items: &HashSet<Guid>) -> Result<()> {
+    ensure!(
+        items.is_empty() || inventory::no_references(items)(level),
+        "削除対象を参照するワールド情報があります"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn released_cargo_must_not_leave_a_chest_reference() {
+    let items = HashSet::from([[1; 16], [2; 16]]);
+    let mut level = vec![0; 7];
+    level.extend([2; 16]);
+    assert!(check_released_items(&level, &items).is_err());
+    level[22] = 3;
+    assert!(check_released_items(&level, &items).is_ok());
+    assert!(check_released_items(&[1; 16], &HashSet::new()).is_ok());
+}
+
 fn release_items(
     d: &[u8],
     world: &Fields,
     batch: &mut Patches,
-    items: &mut HashSet<Guid>,
+    mut items: HashSet<Guid>,
 ) -> Result<()> {
     let map = world.get("ItemContainerSaveData", MAP)?;
     let (n, mut r) = map.map(d)?;

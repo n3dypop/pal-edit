@@ -4,10 +4,170 @@
 use super::*;
 use pal_edit::dex::fmt_num;
 
-/// Pairs shown at once; the rest are counted.
-const MAX_PAIRS: usize = 240;
-/// Mutation parent pairs shown at once.
-const MAX_MUTATION_PAIRS: usize = 60;
+/// Keep just the two lists for the current child. The ownership data and
+/// localized names belong to this DexPage and are replaced on resume.
+const PER_PAGE: usize = 24;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParentsKey {
+    child: String,
+    fixed: Option<String>,
+    ancient: bool,
+    owned_only: bool,
+    wild_only: bool,
+    no_rare: bool,
+    order: usize,
+}
+impl ParentsKey {
+    fn new(child: &str, s: &BreedState, saved: bool, mutation: bool) -> Self {
+        Self {
+            child: child.into(),
+            fixed: s.breed.iter().flatten().next().cloned(),
+            ancient: mutation && s.ancient,
+            owned_only: saved && s.owned_only,
+            wild_only: s.wild_only,
+            no_rare: s.no_rare,
+            order: if mutation {
+                s.mutation_pair_order
+            } else {
+                s.pair_order
+            },
+        }
+    }
+}
+type Parents<T> = Arc<Vec<(String, String, T)>>;
+#[derive(Default)]
+struct PairList<T> {
+    key: Option<ParentsKey>,
+    rows: Parents<T>,
+    page: usize,
+}
+impl<T> PairList<T> {
+    fn get(
+        &mut self,
+        key: ParentsKey,
+        load: impl FnOnce() -> Vec<(String, String, T)>,
+    ) -> (Parents<T>, usize) {
+        if self.key.as_ref() != Some(&key) {
+            self.rows = Arc::new(load());
+            self.key = Some(key);
+            self.page = 0;
+        }
+        (self.rows.clone(), self.page)
+    }
+    fn step(&mut self, forward: bool) {
+        let last = self.rows.len().saturating_sub(1) / PER_PAGE;
+        self.page = if forward {
+            (self.page + 1).min(last)
+        } else {
+            self.page.saturating_sub(1)
+        };
+    }
+}
+#[derive(Default)]
+pub(super) struct PairLists {
+    normal: std::cell::RefCell<PairList<bool>>,
+    mutation: std::cell::RefCell<PairList<f64>>,
+}
+
+#[::core::prelude::v1::test]
+fn parent_pages_keep_every_pair_and_only_repeat_identical_queries() {
+    let mut rows = PairList::<bool>::default();
+    let mut s = BreedState::default();
+    let first = ParentsKey::new("a", &s, true, false);
+    let load = || {
+        (0..49)
+            .map(|n| (n.to_string(), "b".into(), false))
+            .collect()
+    };
+    let _ = rows.get(first.clone(), load);
+    let mut hits = Vec::new();
+    for n in 0..3 {
+        let (all, page) = rows.get(first.clone(), || panic!("recalculated"));
+        assert_eq!(page, n);
+        hits.extend(
+            all.iter()
+                .skip(page * PER_PAGE)
+                .take(PER_PAGE)
+                .map(|v| v.0.clone()),
+        );
+        rows.step(true);
+    }
+    assert_eq!(hits, (0..49).map(|n| n.to_string()).collect::<Vec<_>>());
+    assert_eq!(rows.page, 2);
+    rows.step(false);
+    assert_eq!(rows.page, 1);
+    s.owned_only = true;
+    assert_eq!(rows.get(ParentsKey::new("a", &s, true, false), load).1, 0);
+    assert_ne!(ParentsKey::new("a", &s, true, false), first);
+    let m = ParentsKey::new("a", &s, true, true);
+    s.ancient = true;
+    assert_ne!(ParentsKey::new("a", &s, true, true), m);
+    s.ancient = false;
+    s.breed[1] = Some("b".into());
+    assert_ne!(ParentsKey::new("a", &s, true, true), m);
+}
+
+impl Editor {
+    fn parent_pages(
+        &self,
+        mutation: bool,
+        page: usize,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.colors;
+        let pages = total.div_ceil(PER_PAGE);
+        let button = |forward: bool, cx: &mut Context<Self>| {
+            let icon = if forward {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronLeft
+            };
+            let enabled = if forward { page + 1 < pages } else { page > 0 };
+            if !enabled {
+                return div()
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(0.35)
+                    .child(icon.view(Icon::TOOL, t.dim))
+                    .into_any_element();
+            }
+            t.tool(
+                (
+                    "breed-page",
+                    usize::from(mutation) * 2 + usize::from(forward),
+                ),
+                icon,
+                format!(
+                    "{}　{} / {pages} ページへ",
+                    tr(if mutation { "突然変異" } else { "配合" }),
+                    if forward { page + 2 } else { page }
+                ),
+                t.fg,
+                cx,
+                move |e, cx| {
+                    if let Panel::Dex(p) = &mut e.panel {
+                        if mutation {
+                            p.parent_lists.mutation.get_mut().step(forward);
+                        } else {
+                            p.parent_lists.normal.get_mut().step(forward);
+                        }
+                        cx.notify();
+                    }
+                },
+            )
+            .into_any_element()
+        };
+        row()
+            .justify_end()
+            .gap_1()
+            .child(button(false, cx))
+            .child(txt(format!("{} / {pages}", page + 1), 12., t.dim))
+            .child(button(true, cx))
+    }
+}
 
 impl Editor {
     /// Toggles that narrow the parents the simulator suggests.
@@ -23,19 +183,19 @@ impl Editor {
             (
                 "所持しているパルだけ",
                 "開いているワールドで自分が持っているパルだけを親にします",
-                p.owned_only,
+                p.simulation.owned_only,
                 save,
             ),
             (
                 "野生で出会えるパルだけ",
                 "フィールドの出現表か釣りで出会えるパルだけを親にします",
-                p.wild_only,
+                p.simulation.wild_only,
                 true,
             ),
             (
                 "伝説・襲撃ボスを除く",
                 "レア度 20 以上のパルと襲撃ボスのパルを親にしません",
-                p.no_rare,
+                p.simulation.no_rare,
                 true,
             ),
         ];
@@ -44,9 +204,9 @@ impl Editor {
             let chip = act(("breed-filter", k), cx, move |e, _| {
                 if let Panel::Dex(p) = &mut e.panel {
                     let flag = match k {
-                        0 => &mut p.owned_only,
-                        1 => &mut p.wild_only,
-                        _ => &mut p.no_rare,
+                        0 => &mut p.simulation.owned_only,
+                        1 => &mut p.simulation.wild_only,
+                        _ => &mut p.simulation.no_rare,
                     };
                     *flag = !*flag;
                     p.detail = ScrollHandle::new();
@@ -89,47 +249,55 @@ impl Editor {
                 .map(|(c, i)| dex.entries[&c][i].name.clone())
                 .unwrap_or_else(|| id.to_owned())
         };
-        let owned = self.owned_species();
-        let fixed = p.breed.iter().flatten().next().cloned();
-        let mut pairs: Vec<(String, String, bool)> = vec![];
-        for pair in dex.parents_of(child) {
-            let (a, b) = match &fixed {
-                Some(f) if &pair.a == f => (pair.a.clone(), pair.b.clone()),
-                Some(f) if &pair.b == f => (pair.b.clone(), pair.a.clone()),
-                Some(_) => continue,
-                None if pair.a <= pair.b => (pair.a.clone(), pair.b.clone()),
-                None => (pair.b.clone(), pair.a.clone()),
-            };
-            let free = fixed.is_none();
-            if (free && !fit(&a)) || !fit(&b) {
-                continue;
-            }
-            if !pairs.iter().any(|(x, y, _)| *x == a && *y == b) {
-                pairs.push((a, b, pair.special));
-            }
-        }
+        let owned = &p.owned;
+        let fixed = p.simulation.breed.iter().flatten().next().cloned();
         let have = |id: &str| owned.contains_key(id);
-        let rarity = |id: &str| dex.traits.get(id).map_or(0., |x| x.rarity);
-        match p.pair_order {
-            // By name.
-            1 => pairs.sort_by_cached_key(|(a, b, _)| (name(a), name(b))),
-            // Parents easiest to meet first: the rarer parent decides.
-            2 => pairs.sort_by(|x, y| {
-                let r = |(a, b, _): &(String, String, bool)| rarity(a).max(rarity(b));
-                r(x).total_cmp(&r(y)).then_with(|| {
-                    (rarity(&x.0) + rarity(&x.1)).total_cmp(&(rarity(&y.0) + rarity(&y.1)))
-                })
-            }),
-            // Pairs the player can make now first, then by name.
-            _ => pairs.sort_by_cached_key(|(a, b, _)| {
-                (
-                    !(have(a) && have(b)),
-                    !(have(a) || have(b)),
-                    name(a),
-                    name(b),
-                )
-            }),
-        }
+        let key = ParentsKey::new(child, &p.simulation, self.data.is_some(), false);
+        let (pairs, page) = p.parent_lists.normal.borrow_mut().get(key, || {
+            let mut pairs: Vec<(String, String, bool)> = vec![];
+            for pair in dex.parents_of(child) {
+                let (a, b) = match &fixed {
+                    Some(f) if &pair.a == f => (pair.a.clone(), pair.b.clone()),
+                    Some(f) if &pair.b == f => (pair.b.clone(), pair.a.clone()),
+                    Some(_) => continue,
+                    None if pair.a <= pair.b => (pair.a.clone(), pair.b.clone()),
+                    None => (pair.b.clone(), pair.a.clone()),
+                };
+                let free = fixed.is_none();
+                if (free && !fit(&a))
+                    || !fit(&b)
+                    || (p.simulation.owned_only && self.data.is_some() && !has_pair(owned, &a, &b))
+                {
+                    continue;
+                }
+                if !pairs.iter().any(|(x, y, _)| *x == a && *y == b) {
+                    pairs.push((a, b, pair.special));
+                }
+            }
+
+            let rarity = |id: &str| dex.traits.get(id).map_or(0., |x| x.rarity);
+            match p.simulation.pair_order {
+                // By name.
+                1 => pairs.sort_by_cached_key(|(a, b, _)| (name(a), name(b))),
+                // Parents easiest to meet first: the rarer parent decides.
+                2 => pairs.sort_by(|x, y| {
+                    let r = |(a, b, _): &(String, String, bool)| rarity(a).max(rarity(b));
+                    r(x).total_cmp(&r(y)).then_with(|| {
+                        (rarity(&x.0) + rarity(&x.1)).total_cmp(&(rarity(&y.0) + rarity(&y.1)))
+                    })
+                }),
+                // Pairs the player can make now first, then by name.
+                _ => pairs.sort_by_cached_key(|(a, b, _)| {
+                    (
+                        !has_pair(owned, a, b),
+                        !(have(a) || have(b)),
+                        name(a),
+                        name(b),
+                    )
+                }),
+            }
+            pairs
+        });
         let mut orders = row()
             .id("breed-pair-order")
             .gap_1()
@@ -141,11 +309,11 @@ impl Editor {
             .into_iter()
             .enumerate()
         {
-            let on = p.pair_order == k;
+            let on = p.simulation.pair_order == k;
             orders = orders.child(
                 act(("breed-pair-order", k), cx, move |e, _| {
                     if let Panel::Dex(p) = &mut e.panel {
-                        p.pair_order = k;
+                        p.simulation.pair_order = k;
                     }
                 })
                 .checked(Role::RadioButton, on)
@@ -173,12 +341,24 @@ impl Editor {
             ),
         };
         let mut grid = row().gap_2().flex_wrap().items_start();
-        for (n, (a, b, special)) in pairs.iter().take(MAX_PAIRS).enumerate() {
+        for (n, (a, b, special)) in pairs
+            .iter()
+            .enumerate()
+            .skip(page * PER_PAGE)
+            .take(PER_PAGE)
+        {
             grid = grid.child(self.breed_pick_card(
                 &dex,
                 (a, b),
                 *special,
-                (have(a), have(b)),
+                (
+                    have(a),
+                    if a == b {
+                        has_pair(owned, a, b)
+                    } else {
+                        have(b)
+                    },
+                ),
                 ("breed-pick", n),
                 None,
                 cx,
@@ -196,7 +376,7 @@ impl Editor {
         if pairs.is_empty() {
             block = block.child(note(
                 match &fixed {
-                    _ if p.owned_only || p.wild_only || p.no_rare => {
+                    _ if p.simulation.owned_only || p.simulation.wild_only || p.simulation.no_rare => {
                         "条件に合う組み合わせがありません。親の条件を外すと見つかる場合があります。".to_owned()
                     }
                     Some(f) => format!(
@@ -210,14 +390,8 @@ impl Editor {
                 t.dim,
             ));
         }
-        if pairs.len() > MAX_PAIRS {
-            block = block.child(note(
-                format!(
-                    "先頭の {MAX_PAIRS} 組を表示しています（全 {} 組）。親の条件で絞り込めます。",
-                    pairs.len()
-                ),
-                t.dim,
-            ));
+        if pairs.len() > PER_PAGE {
+            block = block.child(self.parent_pages(false, page, pairs.len(), cx));
         }
         block.child(grid)
     }
@@ -270,21 +444,24 @@ impl Editor {
                                     .bottom(px(-2.))
                                     .right(px(-4.))
                                     .size(px(16.))
-                                    .rounded_full()
-                                    .bg(rgb(t.fg))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::Check.view(10., t.surface)),
+                                    .child(Icon::Check.view(14., t.fg)),
                             )
                         }),
                 )
-                .child(txt(name(id), 11., t.fg).max_w(px(64.)).truncate())
+                .child(
+                    txt(name(id), 11., t.fg)
+                        .w(px(64.))
+                        .whitespace_normal()
+                        .text_center(),
+                )
         };
         let (x, y) = (a.to_owned(), b.to_owned());
         act(id, cx, move |e, _| {
             if let Panel::Dex(p) = &mut e.panel {
-                p.breed = [Some(x.clone()), Some(y.clone())];
+                p.simulation.breed = [Some(x.clone()), Some(y.clone())];
                 p.detail = ScrollHandle::new();
             }
         })
@@ -360,18 +537,30 @@ impl Editor {
             .aria_label(tr("施設"))
             .child(txt("施設", 12., t.dim).w(px(96.)).flex_none());
         for (k, label) in [farm, ancient.clone()].into_iter().enumerate() {
-            places = places.child(chip(
-                ("breed-facility", k),
-                label,
-                p.ancient == (k == 1),
-                Role::RadioButton,
-                cx,
-                Box::new(move |p| p.ancient = k == 1),
-            ));
+            places = places.child(
+                chip(
+                    ("breed-facility", k),
+                    label,
+                    p.simulation.ancient == (k == 1),
+                    Role::RadioButton,
+                    cx,
+                    Box::new(move |p| p.simulation.ancient = k == 1),
+                )
+                .child(self.dex_art(
+                    &dex,
+                    Cat::Build,
+                    if k == 0 {
+                        "BreedFarm"
+                    } else {
+                        "MultiElectricHatchingPalEggWithBreed"
+                    },
+                    20.,
+                )),
+            );
         }
         // The plain cake has no entry in the game's breeding items.
         let items = &dex.calc.settings.breeding_items;
-        let cake = p.cake.checked_sub(1).and_then(|k| items.get(k));
+        let cake = p.simulation.cake.checked_sub(1).and_then(|k| items.get(k));
         let mut cakes = row()
             .id("breed-cake")
             .gap_1()
@@ -410,11 +599,17 @@ impl Editor {
                 chip(
                     ("breed-cake", k),
                     label.clone(),
-                    p.cake == k || (k == 0 && cake.is_none()),
+                    p.simulation.cake == k || (k == 0 && cake.is_none()),
                     Role::RadioButton,
                     cx,
-                    Box::new(move |p| p.cake = k),
+                    Box::new(move |p| p.simulation.cake = k),
                 )
+                .child(self.dex_art(
+                    &dex,
+                    Cat::Item,
+                    item.map_or("Cake", |b| b.item.as_str()),
+                    20.,
+                ))
                 .hint(t, effect.clone())
                 .aria_label(tr(format!("{label}　{effect}"))),
             );
@@ -430,17 +625,17 @@ impl Editor {
                     chip(
                         ("breed-booster", 0),
                         label.clone(),
-                        p.booster,
+                        p.simulation.booster,
                         Role::CheckBox,
                         cx,
-                        Box::new(|p| p.booster = !p.booster),
+                        Box::new(|p| p.simulation.booster = !p.simulation.booster),
                     )
                     .hint(t, effect.clone())
                     .aria_label(tr(format!("{label}　{effect}")))
                 })
         });
         let cake_bonus = cake.map_or(0., |c| c.mutation);
-        let passive_bonus = boost.filter(|_| p.booster).map_or(0., |b| b.1);
+        let passive_bonus = boost.filter(|_| p.simulation.booster).map_or(0., |b| b.1);
         let chance = 100. * rules.chance(cake_bonus, passive_bonus);
         let eggs = cake.map_or(1, |c| c.eggs);
         let per_cake = 100. * (1. - (1. - chance / 100.).powi(eggs as i32));
@@ -449,7 +644,7 @@ impl Editor {
             .gap_3()
             .flex_wrap()
             .role(Role::Group)
-            .aria_label(tr(format!("タマゴ 1 個あたり {}%", fmt_num(chance))))
+            .aria_label(tr(format!("タマゴ 1 個あたり {}%", fmt_share(chance))))
             .child(
                 col()
                     .p_3()
@@ -458,7 +653,7 @@ impl Editor {
                     .border_1()
                     .border_color(rgb(t.line))
                     .child(txt("タマゴ 1 個あたり", 11., t.dim))
-                    .child(mono(format!("{}%", fmt_num(chance)), 20., t.fg)),
+                    .child(mono(format!("{}%", fmt_share(chance)), 20., t.fg)),
             )
             .when(eggs > 1, |d| {
                 d.child(
@@ -469,7 +664,7 @@ impl Editor {
                         .border_1()
                         .border_color(rgb(t.line))
                         .child(txt(format!("ケーキ 1 個（タマゴ {eggs} 個）"), 11., t.dim))
-                        .child(mono(format!("{per_cake:.2}%"), 20., t.fg)),
+                        .child(mono(pal_edit::dex::percent(per_cake), 20., t.fg)),
                 )
             });
         let mut passives = row().gap_1().flex_wrap();
@@ -485,8 +680,8 @@ impl Editor {
                     .border_1()
                     .border_color(rgb(t.line))
                     .rounded(px(6.))
-                    .aria_label(tr(format!("{name}　{hint}")))
-                    .hint(t, hint),
+                    .hint(t, hint.clone())
+                    .aria_label(tr(format!("{name}　{hint}"))),
             );
         }
         let stars = |rank: u8| rank.saturating_sub(1);
@@ -500,7 +695,7 @@ impl Editor {
             .child(summary)
             .child(note(
                 format!(
-                    "突然変異で生まれたパルは、親より配合ランクの高いパルのボス個体で、個体値（HP・攻撃・防御）が {}〜100、濃縮 ★{} で生まれます。",
+                    "突然変異で生まれる子は、親より配合ランクの高い種族のアルファパルです。個体値（HP・攻撃・防御）が {}〜100、濃縮 ★{} で生まれます。",
                     rules.min_talent,
                     stars(rules.initial_rank)
                 ),
@@ -509,13 +704,13 @@ impl Editor {
         if dex.hatch.boss_rate > 0. {
             out = out.child(note(
                 format!(
-                    "突然変異でない通常の配合でも、{}% で子がボス個体になります。",
+                    "突然変異でない通常の配合でも、{}% で子がアルファパルになります。",
                     fmt_num(100. * dex.hatch.boss_rate)
                 ),
                 t.dim,
             ));
         }
-        if p.ancient {
+        if p.simulation.ancient {
             let gold = rules
                 .extra
                 .iter()
@@ -534,7 +729,7 @@ impl Editor {
                 .collect::<Vec<_>>();
             out = out.child(note(
                 format!(
-                    "{ancient}では、突然変異で生まれる子の配合ランクが {} 以下のとき、{}% で特別な突然変異になります。すべてのパルから抽選したパルのボス個体が、個体値 100・濃縮 ★{} で生まれます{}。",
+                    "{ancient}では、突然変異で生まれる子の配合ランクが {} 以下のとき、{}% で特別な突然変異になります。全種族から抽選したアルファパルが、個体値 100・濃縮 ★{} で生まれます{}。",
                     rules.special_threshold,
                     fmt_num(100. * rules.special_rate),
                     stars(rules.max_rank),
@@ -556,13 +751,13 @@ impl Editor {
                     t.dim,
                 ));
         }
-        let both = p.breed[0].is_some() && p.breed[1].is_some();
-        if let [Some(a), Some(b)] = &p.breed {
+        let both = p.simulation.breed[0].is_some() && p.simulation.breed[1].is_some();
+        if let [Some(a), Some(b)] = &p.simulation.breed {
             out = out.child(self.mutation_outcomes(p, a, b, chance, cx));
-        } else if let Some(c) = &p.child {
+        } else if let Some(c) = &p.simulation.child {
             out = out.child(self.mutation_parents(p, c, chance, fit, cx));
         }
-        if !both && p.child.is_none() {
+        if !both && p.simulation.child.is_none() {
             out = out.child(note(
                 "親を 2 体選ぶと突然変異で生まれるパルを、子だけを選ぶと突然変異でその子が生まれる親の組み合わせを表示します。",
                 t.dim,
@@ -631,44 +826,26 @@ impl Editor {
             if dex.hatch.mutation_form(id) == id {
                 name(id)
             } else {
-                format!("{}（ボス個体）", name(id))
+                format!("{}（アルファパル）", name(id))
             }
         };
-        let mut list = dex.mutation.outcomes(a, b);
-        // In the 古代文明の配合器 a special mutation takes its share from
-        // every child it can replace.
-        let special_rate = if p.ancient {
-            dex.mutation.rules.special_rate
-        } else {
-            0.
-        };
-        let special: f64 = list
-            .iter()
-            .filter(|o| o.special)
-            .map(|o| o.share * special_rate)
-            .sum();
-        for o in &mut list {
-            if o.special {
-                o.share *= 1. - special_rate;
-            }
-        }
-        list.retain(|o| o.share > 0.);
-        match p.mutation_order {
+        let mut list = dex.mutation.outcomes_at(a, b, p.simulation.ancient);
+        match p.simulation.mutation_order {
             1 => list.sort_by(|x, y| x.rank.total_cmp(&y.rank)),
             2 => list.sort_by_cached_key(|o| name(o.id)),
             _ => {}
         }
         let mut block = col().gap_2().flex_none().child(bold(
             format!(
-                "{} と {} が突然変異したとき　{} 種",
+                "{} と {} の子が突然変異したとき　{} 種",
                 name(a),
                 name(b),
-                list.len() + usize::from(special > 0.)
+                list.len()
             ),
             13.,
             t.fg,
         ));
-        if list.is_empty() && special <= 0. {
+        if list.is_empty() {
             return block.child(note(
                 "この組み合わせでは突然変異で生まれるパルがありません。",
                 t.dim,
@@ -678,8 +855,8 @@ impl Editor {
             block = block.child(self.mutation_orders(
                 "breed-mutation-order",
                 ["確率順", "強い順", "名前順"],
-                p.mutation_order,
-                |p, k| p.mutation_order = k,
+                p.simulation.mutation_order,
+                |p, k| p.simulation.mutation_order = k,
                 cx,
             ));
         }
@@ -687,12 +864,14 @@ impl Editor {
         for (n, o) in list.iter().enumerate() {
             let share = 100. * o.share;
             let egg = share * chance / 100.;
-            let wanted = p.child.as_deref() == Some(o.id);
-            let label = format!(
-                "{}　変異したとき {}%　タマゴ 1 個あたり {}%",
-                born(o.id),
-                fmt_share(share),
-                fmt_share(egg)
+            let wanted = p.simulation.child.as_deref() == Some(o.id);
+            let label = pal_edit::i18n::format(
+                "{0}　変異したとき {1}%　タマゴ 1 個あたり {2}%",
+                &[
+                    &pal_edit::i18n::text(&born(o.id)),
+                    &fmt_share(share),
+                    &fmt_share(egg),
+                ],
             );
             grid = grid.child(
                 row()
@@ -722,47 +901,6 @@ impl Editor {
                     .child(mono(format!("{}%", fmt_share(share)), 14., t.fg).flex_none()),
             );
         }
-        if special > 0. {
-            let share = 100. * special;
-            let egg = share * chance / 100.;
-            let label = format!(
-                "特別な突然変異（ランダムなパルのボス個体）　変異したとき {}%　タマゴ 1 個あたり {}%",
-                fmt_share(share),
-                fmt_share(egg)
-            );
-            grid = grid.child(
-                row()
-                    .id(("breed-mutation-outcome", list.len()))
-                    .gap_2()
-                    .p_1()
-                    .pr_3()
-                    .w(px(232.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
-                    .role(Role::ListItem)
-                    .aria_label(tr(label.clone()))
-                    .hint(t, label)
-                    .child(
-                        div()
-                            .size(px(36.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(symbol(SPARKLE, 20., t.fg)),
-                    )
-                    .child(
-                        col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(txt("特別な突然変異", 12., t.fg).truncate())
-                            .child(txt("ランダムなパルのボス個体", 11., t.dim).truncate()),
-                    )
-                    .child(mono(format!("{}%", fmt_share(share)), 14., t.fg).flex_none()),
-            );
-        }
         block
             .child(
                 grid.id("breed-mutation-outcomes")
@@ -770,7 +908,7 @@ impl Editor {
                     .aria_label(tr("突然変異で生まれるパル")),
             )
             .child(note(
-                "大きい数字は、突然変異が起きたときにそのパルになる割合です。ゲームと同じく、両親の配合ランクから決まる値の範囲で抽選し、配合ランクが最も近いパルのボス個体が生まれます。",
+                "大きい数字は突然変異が起きたときの割合です。古代文明の配合器では特別な突然変異も含みます。",
                 t.dim,
             ))
     }
@@ -792,17 +930,63 @@ impl Editor {
                 .unwrap_or_else(|| id.to_owned())
         };
         let block = col().gap_2().flex_none();
-        if !dex.mutation.can_give(child) {
+        if !dex.mutation.eligible_for_rank(child)
+            && !(p.simulation.ancient
+                && dex
+                    .mutation
+                    .special_draw()
+                    .iter()
+                    .any(|(id, w)| *id == child && *w > 0.))
+        {
             return block.child(note(
                 format!(
-                    "{} は突然変異では生まれません。ボス個体と、配合ランクの対象外のパル（伝説・塔ボス・襲撃など）は対象外です。",
+                    "{} は突然変異では生まれません。アルファパルと、配合ランクの対象外のパル（伝説・塔ボス・襲撃など）は対象外です。",
                     name(child)
                 ),
                 t.dim,
             ));
         }
-        let all = dex.mutation.couples(child);
-        if all.is_empty() {
+        let owned = &p.owned;
+        let have = |id: &str| owned.contains_key(id);
+        let fixed = p.simulation.breed.iter().flatten().next().cloned();
+        let key = ParentsKey::new(child, &p.simulation, self.data.is_some(), true);
+        let (pairs, page) = p.parent_lists.mutation.borrow_mut().get(key, || {
+            let all = dex.mutation.couples_at(child, p.simulation.ancient);
+            let mut pairs: Vec<(String, String, f64)> = all
+                .iter()
+                .filter_map(|c| {
+                    let (a, b) = match &fixed {
+                        Some(f) if c.a == f => (c.a, c.b),
+                        Some(f) if c.b == f => (c.b, c.a),
+                        Some(_) => return None,
+                        None => (c.a, c.b),
+                    };
+                    ((fixed.is_some() || fit(a))
+                        && fit(b)
+                        && (!p.simulation.owned_only
+                            || self.data.is_none()
+                            || has_pair(owned, a, b)))
+                    .then(|| (a.to_owned(), b.to_owned(), c.share))
+                })
+                .collect();
+            match p.simulation.mutation_pair_order {
+                1 => pairs.sort_by(|x, y| {
+                    let rank = |(a, b, _): &(String, String, f64)| {
+                        (!has_pair(owned, a, b), !(have(a) || have(b)))
+                    };
+                    rank(x).cmp(&rank(y)).then(y.2.total_cmp(&x.2))
+                }),
+                2 => pairs.sort_by_cached_key(|(a, b, _)| (name(a), name(b))),
+                _ => {}
+            }
+            pairs
+        });
+        if pairs.is_empty()
+            && fixed.is_none()
+            && !p.simulation.wild_only
+            && !p.simulation.no_rare
+            && !p.simulation.owned_only
+        {
             return block.child(note(
                 format!(
                     "突然変異では親より強いパルだけが生まれるため、{} はどの親からも突然変異では生まれません。",
@@ -811,47 +995,15 @@ impl Editor {
                 t.dim,
             ));
         }
-        let owned = self.owned_species();
-        let have = |id: &str| owned.contains_key(id);
-        let fixed = p.breed.iter().flatten().next().cloned();
-        // A special mutation takes its part in the 古代文明の配合器.
-        let keep = if p.ancient && dex.mutation.replaceable(child) {
-            1. - dex.mutation.rules.special_rate
-        } else {
-            1.
-        };
-        let mut pairs: Vec<(String, String, f64)> = all
-            .iter()
-            .filter_map(|c| {
-                let (a, b) = match &fixed {
-                    Some(f) if c.a == f => (c.a, c.b),
-                    Some(f) if c.b == f => (c.b, c.a),
-                    Some(_) => return None,
-                    None => (c.a, c.b),
-                };
-                ((fixed.is_some() || fit(a)) && fit(b))
-                    .then(|| (a.to_owned(), b.to_owned(), c.share * keep))
-            })
-            .collect();
-        match p.mutation_pair_order {
-            1 => pairs.sort_by(|x, y| {
-                let rank = |(a, b, _): &(String, String, f64)| {
-                    (!(have(a) && have(b)), !(have(a) || have(b)))
-                };
-                rank(x).cmp(&rank(y)).then(y.2.total_cmp(&x.2))
-            }),
-            2 => pairs.sort_by_cached_key(|(a, b, _)| (name(a), name(b))),
-            _ => {}
-        }
         let title = match &fixed {
             Some(f) => format!(
-                "{} と組み合わせて、突然変異で {}（ボス個体）が生まれる相手　{} 種",
+                "{} と配合して子が突然変異すると {}（アルファパル）が生まれる相手　{} 種",
                 name(f),
                 name(child),
                 pairs.len()
             ),
             None => format!(
-                "突然変異で {}（ボス個体）が生まれる親の組み合わせ　{} 組",
+                "子が突然変異すると {}（アルファパル）が生まれる親の組み合わせ　{} 組",
                 name(child),
                 pairs.len()
             ),
@@ -861,8 +1013,8 @@ impl Editor {
             block = block.child(self.mutation_orders(
                 "breed-mutation-pair-order",
                 ["確率順", "所持を優先", "名前順"],
-                p.mutation_pair_order,
-                |p, k| p.mutation_pair_order = k,
+                p.simulation.mutation_pair_order,
+                |p, k| p.simulation.mutation_pair_order = k,
                 cx,
             ));
         }
@@ -873,36 +1025,48 @@ impl Editor {
             ));
         }
         let mut grid = row().gap_2().flex_wrap().items_start();
-        for (n, (a, b, share)) in pairs.iter().take(MAX_MUTATION_PAIRS).enumerate() {
+        for (n, (a, b, share)) in pairs
+            .iter()
+            .enumerate()
+            .skip(page * PER_PAGE)
+            .take(PER_PAGE)
+        {
             let share = 100. * share;
             let egg = share * chance / 100.;
-            let eggs = (100. / egg).ceil();
+            let estimate = if egg > 0. && (100. / egg).is_finite() {
+                format!("約 {} 個に 1 体", fmt_num((100. / egg).ceil()))
+            } else {
+                "出現しません".to_owned()
+            };
             grid = grid.child(self.breed_pick_card(
                 &dex,
                 (a, b),
                 false,
-                (have(a), have(b)),
+                (
+                    have(a),
+                    if a == b {
+                        has_pair(owned, a, b)
+                    } else {
+                        have(b)
+                    },
+                ),
                 ("breed-mutation-pick", n),
                 Some((
                     format!("{}%", fmt_share(share)),
-                    format!(
-                        "変異したとき {}%　タマゴ 1 個あたり {}%　約 {} 個に 1 体",
-                        fmt_share(share),
-                        fmt_share(egg),
-                        fmt_num(eggs)
+                    pal_edit::i18n::format(
+                        "変異したとき {0}%　タマゴ 1 個あたり {1}%　{2}",
+                        &[
+                            &fmt_share(share),
+                            &fmt_share(egg),
+                            &pal_edit::i18n::text(&estimate),
+                        ],
                     ),
                 )),
                 cx,
             ));
         }
-        if pairs.len() > MAX_MUTATION_PAIRS {
-            block = block.child(note(
-                format!(
-                    "先頭の {MAX_MUTATION_PAIRS} 組を表示しています（全 {} 組）。親の条件で絞り込めます。",
-                    pairs.len()
-                ),
-                t.dim,
-            ));
+        if pairs.len() > PER_PAGE {
+            block = block.child(self.parent_pages(true, page, pairs.len(), cx));
         }
         block.child(grid).child(note(
             "数字は、突然変異が起きたときにこの子になる割合です。タマゴ 1 個あたりの確率と必要なタマゴの目安は、組み合わせにカーソルを合わせると表示します。",
@@ -913,7 +1077,11 @@ impl Editor {
 
 /// A percentage with two significant digits below 10, else one decimal.
 fn fmt_share(v: f64) -> String {
-    if v >= 99.95 {
+    if v > 0. && v < 0.001 {
+        "<0.001".into()
+    } else if v > 99.9 && v < 100. {
+        ">99.9".into()
+    } else if v >= 100. {
         "100".to_owned()
     } else if v >= 10. {
         format!("{v:.1}")

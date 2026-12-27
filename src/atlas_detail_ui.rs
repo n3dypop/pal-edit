@@ -1,7 +1,5 @@
-//! A sharper map when zoomed in. The game's map sheets are 2048 pixels, so
-//! past about four times the whole map is only stretched. The part in view
-//! is then cut from the sheet and enlarged once with a Lanczos filter and a
-//! light sharpening, off the UI thread, and laid over the stretched sheet.
+//! Overlay the visible region decoded from the game's 8192-pixel BC1
+//! tiles on the overview. Keep decoding and resizing off the UI thread.
 use super::*;
 use image::{RgbaImage, imageops};
 
@@ -72,11 +70,22 @@ impl Editor {
             return map;
         }
         let view = visible(&cam);
-        let mut fresh = false;
-        if let Some(d) = c.view.detail.as_ref().filter(|d| d.sheet == cam.sheet) {
-            fresh = covers(d.rect, view)
+        if view[0] >= view[2] || view[1] >= view[3] {
+            return map;
+        }
+        let fits = |d: &MapDetail| {
+            d.sheet == cam.sheet
+                && covers(d.rect, view)
                 && d.scale <= wanted * 1.34
-                && (d.capped || d.scale >= wanted * 0.75);
+                && (d.capped || d.scale >= wanted * 0.75)
+        };
+        let hit = c
+            .view
+            .detail
+            .iter()
+            .chain(&c.view.previous_detail)
+            .find(|d| fits(d));
+        if let Some(d) = hit.or_else(|| c.view.detail.as_ref().filter(|d| d.sheet == cam.sheet)) {
             let [l, t] = cam.place([d.rect[0], d.rect[1]]).map(|v| v as f32 * side);
             let [r, b] = cam.place([d.rect[2], d.rect[3]]).map(|v| v as f32 * side);
             map = map.child(
@@ -88,7 +97,15 @@ impl Editor {
                     .h(px(b - t)),
             );
         }
-        if !fresh && !c.view.detail_pending.replace(true) {
+        // Avoid decoding transient rectangles on the way to the drop
+        // point. A short back-and-forth can reuse either of two pieces.
+        if hit.is_none()
+            && c.view.drag.is_none()
+            && !c
+                .view
+                .detail_pending
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             // A quarter view of margin on each side, so a short pan needs
             // no new piece.
             let (dw, dh) = (view[2] - view[0], view[3] - view[1]);
@@ -102,15 +119,42 @@ impl Editor {
             let scale = wanted.min(MAX_SIDE / longest);
             let capped = scale < wanted;
             let sheet = cam.sheet;
+            let tree = c.view.art.maps[sheet].0.tree;
+            let game = self.game.clone();
+            let owner = c.view.detail_pending.clone();
             let task = cx.background_spawn(async move {
-                let (rect, pixels) = enlarge(&source, rect, scale);
+                let (rect, pixels) = game
+                    .and_then(|g| g.assets.map_region(tree, rect).ok())
+                    .map(|(bounds, pixels)| {
+                        let w = ((bounds[2] - bounds[0]) * scale)
+                            .round()
+                            .clamp(1., MAX_SIDE) as u32;
+                        let h = ((bounds[3] - bounds[1]) * scale)
+                            .round()
+                            .clamp(1., MAX_SIDE) as u32;
+                        (
+                            bounds,
+                            imageops::resize(&pixels, w, h, imageops::FilterType::Triangle),
+                        )
+                    })
+                    .unwrap_or_else(|| enlarge(&source, rect, scale));
                 (rect, image_source(pixels))
             });
             cx.spawn(async move |this, cx| {
                 let (rect, image) = task.await;
                 settle(&this, cx, move |e, cx| {
-                    if let Panel::Settings(c) = &mut e.panel {
-                        c.view.detail_pending.set(false);
+                    owner.store(false, std::sync::atomic::Ordering::Relaxed);
+                    if let Panel::Settings(c) = &mut e.panel
+                        && Arc::ptr_eq(&owner, &c.view.detail_pending)
+                    {
+                        // GPUI holds atlas entries independently of the image Arc.
+                        e.map_pieces.push_back(image.clone());
+                        if e.map_pieces.len() > 2
+                            && let Some(previous) = e.map_pieces.pop_front()
+                        {
+                            cx.drop_image(previous, None);
+                        }
+                        c.view.previous_detail = c.view.detail.take();
                         c.view.detail = Some(MapDetail {
                             sheet,
                             rect,

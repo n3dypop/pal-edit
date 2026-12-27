@@ -6,10 +6,11 @@ use super::{
     player::tables, roster, settings::Updates,
 };
 use crate::gate::Game;
+use crate::gate::limits;
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path};
 
-const CAP: u8 = 80;
+const CAP: u8 = limits::LEVEL;
 
 fn player_fields(d: &[u8], save: &roster::Parsed, profile: &roster::Profile) -> Result<Fields> {
     let (n, mut entries) = save.characters.map(d)?;
@@ -143,6 +144,12 @@ impl Curve {
     }
 }
 
+fn valid_experience(level: u8, exp: i64, threshold: impl Fn(u8) -> Option<i64>) -> bool {
+    (1..=CAP).contains(&level)
+        && threshold(level).is_some_and(|start| exp >= start)
+        && (level == CAP || threshold(level + 1).is_some_and(|next| exp < next))
+}
+
 fn party(
     save: &roster::Parsed,
     actor: usize,
@@ -171,14 +178,8 @@ fn party(
         let lv = pal.stats.level.unwrap_or(1);
         let exp = pal.stats.exp.unwrap_or(0);
         ensure!(
-            (1..=CAP).contains(&lv)
-                && g.learn.exp.get(&lv).is_some_and(|&start| exp >= start)
-                && if lv == CAP {
-                    exp == g.learn.exp[&CAP]
-                } else {
-                    exp < g.learn.exp[&(lv + 1)]
-                },
-            "手持ち {} のレベルと経験値が一致しません",
+            valid_experience(lv, exp, |n| g.learn.exp.get(&n).copied()),
+            "手持ち {} のレベルと経験値が一致しません。手持ちから外して受け取ってください",
             pal.slot
         );
         if lv < CAP {
@@ -294,4 +295,18 @@ pub(super) fn grant(
     );
     *updates = pending;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn experience_above_the_cap_is_valid_only_at_the_cap() {
+    let valid = |level, xp| valid_experience(level, xp, |n| Some(i64::from(n) * 100));
+    assert!(valid(CAP, i64::MAX));
+    assert!(valid(CAP, 8000));
+    assert!(!valid(CAP, 7999));
+    assert!(valid(79, 7999));
+    assert!(!valid(79, 8000));
+    assert!(!valid(0, 0));
+    assert!(!valid(81, 8100));
+    assert!(!valid_experience(79, 7999, |n| (n == 79).then_some(7900)));
 }

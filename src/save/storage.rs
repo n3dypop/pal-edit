@@ -15,6 +15,7 @@ use std::{
 const ARRAY: &str = "SaveParameterArray";
 const ZERO: Guid = [0; 16];
 
+#[derive(Clone)]
 pub struct Storage {
     pub location: Location,
     pub player: Option<usize>,
@@ -22,6 +23,7 @@ pub struct Storage {
     pub(super) added: usize,
     pub(super) vacant: Vec<u32>,
     pub locked: usize,
+    pub writable: bool,
     pub problem: Option<String>,
     pub(super) range: Range<usize>,
     pub(super) path: Option<PathBuf>,
@@ -30,6 +32,10 @@ pub struct Storage {
 impl Storage {
     pub fn count(&self) -> usize {
         self.range.len() + self.added
+    }
+    /// World-relative file for a dimension store. Global storage is tracked by the account.
+    pub fn relative_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
     pub fn matches_path(&self, path: &Path) -> bool {
         self.path
@@ -40,7 +46,7 @@ impl Storage {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Index {
     pub normal: usize,
     pub containers: HashMap<Guid, (Location, Option<Guid>)>,
@@ -127,6 +133,9 @@ impl World {
     }
 
     /// Where camp `n` stands, in world centimetres, if known.
+    pub fn camp_numbers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.index.bases.keys().copied()
+    }
     pub fn camp_place(&self, n: usize) -> Option<[f64; 3]> {
         self.index.places.get(&n).copied()
     }
@@ -158,6 +167,22 @@ impl World {
     /// Level.sav loads its companions. Explicitly opening the account file
     /// does not scan sibling worlds or assume a connection to a particular one.
     pub fn open_with_storage(path: &Path) -> Result<Self> {
+        let source = files::GlobalSource::choose(path, files::global_file(), |_, _| None);
+        Self::open_with_source(path, source)
+    }
+
+    pub fn global_source(&self) -> files::GlobalSource {
+        self.files
+            .as_ref()
+            .map(|s| s.source.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn global_path(&self) -> Option<&Path> {
+        self.index.account.as_ref().map(|a| a.path.as_path())
+    }
+
+    pub fn open_with_source(path: &Path, source: files::GlobalSource) -> Result<Self> {
         if path.is_file()
             && path
                 .file_name()
@@ -190,13 +215,21 @@ impl World {
             path
         };
         let mut world = Self::open(dir)?;
-        let account = world.files.as_ref().unwrap().global_path();
+        world.files.as_mut().unwrap().source = source.clone();
         world.attach_dimensions();
-        if let Some(path) = account
-            && path.try_exists().unwrap_or(true)
+        if let files::GlobalSource::Unresolved(path) = source {
+            world.failed(Location::Global, None, None,
+                format!("グローバルパルボックスは未選択です。開き直して使用するファイルを選んでください。設定の指定先　{}", path.display()));
+        } else if let Some(path) = world.files.as_ref().unwrap().global_path()
+            && (source != files::GlobalSource::Nearby || path.try_exists().unwrap_or(true))
             && let Err(err) = world.attach_global(&path)
         {
-            world.failed(Location::Global, None, None, format!("{err:#}"));
+            world.failed(
+                Location::Global,
+                None,
+                None,
+                format!("{}　{err:#}", path.display()),
+            );
         }
         Ok(world)
     }
@@ -221,7 +254,7 @@ impl World {
         if let Some(path) = global {
             loaded
                 .attach_global(&path)
-                .context("グローバル保管の重複を確認できません")?;
+                .context("グローバルパルボックスの重複を確認できません")?;
         }
         Ok(Some(loaded))
     }
@@ -263,7 +296,28 @@ impl World {
             next.attach(&account.read()?, Location::Global, None, None)?;
             next.index.account = Some(account);
         } else {
-            ensure!(global.is_none(), "グローバル保管の更新先がありません");
+            ensure!(
+                global.is_none(),
+                "グローバルパルボックスの更新先がありません"
+            );
+            if let Some(problem) = self
+                .storage(Location::Global, 0)
+                .and_then(|s| s.problem.clone())
+            {
+                next.failed(Location::Global, None, None, problem);
+            }
+        }
+        // A structural operation must materialize pending duplicates before
+        // rebuilding from the file set. IDs are stable even if rows reorder.
+        if !self.copies.is_empty() {
+            let present: std::collections::BTreeSet<_> =
+                next.pals.iter().map(|p| next.pal_key(p)).collect();
+            ensure!(
+                self.pals[self.original_count()..]
+                    .iter()
+                    .all(|p| present.contains(&self.pal_key(p))),
+                "複製の編集内容がありません"
+            );
         }
         // No write may lose a player's container: the game would make it
         // anew and empty.
@@ -294,6 +348,17 @@ impl World {
         let world = self;
         let files = world.files.as_ref().unwrap();
         let paths = files.dimensions().map(Path::to_owned).collect::<Vec<_>>();
+        let owners: HashMap<String, usize> = files
+            .players()
+            .zip(&world.profiles)
+            .enumerate()
+            .filter_map(|(i, (path, profile))| {
+                let owner = profile_key(&profile.user);
+                path.file_stem()?
+                    .eq_ignore_ascii_case(&owner)
+                    .then(|| (owner.to_ascii_lowercase(), i))
+            })
+            .collect();
         for path in paths {
             let stem = path
                 .file_stem()
@@ -301,22 +366,13 @@ impl World {
                 .to_string_lossy()
                 .to_ascii_lowercase();
             let key = stem.strip_suffix("_dps").unwrap();
-            let owner = world.profiles.iter().enumerate().find_map(|(i, profile)| {
-                let paired = world
-                    .files
-                    .as_ref()?
-                    .players()
-                    .nth(i)?
-                    .file_stem()?
-                    .eq_ignore_ascii_case(key);
-                (paired && profile_key(&profile.user).eq_ignore_ascii_case(key)).then_some(i)
-            });
+            let owner = owners.get(key).copied();
             let Some(player) = owner else {
                 world.failed(
                     Location::Dimension,
                     None,
                     Some(path),
-                    "次元保管の所有者とファイル名を照合できません".into(),
+                    "パル次元ストレージの所有者とファイル名を照合できません".into(),
                 );
                 continue;
             };
@@ -374,6 +430,7 @@ impl World {
             capacity: 0,
             range: self.pals.len()..self.pals.len(),
             locked: 0,
+            writable: false,
             problem: Some(why),
             path,
         });
@@ -393,7 +450,7 @@ impl World {
         player: Option<usize>,
         path: Option<PathBuf>,
     ) -> Result<()> {
-        let d = codec::decode(packed)?;
+        let d = codec::decode(packed).map_err(super::input_error)?;
         let sheet = self.sheet(
             &d,
             location,
@@ -412,6 +469,7 @@ impl World {
             capacity: sheet.capacity,
             range: start..self.pals.len(),
             locked,
+            writable: &packed[8..12] == b"PlM1",
             problem: None,
             path,
         });
@@ -566,7 +624,7 @@ impl World {
             self.index
                 .account
                 .as_ref()
-                .context("グローバル保管がありません")?
+                .context("グローバルパルボックスがありません")?
                 .read()?
         };
         let d = codec::decode(&packed)?;
@@ -634,7 +692,7 @@ impl World {
         let checked = parse(&readback, updated_locker.or(self.index.locker.as_ref()))?;
         ensure!(
             checked.capacity == storage.capacity && checked.pals == sheet.pals,
-            "保管枠・個体・編集内容の再読込が一致しません"
+            "保管枠・個体・編集内容の再読み込みが一致しません"
         );
         Ok(bytes)
     }

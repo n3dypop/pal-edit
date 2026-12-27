@@ -263,6 +263,7 @@ impl World {
             );
             let param = spawn_params(&pal, owner, container, ticks, hp);
             plan.entries.push(Entry {
+                world_row: None,
                 source: None,
                 key: key_fields(owner, pal.instance),
                 uid: owner,

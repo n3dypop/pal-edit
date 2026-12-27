@@ -23,57 +23,74 @@ const MARGIN: f32 = 0.04;
 /// which would show as a dark fringe.
 pub fn bleed(img: &mut RgbaImage) {
     let (w, h) = img.dimensions();
-    let mut known: Vec<bool> = img.pixels().map(|p| p[3] > 0).collect();
-    if known.iter().all(|k| !k) {
+    if w == 0 || h == 0 {
         return;
     }
-    for _ in 0..w.max(h) {
-        let mut next = known.clone();
-        let mut changed = false;
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                if known[i] {
-                    continue;
-                }
-                let mut sum = [0u32; 3];
-                let mut n = 0;
-                for (dx, dy) in [
-                    (-1, 0),
-                    (1, 0),
-                    (0, -1),
-                    (0, 1),
-                    (-1, -1),
-                    (1, 1),
-                    (-1, 1),
-                    (1, -1),
-                ] {
-                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                        continue;
+    // 0: unvisited, 1: current ring, 2: colours fixed in a previous ring.
+    // Finish each ring together so adjacent new pixels never bias one another.
+    let mut state: Vec<u8> = img
+        .pixels()
+        .map(|p| if p[3] == 0 { 0 } else { 2 })
+        .collect();
+    let neighbours = |x: u32, y: u32| {
+        (y.saturating_sub(1)..=(y + 1).min(h - 1)).flat_map(move |ny| {
+            (x.saturating_sub(1)..=(x + 1).min(w - 1))
+                .map(move |nx| (nx, ny, (ny * w + nx) as usize))
+        })
+    };
+    let mut ring = Vec::new();
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] == 0 && neighbours(x, y).any(|(_, _, i)| state[i] == 2) {
+            ring.push((x, y));
+            state[(y * w + x) as usize] = 1;
+        }
+    }
+    let mut next = Vec::new();
+    while !ring.is_empty() {
+        for &(x, y) in &ring {
+            let mut sum = [0u32; 3];
+            let mut n = 0;
+            for (nx, ny, i) in neighbours(x, y) {
+                match state[i] {
+                    0 => {
+                        state[i] = 1;
+                        next.push((nx, ny));
                     }
-                    if known[(ny as u32 * w + nx as u32) as usize] {
-                        let p = img.get_pixel(nx as u32, ny as u32);
+                    2 => {
+                        let p = img.get_pixel(nx, ny);
                         for c in 0..3 {
                             sum[c] += u32::from(p[c]);
                         }
                         n += 1;
                     }
-                }
-                if let Some(n) = std::num::NonZeroU32::new(n) {
-                    let p = img.get_pixel_mut(x, y);
-                    for c in 0..3 {
-                        p[c] = (sum[c] / n) as u8;
-                    }
-                    next[i] = true;
-                    changed = true;
+                    _ => {}
                 }
             }
+            let p = img.get_pixel_mut(x, y);
+            for c in 0..3 {
+                p[c] = (sum[c] / n) as u8;
+            }
         }
-        known = next;
-        if !changed {
-            break;
+        for (x, y) in ring.drain(..) {
+            state[(y * w + x) as usize] = 2;
         }
+        std::mem::swap(&mut next, &mut ring);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn colour_spreads_synchronously_without_changing_transparency() {
+    for (w, h) in [(3, 1), (9, 7), (127, 32)] {
+        let mut img = RgbaImage::new(w, h);
+        bleed(&mut img);
+        assert!(img.as_raw().iter().all(|v| *v == 0));
+        img.get_pixel_mut(0, 0).0 = [255, 100, 10, 1];
+        img.get_pixel_mut(w - 1, 0).0 = [0, 10, 60, 255];
+        bleed(&mut img);
+        assert_eq!(img.get_pixel(w / 2, 0).0, [127, 55, 35, 0]);
+        assert_eq!(img.get_pixel(w / 2, h - 1)[3], 0);
+        assert_eq!(img.get_pixel(0, 0).0, [255, 100, 10, 1]);
     }
 }
 

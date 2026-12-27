@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Bumped whenever the decoder or this layout changes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 3;
 const MAGIC: &[u8; 8] = b"PALDUMP\0";
 
 pub type Tables = BTreeMap<String, DataTable>;
@@ -25,12 +25,15 @@ pub struct Kept {
 
 /// The file for this game build and language.
 fn path(a: &Assets) -> Option<PathBuf> {
-    path_for(a.version())
+    Some(
+        a.cache_dir()?
+            .join(format!("tables-{}-{}.bin", a.version(), a.language())),
+    )
 }
 
-fn path_for(version: &str) -> Option<PathBuf> {
+fn path_for(version: &str, language: &str) -> Option<PathBuf> {
     let dir = super::snapshot_dir()?;
-    Some(dir.join(format!("tables-{version}-{}.bin", assets::language())))
+    Some(dir.join(format!("tables-{version}-{language}.bin")))
 }
 
 /// The PAK's size and change time: a patched game of the same version
@@ -47,13 +50,21 @@ fn stamp_of(pak: &std::path::Path) -> (u64, u64) {
 
 /// Whether the tables are already kept for this game: its header fits.
 pub fn ready(a: &Assets) -> bool {
-    ready_at(a.path(), a.version())
+    has_header(path(a), header(a))
 }
 
 /// Whether the tables are kept for the game at `pak` of `version`.
-pub fn ready_at(pak: &std::path::Path, version: &str) -> bool {
-    let head = header_for(pak, version);
-    let Some(mut f) = path_for(version).and_then(|p| std::fs::File::open(p).ok()) else {
+pub fn ready_at(pak: &std::path::Path, version: &str, language: &str) -> bool {
+    let head = header_for(pak, version, language);
+    has_header(path_for(version, language), head)
+}
+
+pub(crate) fn verify(a: &Assets) -> Result<()> {
+    read_file(&path(a).context("保存先のフォルダを決められません")?, a).map(|_| ())
+}
+
+fn has_header(path: Option<PathBuf>, head: Vec<u8>) -> bool {
+    let Some(mut f) = path.and_then(|p| std::fs::File::open(p).ok()) else {
         return false;
     };
     let mut got = vec![0; head.len()];
@@ -122,10 +133,16 @@ pub fn forget(version: &str) -> std::io::Result<()> {
     let Some(dir) = super::snapshot_dir() else {
         return Ok(());
     };
+    if !assets::kept::valid_version(version) {
+        return Ok(());
+    }
     let start = format!("tables-{version}-");
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&start) && name.ends_with(".bin") {
+        if assets::LANGUAGES
+            .iter()
+            .any(|(lang, _)| name == format!("{start}{lang}.bin"))
+        {
             std::fs::remove_file(e.path())?;
         }
     }
@@ -178,6 +195,10 @@ impl Out {
                 // Zigzag, so small negatives stay short.
                 self.uint(((n << 1) ^ (n >> 63)) as u64);
             }
+            Value::UInt(n) => {
+                self.buf.push(9);
+                self.uint(*n);
+            }
             Value::Float(f) => {
                 self.buf.push(4);
                 self.buf.extend_from_slice(&f.to_le_bytes());
@@ -214,16 +235,16 @@ impl Out {
 }
 
 fn header(a: &Assets) -> Vec<u8> {
-    header_for(a.path(), a.version())
+    header_for(a.path(), a.version(), a.language())
 }
 
-fn header_for(pak: &std::path::Path, version: &str) -> Vec<u8> {
+fn header_for(pak: &std::path::Path, version: &str, language: &str) -> Vec<u8> {
     let (len, time) = stamp_of(pak);
     let mut h = MAGIC.to_vec();
     h.extend_from_slice(&FORMAT.to_le_bytes());
     h.extend_from_slice(&len.to_le_bytes());
     h.extend_from_slice(&time.to_le_bytes());
-    for s in [version, assets::language().as_str()] {
+    for s in [version, language] {
         h.extend_from_slice(&(s.len() as u32).to_le_bytes());
         h.extend_from_slice(s.as_bytes());
     }
@@ -259,10 +280,10 @@ fn write_file(
     }
     let dir = path.parent().context("保存先がありません")?;
     std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut tmp = crate::assets::kept::temporary(dir)?;
     {
         let f = tmp.as_file_mut();
-        let mut w = std::io::BufWriter::new(f);
+        let mut w = flate2::CrcWriter::new(std::io::BufWriter::new(f));
         w.write_all(&header(a))?;
         // The strings, then the body that points into them.
         let mut table = Vec::new();
@@ -283,6 +304,8 @@ fn write_file(
         w.write_all(&table)?;
         w.write_all(&(out.buf.len() as u64).to_le_bytes())?;
         w.write_all(&out.buf)?;
+        let crc = w.crc().sum();
+        w.get_mut().write_all(&crc.to_le_bytes())?;
         w.flush()?;
     }
     tmp.as_file().sync_all()?;
@@ -296,9 +319,18 @@ struct In<'a> {
     b: &'a [u8],
     at: usize,
     strings: Vec<Arc<str>>,
+    budget: usize,
 }
 
 impl In<'_> {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.budget = self
+            .budget
+            .checked_sub(bytes)
+            .context("保存データの件数が壊れています")?;
+        Ok(())
+    }
+
     fn byte(&mut self) -> Result<u8> {
         let v = *self
             .b
@@ -311,6 +343,7 @@ impl In<'_> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
+            ensure!(shift < 63 || b < 2, "保存データの数が壊れています");
             v |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
                 return Ok(v);
@@ -320,7 +353,10 @@ impl In<'_> {
     }
     fn count(&mut self) -> Result<usize> {
         let n = self.uint()? as usize;
-        ensure!(n <= self.b.len(), "保存データの件数が壊れています");
+        ensure!(
+            n <= self.b.len().saturating_sub(self.at),
+            "保存データの件数が壊れています"
+        );
         Ok(n)
     }
     fn arc(&mut self) -> Result<Arc<str>> {
@@ -331,9 +367,12 @@ impl In<'_> {
             .context("保存データの文字列が壊れています")
     }
     fn string(&mut self) -> Result<String> {
-        Ok(self.arc()?.to_string())
+        let s = self.arc()?;
+        self.charge(s.len())?;
+        Ok(s.to_string())
     }
     fn value(&mut self, depth: u32) -> Result<Value> {
+        self.charge(2 * std::mem::size_of::<Value>())?;
         ensure!(depth < 64, "保存データが深すぎます");
         Ok(match self.byte()? {
             0 => Value::Default,
@@ -354,7 +393,7 @@ impl In<'_> {
             5 => Value::Text(self.string()?),
             6 => {
                 let n = self.count()?;
-                let mut l = Vec::with_capacity(n);
+                let mut l = Vec::with_capacity(n.min(256));
                 for _ in 0..n {
                     l.push(self.value(depth + 1)?);
                 }
@@ -362,7 +401,7 @@ impl In<'_> {
             }
             7 => {
                 let n = self.count()?;
-                let mut l = Vec::with_capacity(n);
+                let mut l = Vec::with_capacity(n.min(256));
                 for _ in 0..n {
                     l.push((self.value(depth + 1)?, self.value(depth + 1)?));
                 }
@@ -370,12 +409,13 @@ impl In<'_> {
             }
             8 => {
                 let n = self.count()?;
-                let mut l = Vec::with_capacity(n);
+                let mut l = Vec::with_capacity(n.min(256));
                 for _ in 0..n {
                     l.push((self.arc()?, self.value(depth + 1)?));
                 }
                 Value::Fields(l)
             }
+            9 => Value::unsigned(self.uint()?),
             t => bail!("保存データの種類 {t} が不明です"),
         })
     }
@@ -384,7 +424,20 @@ impl In<'_> {
 fn read_file(path: &std::path::Path, a: &Assets) -> Result<(Tables, Failures)> {
     let mut f = std::fs::File::open(path)?;
     let mut all = Vec::new();
+    ensure!(
+        f.metadata()?.len() <= 128 << 20,
+        "保存データの件数が壊れています"
+    );
     f.read_to_end(&mut all)?;
+    let (all, trailer) = all
+        .split_at_checked(all.len().saturating_sub(4))
+        .context("保存データが途中で切れています")?;
+    let mut crc = flate2::Crc::new();
+    crc.update(all);
+    ensure!(
+        trailer == crc.sum().to_le_bytes(),
+        "保存したゲームデータが壊れています"
+    );
     let head = header(a);
     ensure!(all.starts_with(&head), "別の本体の保存データです");
     let mut at = head.len();
@@ -394,6 +447,10 @@ fn read_file(path: &std::path::Path, a: &Assets) -> Result<(Tables, Failures)> {
                 .context("保存データが途中で切れています")?
                 .try_into()?,
         ) as usize;
+        ensure!(
+            n <= all.len().saturating_sub(*at + 8),
+            "保存データが途中で切れています"
+        );
         let s = all
             .get(*at + 8..*at + 8 + n)
             .context("保存データが途中で切れています")?;
@@ -405,12 +462,14 @@ fn read_file(path: &std::path::Path, a: &Assets) -> Result<(Tables, Failures)> {
     let mut t = In {
         b: table,
         at: 0,
+        budget: 512 << 20,
         strings: vec![],
     };
     let n = t.count()?;
-    let mut strings = Vec::with_capacity(n);
+    let mut strings = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         let len = t.count()?;
+        t.charge(len + 48)?;
         let s = table
             .get(t.at..t.at + len)
             .context("保存データの文字列が途中で切れています")?;
@@ -420,6 +479,7 @@ fn read_file(path: &std::path::Path, a: &Assets) -> Result<(Tables, Failures)> {
     let mut r = In {
         b: body,
         at: 0,
+        budget: t.budget,
         strings,
     };
     let mut tables = BTreeMap::new();
@@ -428,7 +488,7 @@ fn read_file(path: &std::path::Path, a: &Assets) -> Result<(Tables, Failures)> {
         let stem = r.string()?;
         let row_struct = r.string()?;
         let n = r.count()?;
-        let mut rows = Vec::with_capacity(n);
+        let mut rows = Vec::with_capacity(n.min(256));
         for _ in 0..n {
             rows.push((r.string()?, r.value(0)?));
         }
@@ -447,4 +507,45 @@ fn read_file(path: &std::path::Path, a: &Assets) -> Result<(Tables, Failures)> {
     }
     ensure!(r.at == body.len(), "保存データの末尾が合いません");
     Ok((tables, failures))
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    fn input(b: &[u8]) -> In<'_> {
+        In {
+            b,
+            at: 0,
+            strings: vec![],
+            budget: 4096,
+        }
+    }
+    #[test]
+    fn unsigned_numbers_survive_json_and_the_table_cache() {
+        for n in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let value = Value::unsigned(n);
+            assert_eq!(value.display(), n.to_string());
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), value);
+            let mut w = Out {
+                buf: vec![],
+                strings: HashMap::new(),
+                order: vec![],
+            };
+            w.value(&value);
+            assert_eq!(input(&w.buf).value(0).unwrap(), value);
+        }
+    }
+    #[test]
+    fn broken_counts_and_overflowing_integers_stop_before_allocation() {
+        assert!(input(&[6, 2, 1]).value(0).is_err());
+        assert!(
+            input(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 2])
+                .uint()
+                .is_err()
+        );
+        let mut data = vec![6, 100];
+        data.extend([0; 100]);
+        assert!(input(&data).value(0).is_err());
+    }
 }

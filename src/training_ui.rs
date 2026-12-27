@@ -4,7 +4,8 @@ use pal_edit::assets::PalIcon;
 
 const SOUL_NAMES: [&str; 4] = ["最大HP", "攻撃", "防御", "作業速度"];
 
-pub(super) fn summary(a: &Training, b: &Training) -> Vec<Change> {
+pub(super) fn summary(g: &Game, a: &Training, b: &Training) -> Vec<Change> {
+    let shown = |c| condition_label(g, c);
     let mut out = vec![];
     let nick = |s: &str| {
         if s.is_empty() {
@@ -56,19 +57,15 @@ pub(super) fn summary(a: &Training, b: &Training) -> Vec<Change> {
     for (title, x, y) in [
         (
             "けが",
-            condition_name(Cond::Health(a.health)),
-            condition_name(Cond::Health(b.health)),
+            shown(Cond::Health(a.health)),
+            shown(Cond::Health(b.health)),
         ),
         (
             "空腹",
-            condition_name(Cond::Hunger(a.hunger)),
-            condition_name(Cond::Hunger(b.hunger)),
+            shown(Cond::Hunger(a.hunger)),
+            shown(Cond::Hunger(b.hunger)),
         ),
-        (
-            "病気",
-            condition_name(Cond::Sick(a.sick)),
-            condition_name(Cond::Sick(b.sick)),
-        ),
+        ("病気", shown(Cond::Sick(a.sick)), shown(Cond::Sick(b.sick))),
     ] {
         if x != y {
             out.push(Change::set(title, x, y));
@@ -111,8 +108,20 @@ pub(super) fn condition_key(c: Cond) -> Option<&'static str> {
     }
 }
 
+pub(super) fn condition_label(g: &Game, c: Cond) -> String {
+    condition_key(c)
+        .and_then(|k| g.ui_text(&format!("COMMON_CONDITION_NAME_{k}")))
+        .map_or_else(|| condition_name(c), str::to_owned)
+}
+
 /// A condition's words when the game's text is not at hand.
 pub(super) fn condition_name(c: Cond) -> String {
+    if matches!(
+        c,
+        Cond::Health(u8::MAX) | Cond::Hunger(u8::MAX) | Cond::Sick(Some(u8::MAX))
+    ) {
+        return "不明".into();
+    }
     match condition_key(c) {
         None => "なし".into(),
         Some("MinorInjury") => "軽傷".into(),
@@ -227,6 +236,13 @@ impl Controls<'_> {
     fn field(&self, label: &str) -> Div {
         self.field_with_icon(label, None)
     }
+    fn options(&self, label: &'static str) -> Stateful<Div> {
+        self.field(label)
+            .id(label)
+            .role(Role::RadioGroup)
+            .aria_label(tr(label))
+    }
+
     fn field_with_icon(&self, label: &str, icon: Option<PalIcon>) -> Div {
         row()
             .w_full()
@@ -279,15 +295,33 @@ impl Controls<'_> {
                 d.child(Icon::ArrowUp.view(16., color)).hint(t, "最大")
             })
             .aria_label(tr(speech(edit, &label)))
-            .checked(Role::RadioButton, selected)
             .when(label.as_ref() != "最大", |d| {
-                d.child(txt(label, 12., color).font_weight(FontWeight::MEDIUM))
+                d.child(txt(label.clone(), 12., color).font_weight(FontWeight::MEDIUM))
             });
+        if selected
+            && let Some(cue) = match edit {
+                Edit::Wake(_) => Some(Cue::Wake),
+                Edit::Star(_) => Some(Cue::Rank),
+                _ => None,
+            }
+        {
+            let power = self.editor.pulse(cue);
+            if power > 0. {
+                item = item.shadow(lighting::mono_halo(
+                    self.editor.light_ground(),
+                    power * 0.24,
+                ));
+            }
+        }
+        let mark = keys_ui::focus_mark();
+        item = item.press(id, cx);
+        if !matches!(edit, Edit::Progress(_) | Edit::Trust(_) | Edit::Soul(..)) {
+            item = item.checked(Role::RadioButton, selected);
+        }
         if active {
             item = item
                 .cursor_pointer()
                 .hover(move |d| d.bg(rgb(t.soft)).border_color(rgb(t.border_hover)))
-                .press(id, cx)
                 .on_click(cx.listener(move |e, _, _, cx| {
                     if !e.busy {
                         e.train(edit);
@@ -295,7 +329,38 @@ impl Controls<'_> {
                     }
                 }));
         } else if !selected {
-            item = item.cursor_not_allowed();
+            let why = if !self.enabled {
+                "閲覧のみ"
+            } else {
+                match edit {
+                    Edit::Gender(_) => "この種族では選べない性別です",
+                    Edit::Wake(_) => "この個体は覚醒の条件を満たしていません",
+                    Edit::Cond(_) | Edit::Seal(_) => "この個体の状態と編集モードでは変更できません",
+                    _ => "これ以上変更できません",
+                }
+            };
+            item = item
+                .cursor_not_allowed()
+                .hint(t, why)
+                .aria_label(tr(speech(edit, &label)))
+                .aria_description(tr(why));
+            if keys_ui::keyboard_focus_since(mark).is_some() {
+                item = item.child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            div()
+                                .p_2()
+                                .max_w(px(285.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(t.border))
+                                .bg(rgb(t.surface))
+                                .child(note(why, t.fg)),
+                        ),
+                    )
+                    .with_priority(2),
+                );
+            }
         }
         item
     }
@@ -330,15 +395,11 @@ impl Controls<'_> {
         let a = &self.s.current().training;
         let p = self.s.pal();
         let mut nick = self.field("ニックネーム").child(
-            txt(
-                if a.nickname.is_empty() {
-                    "未設定".to_owned()
-                } else {
-                    a.nickname.clone()
-                },
-                13.,
-                t.dim,
-            )
+            (if a.nickname.is_empty() {
+                txt("未設定", 13., t.dim)
+            } else {
+                verbatim(a.nickname.clone(), 13., t.dim)
+            })
             .min_w_0()
             .max_w(px(168.))
             .truncate(),
@@ -358,13 +419,10 @@ impl Controls<'_> {
                     .hint(t, "ニックネームを変更")
                     .press("nickname", cx)
                     .aria_label(tr("ニックネームを変更"))
-                    .on_click(cx.listener(|e, _, w, cx| {
-                        if !e.busy {
-                            let name = &e.data.as_ref().unwrap().current().training.nickname;
-                            e.filter.start_name(name, w, cx);
-                            e.panel = Panel::Training(Page::Rename);
-                            cx.notify();
-                        }
+                    .popup_trigger(PopupKind::Rename)
+                    .on_click(cx.listener(|e, _, _, cx| {
+                        e.open_popup(PopupKind::Rename);
+                        cx.notify();
                     })),
             );
         }
@@ -385,24 +443,14 @@ impl Controls<'_> {
                     .hint(t, "累積経験値を変更")
                     .press("experience", cx)
                     .aria_label(tr("累積経験値を変更"))
-                    .on_click(cx.listener(|e, _, w, cx| {
-                        if !e.busy {
-                            let exp = e
-                                .data
-                                .as_ref()
-                                .unwrap()
-                                .current()
-                                .exp
-                                .unwrap_or(0)
-                                .to_string();
-                            e.filter.start_name(&exp, w, cx);
-                            e.panel = Panel::Training(Page::Experience);
-                            cx.notify();
-                        }
+                    .popup_trigger(PopupKind::Experience)
+                    .on_click(cx.listener(|e, _, _, cx| {
+                        e.open_popup(PopupKind::Experience);
+                        cx.notify();
                     })),
             );
         }
-        let mut gender = self.field("性別");
+        let mut gender = self.options("性別");
         for (i, key) in [MALE, FEMALE, ""].into_iter().enumerate() {
             gender = gender.child(self.choice(
                 i,
@@ -418,12 +466,11 @@ impl Controls<'_> {
         // taken back until the save is written. Easing or curing one the
         // save already holds is Extended mode's.
         let saved = &p.stats.training;
-        let cond_name = |c: Cond| -> String {
-            condition_key(c)
-                .and_then(|k| self.g.ui_text(&format!("COMMON_CONDITION_NAME_{k}")))
-                .map_or_else(|| condition_name(c), str::to_owned)
-        };
-        let mut injury = self.field("けが");
+        let cond_name = |c| condition_label(self.g, c);
+        let mut injury = self.options("けが");
+        if saved.health == u8::MAX {
+            injury = injury.child(txt("不明", 13., t.dim));
+        }
         let health_max = if saved.health == 3 { 3 } else { 2 };
         for n in 0..=health_max {
             injury = injury.child(self.choice(
@@ -431,22 +478,34 @@ impl Controls<'_> {
                 cond_name(Cond::Health(n)),
                 Edit::Cond(Cond::Health(n)),
                 a.health == n,
-                saved.health != 3 && (self.cheat || n >= saved.health),
+                saved.health < 3 && (self.cheat || n >= saved.health),
                 cx,
             ));
         }
-        let mut hunger = self.field("空腹");
+        let mut hunger = self.options("空腹");
+        if saved.hunger == u8::MAX {
+            hunger = hunger.child(txt("不明", 13., t.dim));
+        }
         for n in 0..=2u8 {
             hunger = hunger.child(self.choice(
                 210 + n as usize,
                 cond_name(Cond::Hunger(n)),
                 Edit::Cond(Cond::Hunger(n)),
                 a.hunger == n,
-                self.cheat || n >= saved.hunger,
+                saved.hunger != u8::MAX && (self.cheat || n >= saved.hunger),
                 cx,
             ));
         }
-        let mut sick = row().gap_1().flex_wrap().pb_1();
+        let mut sick = row()
+            .id("sickness")
+            .role(Role::RadioGroup)
+            .aria_label(tr("病気"))
+            .gap_1()
+            .flex_wrap()
+            .pb_1();
+        if saved.sick == Some(u8::MAX) {
+            sick = sick.child(txt("不明", 13., t.dim));
+        }
         for (j, n) in std::iter::once(None)
             .chain((0..pal_edit::save::SICKNESSES.len() as u8).map(Some))
             .enumerate()
@@ -456,12 +515,13 @@ impl Controls<'_> {
                 cond_name(Cond::Sick(n)),
                 Edit::Cond(Cond::Sick(n)),
                 a.sick == n,
-                self.cheat || saved.sick.is_none() || n == saved.sick,
+                saved.sick != Some(u8::MAX)
+                    && (self.cheat || saved.sick.is_none() || n == saved.sick),
                 cx,
             ));
         }
         let sick = col().child(self.field("病気")).child(sick);
-        let mut favorite = self.field("お気に入り");
+        let mut favorite = self.options("お気に入り");
         for n in 0..=3u8 {
             favorite = favorite.child(self.choice(
                 10 + n as usize,
@@ -483,7 +543,7 @@ impl Controls<'_> {
             format!("{}の覚醒晶", elements.join("・"))
         };
         let awakening = self
-            .field("覚醒")
+            .options("覚醒")
             .child(txt(hint, 12., t.dim).mr_1())
             .child(self.choice(20, "未覚醒", Edit::Wake(false), !a.awakened, true, cx))
             .child(self.choice(
@@ -497,7 +557,7 @@ impl Controls<'_> {
         // Only the species the game lets turn their skill off get the
         // switch; one already off elsewhere still shows it, to turn back on.
         let seal = (self.g.can_seal(p) || a.sealed).then(|| {
-            self.field("パートナースキル")
+            self.options("パートナースキル")
                 .child(self.choice(22, "オン", Edit::Seal(false), !a.sealed, true, cx))
                 .child(self.choice(
                     23,
@@ -508,7 +568,7 @@ impl Controls<'_> {
                     cx,
                 ))
         });
-        let mut stars = self.field("濃縮ランク");
+        let mut stars = self.options("濃縮ランク");
         for n in 1..=5u8 {
             stars = stars.child(self.choice(
                 30 + n as usize,
@@ -528,8 +588,14 @@ impl Controls<'_> {
                 .child(txt(format!("保存値 {} 体・範囲外", a.progress), 12., t.gold).mr_2())
                 .child(self.choice(40, "0 に戻す", Edit::Progress(0), false, true, cx));
         } else {
-            progress =
-                progress.child(bold(format!("{} / {} 体", a.progress, cap), 13., t.fg).mr_2());
+            progress = progress.child(
+                self.editor
+                    .lit_value(
+                        bold(format!("{} / {} 体", a.progress, cap), 13., t.fg),
+                        Cue::Rank,
+                    )
+                    .mr_2(),
+            );
             let limit = cap.saturating_sub(1);
             for (id, label, x) in [
                 (40, "0", 0),
@@ -570,13 +636,19 @@ impl Controls<'_> {
             ));
         }
         let mut souls = self.section_with_icon("パルソウル", Some(PalIcon::Soul));
-        for (i, &n) in a.souls.iter().enumerate() {
+        for (i, &base) in a.souls.iter().enumerate() {
+            let n = self
+                .editor
+                .slider_preview(("soul-slider", i))
+                .map_or(base, |v| v as u8);
             let mut line = self
                 .field(SOUL_NAMES[i])
                 .child(txt(format!("+{}%", u16::from(n) * 3), 12., t.dim))
                 .child(
-                    bold(format!("{n} / 20"), 13., t.fg)
-                        .w(px(54.))
+                    self.editor
+                        .lit_value(bold(format!("{n} / 20"), 13., t.fg), Cue::Soul(i))
+                        .min_w(px(54.))
+                        .flex_none()
                         .text_right()
                         .mr_2(),
                 );
@@ -746,6 +818,14 @@ impl Controls<'_> {
             let mut line = row().h(px(40.)).flex_none().gap_1().child(
                 row()
                     .id(("work-label", i))
+                    .when_some(self.editor.cue_phase(Cue::Work(i)), |d, p| {
+                        d.rounded_md().shadow(lighting::mono_halo(
+                            self.editor.light_ground(),
+                            0.19 * lighting::flare(p),
+                        ))
+                    })
+                    .role(Role::Group)
+                    .aria_label(tr(format!("{detail}　現在 Lv.{total}")))
                     .gap_1()
                     .w(px(116.))
                     .flex_none()
@@ -817,9 +897,20 @@ impl Controls<'_> {
                         .cursor_not_allowed()
                         .hint(t, "対応する専門書または元の適性がありません");
                 }
+                step = step
+                    .checked(Role::RadioButton, selected)
+                    .aria_label(tr(format!("{label}　Lv.{n}　現在 Lv.{total}")));
+                if !active && !selected {
+                    step = step.aria_description(tr("変更できません"));
+                }
                 steps = steps.child(step);
             }
-            line = line.child(steps);
+            line = line.child(
+                steps
+                    .id(("work-levels", i))
+                    .role(Role::RadioGroup)
+                    .aria_label(tr(label)),
+            );
             if self.enabled && add != 0 {
                 line = line.child(t.mini(
                     ("work-clear", i),
@@ -863,13 +954,126 @@ impl Controls<'_> {
 }
 
 impl Editor {
-    pub(super) fn training_view(
+    pub(super) fn training_input(
         &self,
-        s: &Session,
-        page: Page,
+        kind: PopupKind,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let t = self.colors;
+        let input = &self.popup.input;
+        let name = kind == PopupKind::Rename;
+        let mut pane = col().gap_2().child(
+            row()
+                .gap_2()
+                .flex_none()
+                .child(input.view(
+                    w,
+                    t,
+                    true,
+                    if name {
+                        "ニックネームを入力"
+                    } else {
+                        "累積経験値"
+                    },
+                    cx,
+                ))
+                .when(name, |d| {
+                    d.child(
+                        t.tool("clear-name", Icon::Reset, "クリア", t.dim, cx, |e, _| {
+                            e.popup.input.clear();
+                            e.popup.input.naming = true;
+                        }),
+                    )
+                }),
+        );
+        if name {
+            let name = input.text.trim();
+            let n = name.encode_utf16().count();
+            let error = Training::validate_nickname(name).err();
+            let invalid = error.is_some();
+            pane = pane
+                .child(if let Some(err) = error {
+                    note(err.to_string(), t.gold)
+                } else {
+                    note("空欄で適用すると、種族名の表示に戻ります。", t.dim)
+                })
+                .child(
+                    row()
+                        .gap_2()
+                        .child(txt(
+                            format!("{n} / {MAX_NAME}"),
+                            12.,
+                            if invalid { t.gold } else { t.dim },
+                        ))
+                        .child(gap())
+                        .when(!invalid, |d| {
+                            d.child(t.primary("ok-name", "適用", cx, |e, _| e.rename()))
+                        }),
+                );
+        } else {
+            let s = self.data.as_ref().unwrap();
+            let g = self.game.as_ref().unwrap();
+            let old = s.current();
+            let lv = old.level.unwrap_or(1);
+            let mut steps = row().gap_2().flex_wrap().py_2();
+            for (i, (label, level, offset)) in [
+                ("現在Lv.の下限", lv, 0),
+                ("次のLv.直前", lv.saturating_add(1), 1),
+                ("最大", g.pal_level_limit(), 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if level <= g.pal_level_limit()
+                    && let Some(n) = g.learn.exp.get(&level).and_then(|n| n.checked_sub(offset))
+                {
+                    steps = steps.child(t.button(("xp-step", i), label, t.fg, cx, move |e, _| {
+                        e.popup.input.clear();
+                        e.popup.input.naming = true;
+                        e.popup.input.text = n.to_string()
+                    }));
+                }
+            }
+            pane = pane.child(steps);
+            match self.experience_input() {
+                Ok(next) => {
+                    let moves = next
+                        .learned
+                        .iter()
+                        .filter(|id| !old.learned.contains(*id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    pane = pane.child(self.change_view(
+                        &Change::set("Lv.", lv, next.level.unwrap_or(1)),
+                        0,
+                        true,
+                    ));
+                    if !moves.is_empty() {
+                        pane = pane
+                            .child(note("新規習得", t.success))
+                            .child(self.skill_list(&moves, false));
+                    }
+                    pane = pane.child(row().mt_2().child(gap()).child(t.primary(
+                        "apply-xp",
+                        "適用",
+                        cx,
+                        |e, _| e.rename(),
+                    )));
+                }
+                Err(e) => pane = pane.child(note(e.to_string(), t.gold)),
+            }
+        }
+        col().min_h_0().flex_1().child(
+            col()
+                .id("training-input")
+                .min_h_0()
+                .flex_1()
+                .scroll_y(("training-input", kind))
+                .child(pane),
+        )
+    }
+    pub(super) fn training_view(&self, s: &Session, page: Page, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let g = self.game.as_ref().unwrap();
         let p = s.pal();
@@ -903,128 +1107,10 @@ impl Editor {
             .py_4()
             .gap_3()
             .child(head.child(t.back(cx)));
-        if page == Page::Experience {
-            let mut pane = controls.section("累積経験値").child(
-                row()
-                    .mt_2()
-                    .gap_1()
-                    .child(self.filter.view(w, t, true, "累積経験値", cx))
-                    .child(t.tool(
-                        "xp-cancel",
-                        Icon::Close,
-                        "キャンセル",
-                        t.dim,
-                        cx,
-                        |e, _| {
-                            e.filter.clear();
-                            e.panel = Panel::Training(Page::Basic);
-                        },
-                    )),
-            );
-            let g = controls.g;
-            let old = s.current();
-            let lv = old.level.unwrap_or(1);
-            let mut steps = row().gap_2().flex_wrap().py_2();
-            for (i, (label, level, offset)) in [
-                ("現在Lv.の下限", lv, 0),
-                ("次のLv.直前", lv.saturating_add(1), 1),
-                ("最大", 80, 0),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if let Some(n) = g.learn.exp.get(&level).map(|&n| n - offset) {
-                    steps = steps.child(t.button(("xp-step", i), label, t.fg, cx, move |e, _| {
-                        e.filter.text = n.to_string()
-                    }));
-                }
-            }
-            pane = pane.child(steps);
-            match self.experience_input() {
-                Ok(next) => {
-                    let moves = next
-                        .learned
-                        .iter()
-                        .filter(|id| !old.learned.contains(*id))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    pane = pane.child(self.change_view(
-                        &Change::set("Lv.", lv, next.level.unwrap_or(1)),
-                        0,
-                        true,
-                    ));
-                    if !moves.is_empty() {
-                        pane = pane
-                            .child(note("新規習得", t.success))
-                            .child(self.skill_list(&moves, false));
-                    }
-                    pane = pane.child(row().mt_2().child(gap()).child(t.primary(
-                        "apply-xp",
-                        "適用",
-                        cx,
-                        |e, _| e.rename(),
-                    )));
-                }
-                Err(e) => pane = pane.child(note(e.to_string(), t.gold)),
-            }
-            return frame.child(
-                col()
-                    .id("xp-details")
-                    .flex_1()
-                    .min_h_0()
-                    .scroll_y("xp-details")
-                    .child(pane),
-            );
-        }
-        if page == Page::Rename {
-            let n = self.filter.text.trim().encode_utf16().count();
-            return frame.child(
-                controls
-                    .section("ニックネーム")
-                    .child(
-                        row()
-                            .mt_2()
-                            .gap_2()
-                            .child(self.filter.view(w, t, true, "ニックネームを入力", cx))
-                            .child(t.tool(
-                                "clear-name",
-                                Icon::Close,
-                                "クリア",
-                                t.dim,
-                                cx,
-                                |e, _| {
-                                    e.filter.clear();
-                                    e.filter.naming = true;
-                                },
-                            )),
-                    )
-                    .child(note("空欄で適用すると、種族名の表示に戻ります。", t.dim))
-                    .child(
-                        row()
-                            .gap_2()
-                            .mt_2()
-                            .child(txt(
-                                format!("{n} / {MAX_NAME}"),
-                                12.,
-                                if n > MAX_NAME { t.gold } else { t.dim },
-                            ))
-                            .child(gap())
-                            .child(t.tool(
-                                "cancel-name",
-                                Icon::Close,
-                                "キャンセル",
-                                t.fg,
-                                cx,
-                                |e, _| {
-                                    e.filter.clear();
-                                    e.panel = Panel::Training(Page::Basic)
-                                },
-                            ))
-                            .child(t.primary("ok-name", "適用", cx, |e, _| e.rename())),
-                    ),
-            );
-        }
         let mut tabs = row()
+            .id("training_ui-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("育成"))
             .gap_4()
             .flex_none()
             .border_b_1()

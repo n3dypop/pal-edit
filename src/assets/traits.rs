@@ -1,6 +1,6 @@
 //! Species search hints from the local game. A missing class, translation or
 //! pool only suppresses that hint and cannot authorize a save modification.
-use super::{Assets, Table, reader::Reader, shops, tables};
+use super::{Assets, Table, reader::Reader, shops};
 use crate::learn::Growth;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -80,24 +80,31 @@ impl Assets {
         growth: &BTreeMap<String, Growth>,
     ) -> BTreeMap<String, String> {
         let classes = classes(self).unwrap_or_default();
-        let mut hatches = hatching::labels(self, allowed, growth).unwrap_or_default();
-        let descriptions = tables::labels(&self.pak, "DT_ItemDescriptionText").unwrap_or_default();
+        let mut hatches = hatching::labels(self, allowed, growth)
+            .inspect_err(|e| self.pak.issue(format!("タマゴの抽選: {e:#}")))
+            .unwrap_or_default();
         let mut gear = HashMap::new();
-        for item in allowed {
-            let Some(kind) = item.strip_prefix("SkillUnlock_") else {
-                continue;
-            };
-            let id = kind.to_ascii_lowercase();
-            if descriptions
-                .get(&format!("item_desc_skillunlock_{id}"))
-                .is_some_and(|d| {
-                    d.contains("ライド")
-                        && d.to_ascii_lowercase()
-                            .contains(&format!("<charactername id=|{id}|/>"))
-                })
-                && let Some(label) = self.item(item)
-            {
-                gear.insert(id, label);
+        if let Ok(params) = self.data_table("DT_PartnerSkillParameter") {
+            for (kind, row) in &params.rows {
+                if !matches!(
+                    row.get("bIsRideable_ForUI"),
+                    Some(super::datatable::Value::Bool(true))
+                ) {
+                    continue;
+                }
+                if let Some(items) = row.get("RestrictionItems") {
+                    for entry in items.list() {
+                        if let Some(key) = entry.get("Key").and_then(|v| v.text())
+                            && key
+                                .strip_prefix("SkillUnlock_")
+                                .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+                            && allowed.contains(key)
+                            && let Some(label) = self.item(key)
+                        {
+                            gear.insert(kind.to_ascii_lowercase(), label);
+                        }
+                    }
+                }
             }
         }
         let mut out = BTreeMap::new();

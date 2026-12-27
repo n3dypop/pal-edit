@@ -8,7 +8,7 @@ pub(in crate::save) fn egg_journal(
     q: &Quest,
     write: Option<&mut Patches>,
 ) -> Result<bool> {
-    let mut journal = Journal::read(d, f)?;
+    let journal = Journal::read(d, f)?;
     ensure!(
         q.id == npc::DRAGON
             && q.prerequisite == Some(("Main_DefeatWorldTreeDragon", "WorldTreeBoss"))
@@ -52,31 +52,7 @@ pub(in crate::save) fn egg_journal(
     );
     if let Some(p) = write {
         npc::talk_count(d, f, q, 8, 9, p)?;
-        let prior = p.delta;
-        let mut reader = journal
-            .inner
-            .as_ref()
-            .context("受注中の依頼がありません")?
-            .reader(d);
-        let mut removed = false;
-        for _ in 0..journal.count {
-            let start = reader.offset();
-            let row = reader.fields()?;
-            if row
-                .get("QuestName", "NameProperty")?
-                .text(d)?
-                .eq_ignore_ascii_case(&q.id)
-            {
-                ensure!(!removed, "受注が重複しています");
-                p.replace(start..reader.offset(), Vec::new());
-                removed = true;
-            }
-        }
-        reader.done()?;
-        ensure!(removed, "「星の終わり」の受注を確認できません");
-        journal.delta = -1;
-        journal.toggles.push((npc::DRAGON, true));
-        journal.write(d, f, p, prior)?;
+        journal.complete(d, f, p, npc::DRAGON)?;
     }
     Ok(false)
 }

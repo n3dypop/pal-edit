@@ -16,6 +16,12 @@ fn speech(c: &Change) -> String {
         }
     };
     match c {
+        Change::Set { what, old, new } if pal_edit::i18n::active() => {
+            let fields = [what, old, new].map(|v| pal_edit::i18n::text(v));
+            format!("{}  {} → {}", fields[0], fields[1], fields[2])
+                .trim()
+                .to_owned()
+        }
         Change::Set { what, old, new } => format!("{}{old} から {new} に変更", subject(what)),
         Change::Add { what, name, .. } if what.is_empty() => format!("{name} を追加"),
         Change::Add { what, name, .. } => format!("{what} に {name} を追加"),
@@ -40,7 +46,8 @@ impl Editor {
             .gap_1()
             .flex_none()
             .px_2()
-            .h(px(22.))
+            .min_h(px(22.))
+            .py(px(2.))
             .rounded(px(5.))
             .border_1()
             .border_color(rgb(if old { t.line } else { t.border_hover }))
@@ -65,7 +72,7 @@ impl Editor {
             if let Some(mark) = sex.and_then(|k| self.pal_glyph(k, 12.)) {
                 pill = pill.child(mark);
             }
-            let label = txt(v.to_owned(), 12., ink).truncate();
+            let label = txt(v.to_owned(), 12., ink).min_w_0().whitespace_normal();
             pill = pill.max_w(px(260.)).child(if old {
                 label.line_through()
             } else {
@@ -124,7 +131,7 @@ impl Editor {
                                 if up { Icon::ArrowUp } else { Icon::ArrowDown }.view(12., t.dim),
                             )
                             .child(mono(
-                                format!("{}{}", if up { "+" } else { "−" }, (b - a).abs()),
+                                format!("{}{}", if up { "+" } else { "−" }, a.abs_diff(b)),
                                 11.,
                                 t.dim,
                             )),

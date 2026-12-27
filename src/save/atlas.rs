@@ -125,7 +125,7 @@ pub fn sheets(g: &Game) -> (Vec<(Bounds, RgbaImage)>, Vec<String>) {
     match a.sheets() {
         Ok(sheets) => {
             for s in sheets {
-                match a.art(&s.path) {
+                match a.sheet_preview(&s.path, s.tree) {
                     Ok(pixels) => maps.push((
                         Bounds {
                             tree: s.tree,
@@ -289,6 +289,17 @@ impl Atlas {
         for ((key, _), art) in looks.into_iter().zip(arts) {
             if let Some(art) = art {
                 out.icons.insert(key, art);
+            }
+        }
+        // Each expedition stage's banner, as the game's stage list draws
+        // it behind the stage, by its settings key.
+        let banners = a.expedition_stages();
+        for (n, banner) in super::expedition::stage_banners(g).into_iter().enumerate() {
+            if let Some(p) = banners.get(&banner)
+                && let Ok(pix) = a.ui_art(&format!("Pal/Content/Pal/Texture/UI/{p}"))
+            {
+                out.icons
+                    .insert(format!("banner:expedition/route/{n}"), pix);
             }
         }
         for (key, p) in [

@@ -6,7 +6,7 @@ mod construction;
 #[path = "floor_plan.rs"]
 mod floor_plan;
 pub use floor_plan::{Floor, FloorObject, FloorPlan, FloorTile};
-use std::{collections::BTreeSet, ops::Range};
+use std::ops::Range;
 
 type Point = [f64; 3];
 const AXES: [&str; 3] = ["x", "y", "z"];
@@ -130,13 +130,47 @@ struct Tile {
 
 #[derive(Default)]
 pub(crate) struct Area {
+    per_camp: HashMap<Guid, usize>,
+    per_kind: HashMap<(Guid, String), usize>,
+    rules: Option<BuildRules>,
     blocks: HashMap<Guid, Block>,
     tiles: HashMap<Guid, Tile>,
     by_camp: HashMap<Guid, Vec<Guid>>,
     pub(crate) incomplete: bool,
 }
 
+struct BuildRules {
+    max: usize,
+    limits: HashMap<String, usize>,
+}
 impl Area {
+    pub(in crate::save::structures) fn read_limits(&mut self, w: &World, g: &Game) -> Result<()> {
+        let data = w.setting_read(&Updates::new(), Path::new("WorldOption.sav"))?;
+        let settings = gvas::open(&data, "/Script/Pal.PalWorldOptionSaveGame")?
+            .get("OptionWorldData", "StructProperty:PalOptionWorldSaveData")?
+            .fields(&data)?
+            .get("Settings", "StructProperty:PalOptionWorldSettings")?
+            .fields(&data)?;
+        let max = settings.integer(&data, "MaxBuildingLimitNum")? as usize;
+        ensure!(max <= 100_000, "建築物の上限を確認できません");
+        let table = g.assets.data_table("DT_BuildObjectDataTable")?;
+        let mut limits = HashMap::new();
+        for (id, r) in &table.rows {
+            let n = r
+                .get("InstallMaxNumInBaseCamp")
+                .and_then(|v| v.number())
+                .unwrap_or(0.);
+            if n.is_finite() && n.fract() == 0. && (-1.0..=100_000.).contains(&n) {
+                limits.insert(id.to_ascii_lowercase(), n.max(0.) as usize);
+            }
+        }
+        ensure!(
+            !limits.is_empty(),
+            "DT_BuildObjectDataTable の建築物を確認できません"
+        );
+        self.rules = Some(BuildRules { max, limits });
+        Ok(())
+    }
     // Observe *before* the ownership filter. A foreign object, unfinished
     // construction or locked chest still blocks an otherwise valid site.
     pub(crate) fn observe(
@@ -153,6 +187,14 @@ impl Area {
             self.incomplete = true;
         }
         let name = object.get("MapObjectId", "NameProperty")?.text(d)?;
+        let base: Guid = m[32..48].try_into()?;
+        if base != ZERO {
+            *self.per_camp.entry(base).or_default() += 1;
+            *self
+                .per_kind
+                .entry((base, name.to_ascii_lowercase()))
+                .or_default() += 1;
+        }
         let sockets = model
             .optional("Connector", CONNECTOR)?
             .map(|t| -> Result<_> {
@@ -217,6 +259,7 @@ impl Area {
 }
 
 pub(crate) struct Target {
+    template_ok: bool,
     area: Arc<Area>,
     kind: String,
     label: String,
@@ -257,11 +300,13 @@ impl Area {
         {
             return;
         }
-        let heights = self.by_camp[&e.base]
-            .iter()
-            .map(|id| cm(self.blocks[id].pose.xyz[2] + lift))
-            .collect::<BTreeSet<_>>();
+        let heights = floor_plan::levels(
+            self.by_camp[&e.base]
+                .iter()
+                .map(|id| self.blocks[id].pose.xyz[2] + lift),
+        );
         let target = Target {
+            template_ok: e.template_ok,
             area: Arc::clone(self),
             kind: e.kind.clone(),
             label: e.title.clone(),
@@ -274,35 +319,47 @@ impl Area {
             size,
             lift,
         };
+        let usable = (radius - size.0).max(0.);
         for (i, axis) in AXES.into_iter().enumerate() {
             let (control, detail) = if i == 2 {
                 (
-                    number(*heights.first().unwrap(), *heights.last().unwrap()),
+                    number(
+                        heights.first().unwrap().floor() as i64,
+                        heights.last().unwrap().ceil() as i64,
+                    ),
                     format!(
                         "接地 Z 候補 (cm)　{}",
                         heights
                             .iter()
-                            .map(i64::to_string)
+                            .map(f64::to_string)
                             .collect::<Vec<_>>()
                             .join("・")
                     ),
                 )
             } else {
                 (
-                    number(cm(center[i] - radius), cm(center[i] + radius)),
+                    number(
+                        (center[i] - usable).ceil() as i64,
+                        (center[i] + usable).floor() as i64,
+                    ),
                     format!(
-                        "UE 座標 (cm)　支持材 #{}　同じ拠点の床・土台に移設。空きと接続を検査。地形と経路は未判定。",
-                        self.blocks[&e.parent].no
+                        "UE 座標 (cm)　支持材 #{}　中心 X {:.1}・Y {:.1} から半径 {usable:.1} cm 内の床・土台。地形と経路は未判定。",
+                        self.blocks[&e.parent].no, center[0], center[1]
                     ),
                 )
             };
             out.push(Entry {
                 setting: Setting {
+                    category: None,
                     section: "建築移設".into(),
                     key: format!("move/{}/{axis}", e.no),
                     name: format!("{} {}", e.title, axis.to_uppercase()),
                     detail,
-                    value: cm(source.xyz[i]).to_string(),
+                    value: if i == 2 {
+                        floor_plan::display_height(&heights, source.xyz[2]).to_string()
+                    } else {
+                        cm(source.xyz[i]).to_string()
+                    },
                     control,
                 },
                 field: Field::Axis,
@@ -425,13 +482,17 @@ impl Target {
         expected: &mut HashMap<String, String>,
     ) -> Result<()> {
         let xy = self.area.blocks[&self.place.id].pose.xyz;
-        for (i, axis) in ["x", "y"].into_iter().enumerate() {
+        for (i, axis) in AXES.into_iter().enumerate() {
             let key = format!("move/{}/{axis}", self.no);
             if let Some(val) = expected.get(&key)
                 && val.contains('.')
             {
                 ensure!(
-                    xy[i] == val.parse::<f64>()?,
+                    if i == 2 {
+                        (xy[i] - val.parse::<f64>()?).abs() < 0.01
+                    } else {
+                        xy[i] == val.parse::<f64>()?
+                    },
                     "設備 #{} の座標を再確認できません",
                     self.no
                 );
@@ -480,7 +541,10 @@ impl Target {
         let mut floor = None;
         for &id in &self.area.by_camp[&self.base] {
             let pose = self.area.blocks[&id].pose;
-            if cm(pose.xyz[2] + self.lift) == cm(at[2]) && pose.covers(at, HALF_TILE) {
+            if cm(pose.xyz[2] + self.lift) == cm(at[2])
+                && (at[2].fract() == 0. || (pose.xyz[2] + self.lift - at[2]).abs() < 0.01)
+                && pose.covers(at, HALF_TILE)
+            {
                 ensure!(
                     floor.is_none(),
                     "設備 #{} の支持材が複数あります。マス境界を避けてください",
@@ -593,6 +657,7 @@ pub(super) fn plan(
     let mut pending = std::collections::BTreeMap::new();
     let mut supports = HashSet::new();
     let mut coordinates = HashMap::new();
+    let mut destinations = HashSet::new();
     for record in records {
         let Field::Move(target) = &record.field else {
             continue;
@@ -613,11 +678,15 @@ pub(super) fn plan(
         }
         let origin = target.area.blocks[&target.place.id].pose.xyz;
         ensure!(
-            coordinates.insert(bytes(origin), 1).is_none()
-                && coordinates.insert(bytes(at), 0).is_none(),
+            coordinates.insert(bytes(origin), 1).is_none() && destinations.insert(bytes(at)),
             "移設元または移設先の座標が重複しています"
         );
         pending.insert(target.place.id, (target, tile, at));
+    }
+    // A destination may be the verified, vacated origin of another
+    // member of this batch. It must still occur exactly once in the input.
+    for at in destinations {
+        coordinates.entry(at).or_insert(0);
     }
     let Some((target, _, _)) = pending.values().next() else {
         return Ok(());
@@ -631,7 +700,10 @@ pub(super) fn plan(
             }
             let clear = if let Some((adjacent, _, p)) = pending.get(&other) {
                 let (radius, height) = adjacent.size;
-                p[2] >= at[2] + target.size.1 + 2.
+                let origin = area.blocks[&id].pose.xyz;
+                let unchanged = translated_pair(origin, at, block.pose.xyz, *p);
+                unchanged
+                    || p[2] >= at[2] + target.size.1 + 2.
                     || at[2] >= p[2] + height + 2.
                     || (p[0] - at[0]).hypot(p[1] - at[1]) > radius + target.size.0
             } else {
@@ -675,4 +747,21 @@ pub(super) fn plan(
         }
     }
     check_coordinates(d, coordinates)
+}
+
+fn translated_pair(old_a: Point, a: Point, old_b: Point, b: Point) -> bool {
+    (0..3).all(|i| ((a[i] - old_a[i]) - (b[i] - old_b[i])).abs() < 1e-7)
+}
+#[test]
+fn clearance_exception_requires_an_unchanged_relative_position() {
+    let a = [1.1, 3.1, 0.1];
+    let b = [15.2, 60.1, 0.1];
+    let moved = a.map(|v| v + 300.);
+    let other = b.map(|v| v + 300.);
+    assert!(translated_pair(a, moved, b, other));
+    for i in 0..3 {
+        let mut changed = other;
+        changed[i] += 0.01;
+        assert!(!translated_pair(a, moved, b, changed));
+    }
 }

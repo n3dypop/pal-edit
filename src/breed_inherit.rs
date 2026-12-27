@@ -59,7 +59,9 @@ impl Breeding {
                     *checked.entry(i).or_insert_with(|| {
                         let s = stats(i);
                         game.audit(&world.pals[i], s).issues.is_empty()
-                            && s.equipped.iter().all(|id| s.learned.contains(id))
+                            && s.equipped
+                                .iter()
+                                .all(|id| s.permits_equipped(&world.pals[i].stats, id))
                     })
                 })
                 .collect::<Vec<_>>()
@@ -90,6 +92,7 @@ impl Breeding {
         };
         let mut offspring = world.pals[any].clone();
         offspring.id = child.to_owned();
+        offspring.npc = None;
         offspring.rare = false;
         let available: BTreeSet<_> = index
             .groups
@@ -179,8 +182,19 @@ impl InheritanceIndex {
     /// Ordinary cake, up to one move and four distinct passives. The move may
     /// be learned but unequipped. The caller shows when it must be equipped.
     pub fn matching(&self, pair: &ParentPair, selected: &[usize]) -> Option<MatchingParents> {
+        self.matching_iv(pair, selected, &[], 0)
+    }
+    /// A stat must be present on one of this exact pair. This filters prospective
+    /// donors, not hatch results. The IV roll is not part of skill odds.
+    pub fn matching_iv(
+        &self,
+        pair: &ParentPair,
+        selected: &[usize],
+        ivs: &[[Option<u8>; 3]],
+        goal: u8,
+    ) -> Option<MatchingParents> {
         let source = self.groups.get(pair)?;
-        if !(1..=5).contains(&selected.len()) {
+        if selected.len() > 5 || (selected.is_empty() && goal == 0) || goal > 100 {
             return None;
         }
         let mut moves = 0;
@@ -194,16 +208,25 @@ impl InheritanceIndex {
         if moves > 1 || selected.len() - moves > 4 {
             return None;
         }
-        let all = (1u8 << selected.len()) - 1;
-        let mask = |i| {
-            selected.iter().enumerate().fold(0u8, |n, (bit, &key)| {
-                n | (u8::from(self.skills[key].carried_by(i)) << bit)
+        let all = (1u16 << (selected.len() + if goal > 0 { 3 } else { 0 })) - 1;
+        let mask = |i: usize| {
+            let stats = if goal == 0 {
+                0
+            } else {
+                ivs.get(i).map_or(0, |a| {
+                    a.iter().enumerate().fold(0u16, |n, (bit, v)| {
+                        n | (u16::from(v.is_some_and(|q| q >= goal)) << (selected.len() + bit))
+                    })
+                })
+            };
+            selected.iter().enumerate().fold(stats, |n, (bit, &key)| {
+                n | (u16::from(self.skills[key].carried_by(i)) << bit)
             })
         };
         let mut groups = vec![];
         let mut count = 0;
         for src in source {
-            let mut subsets = BTreeMap::<u8, Vec<usize>>::new();
+            let mut subsets = BTreeMap::<u16, Vec<usize>>::new();
             for &i in &src.fathers {
                 subsets.entry(mask(i)).or_default().push(i);
             }
@@ -229,5 +252,44 @@ impl InheritanceIndex {
             special: pair.special,
             count,
         })
+    }
+}
+
+#[cfg(test)]
+mod iv_tests {
+    use super::*;
+    #[test]
+    fn stats_and_skills_must_come_from_the_same_two_parents() {
+        let key = ParentPair {
+            a: "A".into(),
+            b: "B".into(),
+            gender: 1,
+            special: false,
+        };
+        let mut index = InheritanceIndex::default();
+        index.groups.insert(
+            key.clone(),
+            vec![Group {
+                fathers: vec![0, 1],
+                mothers: vec![2],
+                first_male: true,
+            }],
+        );
+        index.skills.push(DonorSkill {
+            id: "s".into(),
+            passive: true,
+            holders: 1,
+            unavailable: None,
+            donors: BTreeSet::from([0]),
+        });
+        let ivs = [
+            [Some(91), None, None],
+            [Some(100), None, None],
+            [None, Some(100), Some(100)],
+        ];
+        assert_eq!(index.matching_iv(&key, &[], &ivs, 100).unwrap().count(), 1);
+        assert!(index.matching_iv(&key, &[0], &ivs, 100).is_none());
+        assert_eq!(index.matching_iv(&key, &[0], &ivs, 90).unwrap().count(), 1);
+        assert!(index.matching_iv(&key, &[], &[], 100).is_none());
     }
 }

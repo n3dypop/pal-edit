@@ -497,6 +497,10 @@ impl Editor {
                     let open = c.lab_open(r);
                     let on = c.active == Some(i);
                     let name = c.fields[i].name.trim_end_matches("（%）").to_owned();
+                    let title = pal_edit::i18n::text(&name);
+                    let stem = title
+                        .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '０'..='９'));
+                    let stage = &title[stem.len()..];
                     let (mark, state, ink) = if done {
                         (CHECK, "完了", t.success)
                     } else if !open {
@@ -535,14 +539,33 @@ impl Editor {
                                     .min_w_0()
                                     .gap_0p5()
                                     .child(
-                                        txt(name, 12., if open || done { t.fg } else { t.dim })
-                                            .truncate(),
+                                        row()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                txt(
+                                                    stem.trim_end().to_owned(),
+                                                    12.,
+                                                    if open || done { t.fg } else { t.dim },
+                                                )
+                                                .min_w_0()
+                                                .truncate(),
+                                            )
+                                            .when(!stage.is_empty(), |d| {
+                                                d.child(
+                                                    mono(stage.to_owned(), 12., t.fg).flex_none(),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         row()
                                             .gap_1()
                                             .child(symbol(mark, 11., ink))
-                                            .child(mono(format!("{pct}%"), 10., ink))
+                                            .child(mono(
+                                                format!("Lv.{}　{pct}%", r.level),
+                                                10.,
+                                                ink,
+                                            ))
                                             .when(r.essential, |d| {
                                                 d.child(Icon::Star.view(10., t.gold))
                                             }),
@@ -651,7 +674,7 @@ impl Editor {
         if c.lab_running().is_none() && todo.len() > 1 {
             out = out.child(t.button(
                 ("lab-finish-chain", i),
-                format!("前提を含めて完了　{} 件", todo.len()),
+                format!("前提の研究も含めて {} 件を完了する", todo.len()),
                 t.fg,
                 cx,
                 move |e, _| finish(e, &todo),

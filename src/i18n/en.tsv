@@ -4,10 +4,10 @@ t	1 体あたりの複製数を {0} 減らす　現在 {1} 体	Copies per Pal: d
 x	1 体の移動では、使用中の枠を選ぶと個体を入れ替えます。	When moving one Pal, choosing an occupied slot swaps the Pals.
 t	{0} と{1} {2} 番を入れ替え	Swap {0} with {1} #{2}
 t	{0} の選択を解除	Deselect {0}
-t	{0} を{1}に計 {2} 体複製	Duplicate {0} to {1}, {2} Pals in total
+t	{0} を{1}に計 {2} 体複製	Duplicate {0} into {1} · Total copies {2}
 t	{0} を{1}へ移動	Move {0} to {1}
 t	{0} を削除	Delete {0}
-t	{0} 体	{0} Pals
+t	{0} 体	Pals — {0}
 t	{0} 体を{1}へ{2}	{2} {0} Pals to {1}
 t	{0} 体を削除…	Delete {0} Pals…
 t	{0} 番{1}{2}	#{0}{1}{2}
@@ -20,7 +20,7 @@ x	　選択できません	Cannot be selected
 t	ほか {0} 体	{0} more Pals
 x	ページを選択	Select page
 x	ランダム	Random
-x	一括操作の後に行った個体編集も戻しますか？	Also undo Pal edits made after the bulk operation?
+x	一括操作の後に行った個体編集も戻しますか？	Also undo individual edits made after the batch operation?
 x	一覧や手持ちで個体をクリックして選択を切り替えます。別ページの選択も残ります	Click Pals in the list or party to toggle selection. Selections on other pages are kept.
 x	個体を削除	Delete Pal
 x	個体を比較	Compare Pals
@@ -54,7 +54,7 @@ x	選択を解除	Clear selection
 x	選択個体を削除	Delete selected Pals
 x	順番	Order
 t	（{0} 番へ）	(to #{0})
-t	（{0} 番以降の空き枠へ）	(to free slots from #{0})
+t	（{0} 番から後の空き枠へ）	(to vacant slots starting at slot {0})
 x	クエストの参照先を確認できません	Cannot confirm quest reference
 x	ゲームのバージョンを取得できません	Cannot get the game version
 x	保存したゲームデータから読み込み中です	Reading from the saved game data
@@ -283,7 +283,7 @@ x	レア	Rare
 x	レインボー	Rainbow
 x	三角のキーがありません	Triangle key not found
 x	三角の演出がありません	Triangle effect not found
-x	世界樹	World Tree
+x	世界樹	The World Tree
 x	世界樹の演出がありません	No World Tree effect
 x	地	Ground
 x	変異	Mutation
@@ -383,7 +383,7 @@ x	クエスト報酬	Quest rewards
 x	テクノロジー	Technology
 x	ドラッグで晴らす	Drag to clear
 x	ドラッグで覆う	Drag to cover
-x	パルを見せる依頼	Show-a-Pal requests
+x	パルを見せる依頼	Show-a-Pal quests
 x	ピン	Pin
 x	ホイールか＋−で拡大縮小　·　ドラッグか矢印キーで移動　·　Shift＋クリックか Enter で地点を指定	Wheel or + − to zoom  ·  Drag or arrow keys to move  ·  Shift+click or Enter to set a point
 x	ホイールで拡大縮小　·　左上が画像の原点	Scroll wheel to zoom  ·  Origin is the top left of the image
@@ -404,7 +404,7 @@ x	効果の一覧画面	Effects list screen
 x	反対側の角をクリックしてください。	Click the opposite corner.
 x	古代	Ancient
 x	同じ階	Same floor
-x	同じ階の設備を点・矩形・表示範囲で追加します。Shift＋クリックで基準設備の移設先を指定します。Zで別階を選択できます。図面は読込時の配置、余白は概算です。	Adds structures on the same floor by point, rectangle or visible area. Shift+click sets the destination of the reference structure. Press Z to choose another floor. The plan shows the layout at load time; margins are approximate.
+x	同じ階の設備を点・矩形・表示範囲で追加します。Shift＋クリックで基準設備の移設先を指定します。Z の欄で別の階を選べます。図面は読み込み時の配置、余白は概算です。	Add structures on this floor by point, rectangle or visible area. Shift+click to choose the destination of the reference structure. Use the Z field to switch floors. The diagram shows the layout at load time. Margins are estimates.
 x	地上	Surface
 x	地図	Map
 x	地図　矢印キーで移動・＋と−で拡大縮小・Enter で中央を地点に指定	Map  Arrow keys move, + and − zoom, Enter picks the center point
@@ -508,7 +508,7 @@ x	新規フォルダに展開し、ファイルとセーブの内容を再検査
 x	新規フォルダに復元	Restore to new folder
 x	最近のバックアップ	Recent backups
 x	編集前のセーブを圧縮し、各ファイルを照合しています…	Compressing the pre-edit save and verifying each file…
-x	読込時のデータを保存します。	Saves the data as loaded.
+x	読み込み時のデータを保存します。	Saves the data as loaded.
 x	 ／ 	/
 t	{0}{1} と {2}{3} で {4}	{0}{1} and {2}{3} produce {4}
 x	不明な種族ヘッダ	Unknown species header
@@ -541,7 +541,7 @@ x	ラッキー個体の追加技ですが、配合できる野生の種族にあ
 x	ラッキー個体（出現時に 1 つ付く追加技）を捕まえ、装備させて引き継ぐ	Catch a Lucky Pal (it gets 1 bonus skill when it spawns), equip it, and pass it down
 x	レベルで覚える種族から引き継ぐ	Inherit from a species that learns it by level
 x	出現元から目的の種族へ配合でつながりません	Breeding does not connect the source to the target species
-x	手術台で付与できます	Can be applied at the surgery table
+x	手術台で付与できます	Can be applied at the Pal Surgery Table
 x	技の実で覚えられます	Can be learned with a Skill Fruit
 x	技の実（世界樹の塔のクリア報酬）で覚えられます	Can be learned with a Skill Fruit (World Tree tower clear reward)
 x	技の実（同じ属性の実を植えたスキルの実農園）で覚えられます	Can be learned from skill fruit (from a Skill Fruit Ranch planted with fruit of the same element)
@@ -611,7 +611,7 @@ x	ソウル・HP	Souls  ·  HP
 x	ソウル・作業	Souls  ·  Work
 x	ソウル・攻撃	Souls  ·  Attack
 x	ソウル・防御	Souls  ·  Defense
-x	パッシブ	Passives
+x	パッシブ	Passive
 x	レベル	Level
 x	信頼度	Trust
 x	先頭を固定し、3 体ずつ切り替えます。差分と最大値は表示中の個体で比較します。作業適性は拠点補正を含みません。HP内訳は上から順に補正を加えた時の推定増減です。戦闘中の一時効果は含みません。	The first Pal is pinned; the view switches 3 Pals at a time. Differences and maximums compare the Pals shown. Work suitability does not include base bonuses. The HP breakdown is the estimated change as each modifier is added from the top. Temporary combat effects are not included.
@@ -619,7 +619,7 @@ x	判定	Verdict
 x	前の組	Previous group
 x	太字は行の最大値	Bold is the row maximum
 x	差分のみ	Differences only
-x	希少	Rare
+x	希少	Lucky
 x	攻撃個体値	Attack IVs
 x	最大HPの補正別の増減を表示	Show max HP change by modifier
 x	最大HP（推定）	Max HP (estimated)
@@ -641,9 +641,9 @@ t	Lv.{0} で習得	Learned at Lv.{0}
 t	Lv.{0}　テンプレートの育成値を使用	Lv.{0}  Uses the template's training values
 t	Lv.{0}〜{1}	Lv.{0}–{1}
 t	{0} の取扱品	Items sold by {0}
-t	{0} 件	{0} results
+t	{0} 件	Results — {0}
 t	{0} 件　{1}	{0} results  {1}
-t	{0} 体を生成	Create {0} Pals
+t	{0} 体を生成	Create Pals ({0})
 t	{0} 番	#{0}
 t	{0}　/　{1}	{0}  /  {1}
 t	{0}　Lv.{1} を{2}に {3} 体生成	Create {3} Pals: {0} Lv.{1} in {2}
@@ -657,9 +657,8 @@ t	{0}　現在 Lv.{1}	{0}  Currently Lv.{1}
 t	{0}に追加　{1}	Add to {0}  {1}
 t	{0}の個体値　現在 {1}	{0} IV  Currently {1}
 t	{0}の個体値を{1}　現在 {2}	{1} {0} IV  Currently {2}
-t	{0}を追加　候補を{1}	Add {0}  Candidates: {1}
+t	{0}の追加候補を開く	Show available {0}
 t	{0}属性{1}	{0} element{1}
-x	　	
 x	けが	Injury
 x	このプレイヤーには利用できる保管先がありません	No storage available for this player
 x	この個体の生成には設定で Extended mode を有効にしてください	Enable Extended mode in settings to create this Pal
@@ -670,8 +669,8 @@ t	テンプレート　{0}	Template  {0}
 x	テンプレートから生成	Create from template
 x	テンプレートの種族と育成条件を照合しています…	Checking the template's species and training conditions…
 x	パル	Pal
-x	パル商人	Pal merchant
-x	ボス・特殊	Alpha / special
+x	パル商人	Pal Merchant
+x	アルファ・特殊	Alpha Pal / special
 t	レベル　現在 Lv.{0}	Level  Currently Lv.{0}
 x	レベルを 1 にする	Set level to 1
 x	レベルを 1 上げる	Raise level by 1
@@ -688,7 +687,7 @@ x	個体を生成し、所有者・所属・保管枠と新規IDを照合して�
 x	個体値・性別・パッシブ・技をゲームと同じく抽選し、状態は健康で生成する	Rolls IVs, gender, passives and skills like the game does; created in good health
 x	個体値・性別・状態・パッシブ・技を指定して生成する	Create with chosen IVs, gender, condition, passives and skills
 x	初期値と進行記録	Initial values and progress record
-x	前のページ	Previous page
+x	前のページ	Previous Box
 t	取扱品　{0} 件　/　{1}	Items sold  {0} results  /  {1}
 x	名前・ID・騎乗装備・牧場の品	Name  ·  ID  ·  mount gear  ·  ranch items
 x	商人名・取扱品・販売パル・通貨で検索	Search by merchant name, items, Pals sold or currency
@@ -706,7 +705,7 @@ x	攻撃	Attack
 x	本体の生成可能な個体を照合できません	Cannot verify the game's creatable Pals
 x	本体の種族・商人と生成条件を照合しています…	Checking the game's species, merchants and creation conditions…
 t	検査して{0}	Check and {0}
-x	次のページ	Next page
+x	次のページ	Next Box
 x	生成する個体を選択してください	Select the Pals to create
 x	生成候補にこの種族がありません	This species is not among the creation candidates
 x	生成先	Destination
@@ -719,7 +718,7 @@ t	販売候補　{0} 種　/　Lv.{1}〜{2}	Sale candidates  {0} species  /  Lv.
 x	販売候補と在庫	Sale candidates and stock
 x	通常の個体生成に戻る	Back to normal Pal creation
 x	道具商人	Tool Merchant
-x	金貨	Gold coins
+x	金貨	Gold Coin
 x	閉じる	Close
 x	開く	Open
 x	開始位置が空いていません	The start position is not free
@@ -778,12 +777,12 @@ t	{0}への変化	Transforms into {0}
 t	{0}（{1}）	{0} ({1})
 t	{0}（{1}）　{2}	{0} ({1})  {2}
 t	{0}（使うと作れるようになります）	{0} (can be crafted after use)
-x	{}のときの攻撃	Attack when {}
-x	{}のダメージ	{} damage
-x	{}の付与	{} infliction
-x	{}の相手の捕獲力	Capture rate on {} targets
-x	{}の相手へのダメージ	Damage to {} targets
-x	{}の耐性	{} resistance
+t	{0}のときの攻撃	Attack when {0}
+t	{0}のダメージ	{0} damage
+t	{0}の付与	{0} infliction
+t	{0}の相手の捕獲力	Capture rate on {0} targets
+t	{0}の相手へのダメージ	Damage to {0} targets
+t	{0}の耐性	{0} resistance
 t	　Lv.{0} 以上	Lv.{0} or higher
 t	　{0} {1}	{0} {1}
 x	　夜のみ	Night only
@@ -791,7 +790,7 @@ x	　昼のみ	Day only
 x	、	,
 x	「{LockItemName}」が必要	Requires "{LockItemName}"
 x	いつでも	Always
-t	この形態はタマゴから生まれません。タマゴから生まれるのはボス個体（{0}）だけです	This form does not hatch from eggs. Only the Alpha ({0}) does
+t	この形態はタマゴから生まれません。タマゴから生まれるのはアルファパル（{0}）だけです	This form does not hatch from eggs. Only the Alpha ({0}) does
 x	すべての状態異常の耐性	Resistance to all status ailments
 x	そばで一緒に戦う	Fights alongside you
 x	のけぞり無効	Immune to flinching
@@ -801,9 +800,9 @@ t	ほか {0} 件	{0} more
 t	ほか {0} 組。配合シミュレーターで親を指定して確認できます。	{0} more pairs. Specify the parents in the breeding simulator to check.
 x	アイテム	Item
 x	アイテムの重さ軽減	Item weight reduction
-x	アクセサリーに付く	Applies to accessories
-x	アクティブスキル	Active skill
-x	インゴット	Ingot
+x	アクセサリーに付く	Applies to Accessory
+x	アクティブスキル	Active Skills
+x	インゴット	Ingots
 x	オスの確率	Male chance
 x	クールタイム	Cooldown
 x	ゲームの仕組み	Game mechanics
@@ -826,32 +825,32 @@ x	タマゴからの入手	From eggs
 x	タマゴの追加入手	Extra egg drops
 x	ダッシュ中	While dashing
 x	ダンスごとの強化	Per-dance bonus
-x	テクノロジーポイント	Technology points
+x	テクノロジーポイント	Technology Points
 x	ドロップ	Drops
 t	ドロップ{0}{1}{2}	Drops {0}{1}{2}
 t	ドロップ　{0}・{1}	Drops  {0}, {1}
 x	ドロップ数	Drop count
 x	ノックバック無効	Knockback immunity
-x	パッシブスキル	Passive skill
+x	パッシブスキル	Passive Skills
 x	パルに付く	Applies to Pals
 x	パルのスタミナ	Pal stamina
 x	パルのデータを解析できませんでした	Could not parse the Pal data
 x	パルの経験値	Pal EXP
 x	パルの装備	Pal equipment
 x	パルへのダメージ	Damage to Pals
-x	パートナースキル	Partner skill
+x	パートナースキル	Partner Skill
 x	パートナースキルのクールタイム短縮	Partner skill cooldown reduction
 x	パートナースキルのダメージ	Partner skill damage
 x	パートナースキル中の攻撃・防御	Attack and defense during partner skill
 x	プレイヤー	Player
-x	ボス・派生個体	Alpha / variant Pals
-x	ボス個体	Alpha
+x	アルファ・派生個体	Alpha Pal / variant Pals
+x	アルファパル	Alpha Pal
 x	モンスター	Monster
 x	ラッキー個体の追加技（出現時に 1 つ）	Lucky Pal bonus skill (1 on spawn)
 x	ランク	Rank
 t	ランク {0}	Rank {0}
 x	リロード速度	Reload speed
-x	レアパルに付く	Applies to rare Pals
+x	レアパルに付く	Applies to Lucky Pals
 x	レア度	Rarity
 x	レベルで覚えるスキル	Skills learned by level
 x	不可	Not allowed
@@ -863,9 +862,9 @@ x	付与効果	Granted effects
 x	伐採	Lumbering
 x	低重力	Low gravity
 x	作業	Work
-x	作業速度	Work speed
-x	作業適性	Work suitability
-x	作業量	Work amount
+x	作業速度	Work Speed
+x	作業適性	Work Suitability
+x	作業量	Workload
 t	作業量 {0}	Work amount {0}
 t	作業量 {0} ごとに 1 回	Once per {0} work amount
 x	作業（必要な作業適性）	Work (required work suitability)
@@ -885,7 +884,7 @@ x	分類	Category
 x	前提の研究	Prerequisite research
 x	効果	Effect
 t	収穫 {0} 個　生育 {1} 秒	Harvest {0}  Growth {1} s
-x	古代テクノロジーポイント	Ancient technology points
+x	古代テクノロジーポイント	Ancient Technology Points
 x	召喚武器	Summoning weapon
 x	名前	Name
 x	名称	Name
@@ -908,8 +907,8 @@ x	夜の釣り場の見つけやすさ	Ease of finding night fishing spots
 x	夜型	Nocturnal
 x	夜行性	Nocturnal
 x	威力	Power
-x	孵化でボス個体になる	Hatches as an Alpha Pal
-x	孵化速度	Hatch speed
+x	孵化でアルファパルになる	Hatches as an Alpha Pal
+x	孵化速度	Incubation Speed
 x	寒さ無効	Cold immunity
 x	寒さ耐性	Cold resistance
 x	射撃武器に付く	Applies to ranged weapons
@@ -921,7 +920,7 @@ x	店の売値	Shop sell price
 x	店の買値	Shop buy price
 x	建築	Construction
 x	建築作業量	Construction work amount
-x	建築物・設備	Buildings / structures
+x	建築物・設備	Structures / structures
 x	弱点に当てたときのダメージ	Damage on weak-point hits
 x	弱点部位へのダメージ	Weak-point damage
 x	弾	Ammo
@@ -941,12 +940,12 @@ x	手持ちの種族がすべて違うとき	When all party species are differen
 x	手術の費用	Surgery cost
 x	手配書の証の入手数	Bounty tokens obtained
 x	技のクールタイム短縮	Skill cooldown reduction
-x	技の実	Skill Fruit
+x	技の実	Skill Fruits
 x	抽選の重み	Draw weight
 x	拠点で効果あり	Works at bases
 x	拠点内の上限	Limit per base
 x	捕獲不可	Cannot be captured
-x	捕獲力	Capture rate
+x	捕獲力	Capture Power
 x	捕獲時のパッシブ継承	Passive inheritance on capture
 x	捕獲率補正	Capture rate modifier
 x	捕食者	Predator
@@ -958,14 +957,14 @@ x	攻撃速度	Attack speed
 x	敵に見つかりやすさ	Ease of being spotted by enemies
 x	敵を倒したときのお金	Money from defeating enemies
 x	敵を倒すごとの強化	Bonus per enemy defeated
-x	料理	Dish
+x	料理	Cooking
 t	昼 {0} 地点・夜 {1} 地点	Day: {0} spots / Night: {1} spots
 t	昼だけ {0} 地点	Day only: {0} spots
 t	昼と夜で同じ {0} 地点	Same day and night: {0} spots
 x	暑さ無効	Heat immunity
 x	暑さ耐性	Heat resistance
 x	最初から解放	Unlocked from the start
-x	最大HP	Max HP
+x	最大HP	Max Health
 x	最大スタック	Max stack
 x	最大満腹度	Max hunger
 x	最後の 1 発のダメージ	Damage of the last shot
@@ -977,7 +976,7 @@ x	植え付け	Planting
 t	植え付け {0}　収穫 {1} 個　生育 {2} 秒	Planting {0}  Harvest {1}  Growth {2} s
 x	檻・釣り	Cages and fishing
 t	檻（{0}）	Cage ({0})
-x	武器	Weapons
+x	武器	Weapon
 x	歩行／走行速度	Walk / run speed
 t	毎秒 {0}	{0} per second
 x	毒の付与	Poison infliction
@@ -1009,7 +1008,7 @@ x	矢の爆発	Arrow explosion
 x	研究	Research
 x	研究の素材	Research materials
 x	研究速度	Research speed
-x	移動速度	Movement speed
+x	移動速度	Movement Speed
 t	種まき {0}　水やり {1}　収穫 {2}	Sowing {0}  Watering {1}  Harvest {2}
 x	種別	Type
 x	空	Empty
@@ -1047,7 +1046,7 @@ x	解放するテクノロジー	Technologies unlocked
 x	解放テクノロジー	Unlocked technologies
 x	解放内容と素材	Unlocks and materials
 x	解放内容と素材（1 個ずつ）	Unlocks and materials (1 each)
-x	解放条件	Unlock conditions
+x	解放条件	Unlock condition
 x	説明	Description
 x	超ボス討伐	Defeat a super boss
 x	近接攻撃	Melee attack
@@ -1076,13 +1075,13 @@ x	釣りの獲得数	Fishing catch count
 x	釣りの追加アイテム	Extra fishing items
 x	釣りの開始時の進行度	Starting fishing progress
 x	釣り場	Fishing spot
-x	鉱石	Ore
+x	鉱石	Ores
 x	防具	Armor
 x	防具に付く	Applies to armor
 x	防御力	Defense
 x	陸のライド速度	Land ride speed
 x	集中力回復	Focus recovery
-x	食事量	Food intake
+x	食事量	Food
 x	食用	Edible
 x	騎乗できる	Rideable
 x	騎乗中	While riding
@@ -1103,15 +1102,15 @@ x	（自身とプレイヤー）	(Self and player)
 x	［キー］	[Key]
 t	{0} からは {1} は生まれません。親を外すと、{2} が生まれる組み合わせをすべて表示します。	{0} cannot give {1}. Remove the parent to see every pair that gives {2}.
 t	{0} が生まれる親の組み合わせ　{1} 組	Parent pairs that make {0}  {1} pairs
-t	{0} と {1} が突然変異したとき　{2} 種	When {0} and {1} mutate  {2} kinds
+t	{0} と {1} の子が突然変異したとき　{2} 種	If the offspring of {0} and {1} mutates · Species — {2}
 t	{0} と組み合わせて {1} が生まれる相手　{2} 種	Partners that make {1} with {0}  {2} species
-t	{0} と組み合わせて、突然変異で {1}（ボス個体）が生まれる相手　{2} 種	Partners for {0} whose mutation gives {1} (Alpha)  {2}
+t	{0} と配合して子が突然変異すると {1}（アルファパル）が生まれる相手　{2} 種	Partners for {0} that can produce {1} (Alpha Pal) through mutation of the offspring · Species — {2}
 t	{0} は {1} 倍	{0} ×{1}
-t	{0} は突然変異では生まれません。ボス個体と、配合ランクの対象外のパル（伝説・塔ボス・襲撃など）は対象外です。	{0} is never born from a mutation. Alpha forms and Pals outside rank breeding (legendary, tower bosses, raids and the like) are left out.
+t	{0} は突然変異では生まれません。アルファパルと、配合ランクの対象外のパル（伝説・塔ボス・襲撃など）は対象外です。	{0} is never born from a mutation. Alpha forms and Pals outside rank breeding (legendary, tower bosses, raids and the like) are left out.
 t	{0}　変異したとき {1}%　タマゴ 1 個あたり {2}%	{0}  If mutated {1}%  Per egg {2}%
-t	{0}では、突然変異で生まれる子の配合ランクが {1} 以下のとき、{2}% で特別な突然変異になります。すべてのパルから抽選したパルのボス個体が、個体値 100・濃縮 ★{3} で生まれます{4}。	In the {0}, when the child produced by a mutation has a breeding rank of {1} or less, there is a {2}% chance of a special mutation: the Alpha form of a Pal drawn from all Pals is born with IVs of 100 and condensation ★{3}{4}.
+t	{0}では、突然変異で生まれる子の配合ランクが {1} 以下のとき、{2}% で特別な突然変異になります。全種族から抽選したアルファパルが、個体値 100・濃縮 ★{3} で生まれます{4}。	In the {0}, when the child produced by a mutation has a breeding rank of {1} or less, there is a {2}% chance of a special mutation: the Alpha form of a Pal drawn from all Pals is born with IVs of 100 and condensation ★{3}{4}.
 t	{0}と{1}を親にする	Use {0} and {1} as parents
-t	{0}（ボス個体）	{0} (Alpha)
+t	{0}（アルファパル）	{0} (Alpha)
 x	　両方所持	Both owned
 x	　片方所持	One owned
 x	この子が生まれる組み合わせはありません。	No pair gives this child.
@@ -1133,7 +1132,7 @@ x	並び順	Sort order
 x	伝説・襲撃ボスを除く	Exclude legendary and raid bosses
 t	先頭の {0} 組を表示しています（全 {1} 組）。親の条件で絞り込めます。	Showing the first {0} pairs (of {1}). Narrow them with the parent conditions.
 t	受け継ぐ個体値 +{0}〜{1}	Inherited IVs +{0}–{1}
-x	古代文明の配合器	Ancient Civilization Breeder
+x	古代文明の配合器	Ancient Hatchery
 x	名前順	By name
 t	変異したとき {0}%　タマゴ 1 個あたり {1}%　約 {2} 個に 1 体	If mutated {0}%  Per egg {1}%  About 1 in {2}
 x	大きい数字は、突然変異が起きたときにそのパルになる割合です。ゲームと同じく、両親の配合ランクから決まる値の範囲で抽選し、配合ランクが最も近いパルのボス個体が生まれます。	The large number is the share of mutations that give that Pal. As in the game, a value is drawn from a range set by the parents' breeding ranks, and the Alpha of the Pal with the nearest breeding rank hatches.
@@ -1148,11 +1147,11 @@ t	特別な突然変異（ランダムなパルのボス個体）　変異した
 x	確率順	By chance
 x	突然変異	Mutation
 t	突然変異 +{0}%	Mutation +{0}%
-t	突然変異で {0}（ボス個体）が生まれる親の組み合わせ　{1} 組	Parent pairs whose mutation gives {0} (Alpha)  {1}
+t	子が突然変異すると {0}（アルファパル）が生まれる親の組み合わせ　{1} 組	Parent pairs that can produce {0} (Alpha Pal) through mutation of the offspring — {1}
 x	突然変異でだけ付くパッシブ（どれか 1 つ）	Passives only a mutation gives (one of them)
-t	突然変異でない通常の配合でも、{0}% で子がボス個体になります。	Ordinary breeding without a mutation also gives an Alpha child {0}% of the time.
+t	突然変異でない通常の配合でも、{0}% で子がアルファパルになります。	Ordinary breeding without a mutation also gives an Alpha child {0}% of the time.
 t	突然変異では親より強いパルだけが生まれるため、{0} はどの親からも突然変異では生まれません。	A mutation only produces Pals stronger than the parents, so {0} cannot be produced by mutation from any pair of parents.
-t	突然変異で生まれたパルは、親より配合ランクの高いパルのボス個体で、個体値（HP・攻撃・防御）が {0}〜100、濃縮 ★{1} で生まれます。	A mutated Pal is the Alpha of a Pal stronger than its parents in breeding rank, born with IVs (HP, Attack, Defense) of {0}–100 and condensation ★{1}.
+t	突然変異で生まれる子は、親より配合ランクの高い種族のアルファパルです。個体値（HP・攻撃・防御）が {0}〜100、濃縮 ★{1} で生まれます。	A mutated Pal is the Alpha of a Pal stronger than its parents in breeding rank, born with IVs (HP, Attack, Defense) of {0}–100 and condensation ★{1}.
 x	突然変異で生まれるパル	Pals a mutation gives
 x	組み合わせを選ぶと、親 1 と親 2 に入れて性別の条件を表示します。	Choose a pair to place it in parent 1 and parent 2 and show the gender condition.
 x	親の条件	Parent conditions
@@ -1179,12 +1178,12 @@ x	この武器には属性がないため、相手との相性は計算に入れ
 x	この武器の 1 秒あたりは、ゲームのデータから連射の間隔を求められないため、参考値を使っています。	This weapon's fire interval cannot be derived from the game's data, so its per-second figure uses a reference value.
 x	この武器は連射の目安がないため、1 秒あたりは表示しません。	This weapon has no fire-rate estimate, so no per-second figure is shown.
 x	すべての武器	All weapons
-x	ガトリングガン	Gatling guns
-x	クロスボウ	Crossbows
+x	ガトリングガン	Gatling Gun
+x	クロスボウ	Crossbow
 x	ゲームの戦闘設定を読めなかったため、属性一致などの倍率を 1 として計算しています。	The game's combat settings could not be read, so multipliers such as the same-element bonus count as 1.
 x	ゲーム本体の数値から求めた火力指数です。選択肢どうしを比べるための値で、実際のダメージは相手の防御やレベルでも変わります。	A damage index from the game's own numbers. It is for comparing choices; actual damage also depends on the target's defense and level.
 x	ショットガン	Shotguns
-x	ハンドガン	Handguns
+x	ハンドガン	Handgun
 x	パルのデータを読めませんでした。	Could not read the Pal data.
 x	パルの技	Pal skills
 x	パルソウル強化	Pal Soul enhancement
@@ -1267,7 +1266,7 @@ x	アサルトライフル系のリロード	Assault rifle reload
 x	アニメーション	Animation
 x	ガトリング系のリロード	Gatling reload
 x	ケーキの効果	Cake effects
-x	ゲーム設定	Game settings
+x	ゲーム設定	Game Settings
 x	ゲーム設定の既定値	Game setting default
 x	スキルの実農園	Skill Fruit Ranch
 x	ステータス・図鑑・安全ゲート	Status, Paldeck, safety gate
@@ -1333,7 +1332,7 @@ x	突然変異の個体値と濃縮	Mutation IVs and condensation
 x	突然変異の個体値の下限	Minimum IVs from mutation
 x	突然変異の基本確率	Base mutation chance
 x	突然変異の子になれるパル	Pals a mutation can give
-x	突然変異の子はボス個体	A mutated child is an Alpha
+x	突然変異の子はアルファパル	A mutated child is an Alpha
 x	突然変異の抽選	Mutation draw
 x	突然変異の抽選の幅の係数	Mutation draw width coefficient
 x	突然変異の濃縮	Mutation condensation
@@ -1347,24 +1346,24 @@ x	経験値不足の補正	EXP shortfall correction
 x	能力の振り分けの上限	Stat allocation cap
 x	自分の属性の技の倍率	Same-element skill bonus
 x	覚醒の倍率	Awakening multiplier
-x	読込時の整え	Load-time cleanup
+x	読み込み時の整え	Load-time cleanup
 x	近接武器の 1 振り	One melee swing
 x	連れ歩きのレベル差の上限	Companion level gap cap
 x	連れ歩きのレベル補正	Companion level adjustment
-x	配合の子がボス個体になる	A bred child becomes an Alpha
-x	配合の子がボス個体になる確率	Chance a bred child is an Alpha
+x	配合の子がアルファパルになる	A bred child becomes an Alpha
+x	配合の子がアルファパルになる確率	Chance a bred child is an Alpha
 x	配合シミュレーター・安全ゲート	Breeding simulator, safety gate
 x	野生のパッシブの個数	Wild passive count
 x	釣り場に出るパル	Pals at fishing spots
 x	防御のレベル係数	Defense level factor
 x	防御の定数	Defense constant
-x	古代文明の配合器の特別な突然変異	Special mutation in the Ancient Civilization Breeder
+x	古代文明の配合器の特別な突然変異	Special mutation in the Ancient Hatchery
 x	配合	Breeding
-x	配合でボス個体になる	Becomes an Alpha from breeding
+x	配合でアルファパルになる	Becomes an Alpha from breeding
 x	がらくた	Junk
 x	サルベージ	Salvage
 x	ダンジョンの報酬	Dungeon rewards
-x	宝の地図	Treasure map
+x	宝の地図	Treasure Map
 x	宝箱	Chest
 x	屋久島	Yakushima
 x	敵の拠点の宝箱	Chest in an enemy base
@@ -1375,7 +1374,7 @@ x	水で開く宝箱	Chest opened with water
 x	油田	Oil field
 x	火山	Volcano
 x	炎で開く宝箱	Chest opened with fire
-x	牧場	Ranch
+x	牧場	Farming
 x	生け簀	Fish pond
 x	砂漠	Desert
 x	空島	Sky island
@@ -1415,7 +1414,7 @@ t	SAN が {0} 以下で起きることがある	May occur when SAN is {0} or low
 t	{0} Lv.{1}・制限時間 {2} 分{3}	{0} Lv.{1}, time limit {2} min{3}
 t	{0} pt から	From {0} pt
 t	{0} {1} 個（合計 {2} 個）・やり直しは {3} 金貨	{0} ×{1} ({2} in total), redo costs {3} gold
-t	{0} でボス個体になる	Becomes an Alpha Pal with {0}
+t	{0} でアルファパルになる	Becomes an Alpha Pal with {0}
 t	{0} でレベル 1・個体値 0 になり、悪いパッシブが 4 つになるまで付きます	With {0}, the Pal becomes Lv.1 with 0 IVs and gains bad passives until it has 4
 t	{0} の報酬	{0} rewards
 t	{0} の確率	{0} chance
@@ -1489,7 +1488,7 @@ x	タマゴの種類	Egg type
 x	ダンジョン	Dungeon
 x	ダンジョンについて	About dungeons
 x	ツタ	Vine
-x	ノーマル	Normal
+x	ノーマル	Normal Work
 x	ハード	Hard
 x	ハードコア	Hardcore
 x	パッシブの数	Number of passives
@@ -1497,7 +1496,7 @@ x	パルのドロップ	Pal drops
 x	パルの勧誘	Pal recruitment
 x	パルの強化	Pal upgrades
 t	パルボックスで {0}% の確率で治る	{0}% chance of being cured in a Palbox
-x	ブラウン博士の手術	Dr. Brown's surgery
+x	ブラウン博士の手術	Dr. Brawn's surgery
 t	プレイヤーに勝つと +{0}、NPC に勝つと +{1}	+{0} for beating a player, +{1} for beating an NPC
 x	プレイヤー・世界の「拠点・ギルド」で変えられる	Can be changed under "Base / Guild" in the player and world settings
 x	ボス戦	Boss battle
@@ -1510,7 +1509,7 @@ x	ランダムに足す数	Random amount added
 t	レア度 {0}	Rarity {0}
 t	レア度 {0} 以上	Rarity {0} or higher
 t	レア度 {0}〜{1}	Rarity {0}–{1}
-x	レジェンド	Legendary
+x	レジェンド	Legend
 t	レベル差 {0}{1}	Level difference {0}{1}
 x	ワールド設定の孵化時間（時間） × 3600 ÷ レア度で決まる割る数	World-setting hatch time (hours) × 3600 ÷ divisor determined by rarity
 t	・{0}がある拠点だけ	· Only at bases with {0}
@@ -1550,7 +1549,7 @@ x	効きにくい相手	Not effective against
 x	勝ち	Win
 x	勧誘のパルはラッキー個体になりません	Recruited Pals never become Lucky Pals
 x	勧誘の決まり	Recruitment rules
-x	博愛主義者は	Philanthropists
+x	博愛主義者は	Philanthropist
 x	原油の採取	Crude oil extraction
 x	収穫の数	Harvest count
 x	受け継いだ技、続けて Lv.1 で覚える技（3 つまで）	Inherited skills, then skills learned at Lv.1 (up to 3)
@@ -1600,8 +1599,8 @@ x	成功 50%	Success 50%
 x	成功する確率の目安	Rough chance of success
 x	戦わずに作業を続ける	Keep working without fighting
 x	手術	Surgery
-x	手術台でつけられるパッシブ	Passives available at the surgery table
-x	手術台の費用・博士の手術の確率	Surgery table cost and Dr. Brown's surgery chances
+x	手術台でつけられるパッシブ	Passives available at the Pal Surgery Table
+x	手術台の費用・博士の手術の確率	Pal Surgery Table cost and Dr. Brawn's surgery chances
 x	抽選の仕組み	How the draw works
 x	抽選の仕組みと確率の出し方	How the draw works and how chances are calculated
 x	拠点の作業パルのレベルの中央値	Median level of base work Pals
@@ -1610,9 +1609,9 @@ x	拠点の襲撃	Base raids
 x	拠点パルの攻撃	Base Pal attack
 x	拠点パルの防御	Base Pal defense
 x	拠点ミッション	Base missions
-x	拠点レベル	Base level
+x	拠点レベル	Base Level
 x	拠点レベルに合う表から、重みでパルを選びます。レベルは表の範囲から同じ確率です	A Pal is picked by weight from the table matching the base level. The level is drawn with equal chance from the table's range.
-x	拠点内に作業パルを出す。	Send out work Pals inside the base.
+x	拠点内に作業パルを出す。	Deploy a work Pal to the base.
 x	拾った手記の本文	Text of picked-up notes
 x	挑戦の条件	Challenge conditions
 x	捕獲の確率	Capture chance
@@ -1630,7 +1629,7 @@ x	時間は 1/4	Time is 1/4
 x	時間・おすすめの強さ・必要な属性・報酬	Time, recommended strength, required element, rewards
 x	暖かめを好むタマゴ（+1）	Egg that prefers warmth (+1)
 x	暖かめ（+1）	Warm (+1)
-x	暗闇	Darkness
+x	暗闇	Blind
 x	最大 +60%	Up to +60%
 x	最小〜最大の間で、どれも同じ確率	Equal chance for any value between the minimum and maximum
 x	最後までの素材	Materials to the end
@@ -1709,7 +1708,7 @@ x	（そのアイテムの重み ÷ 枠の重みの合計）	(that item's weight
 x	（ハード）	(Hard)
 x	（フィールドのボス）	(Field boss)
 x	＋	+
-t	Palworld v{0} の本体データ {1} 表を表示しています（読み取り専用）	Showing the {1} table from Palworld v{0} game data (read-only)
+t	Palworld v{0} のデータ表を {1} 件表示しています（読み取り専用）	Palworld v{0} · Game data tables shown (read-only) — {1}
 t	v{0} の値：{1}　{2}	Value in v{0}: {1}  {2}
 t	v{0}：{1}　この版：{2}　{3}	v{0}: {1}  This version: {2}  {3}
 t	{0} と組み合わせて生まれる子　{1} 種	Offspring from pairing with {0}  {1} species
@@ -1748,11 +1747,11 @@ x	スキルの継承ルート	Skill inheritance route
 x	スキルを持つ親	Parents with the skill
 t	パッシブ {0}・技 {1}	Passives {0}, skills {1}
 x	パッシブは最大 4 つまでです。	A Pal can have at most 4 passives.
-t	ルートが複数ある場合は、それぞれで生まれた{0}どうしを配合して重ねます。継承はタマゴごとの抽選のため、各段階で目的のスキルを持つ子が生まれるまで孵化してください。手術台・技の実で付けられるものは最後に付けると手順が減ります。	When there are multiple routes, breed the {0} produced by each together to stack them. Inheritance is drawn per egg, so keep hatching at each stage until a child with the target skill is born. Anything that can be added by the surgery table or Skill Fruit is best added last to reduce the steps.
+t	ルートが複数ある場合は、それぞれで生まれた{0}どうしを配合して重ねます。継承はタマゴごとの抽選のため、各段階で目的のスキルを持つ子が生まれるまで孵化してください。手術台・技の実で付けられるものは最後に付けると手順が減ります。	When there are multiple routes, breed the {0} produced by each together to stack them. Inheritance is drawn per egg, so keep hatching at each stage until a child with the target skill is born. Anything that can be added by the Pal Surgery Table or Skill Fruit is best added last to reduce the steps.
 x	レイド・特殊なボスなど	Raids, special bosses, etc.
 x	一覧で表示	Show as list
 x	中央の一覧から親を 2 体選ぶと、生まれる子と性別の条件を表示します。1 体だけ選ぶと、その親から生まれる子をすべて表示します。	Choose 2 parents from the center list to see the resulting offspring and gender conditions. Choose only 1 to see all offspring from that parent.
-x	使う値	Values used
+x	使っている値	Values used
 x	先に「設定」でゲーム本体のフォルダを指定してください	First set the game folder in "Settings"
 x	全データ表	All data tables
 x	全項目を表示	Show all entries
@@ -1815,7 +1814,7 @@ x	配合シミュレーター	Breeding simulator
 x	配合ルート	Breeding route
 t	配合表 {0} 組	Breeding table: {0} pairs
 x	野生で捕獲できます	Can be captured in the wild
-x	野生で捕獲（希少個体）	Captured in the wild (rare Pal)
+x	野生で捕獲（希少個体）	Captured in the wild (Lucky Pal)
 x	項目がありません	No entries
 t	ピン {0} を削除予定に追加	Add pin {0} to pending deletions
 x	ピンの削除を予約しました	Pin deletion scheduled
@@ -1875,7 +1874,7 @@ x	Shift＋クリックで基準設備の移設先を指定してください	Shi
 t	{0}\nX {1}　Y {2}　接地Z {3} で新設を予定に加えますか？\n\n向きと収納分類を維持し、看板は空欄になります。素材消費や建築実績の加算は行いません。見本は移動しません。	{0}\nAdd a new structure at X {1}  Y {2}  ground Z {3} to the pending changes?\n\nOrientation and storage category are kept, and the sign is left blank. Materials are not consumed and building achievements are not counted. The sample does not move.
 t	{0} を解体予定に追加しますか？\n\n{1}	Add {0} to pending demolitions?\n\n{1}
 t	{0} 台	{0} structures
-t	{0} 台の種類と読込時の相対位置を保存しました	Saved the types and relative positions of {0} structures at load time
+t	{0} 台の種類と読み込み時の相対位置を保存しました	Saved the types and relative positions of {0} structures at load time
 t	{0} 台の配置図を取り込みました。変更予定で確認し、検査して反映してください	Imported the layout of {0} structures. Review it in pending changes, then check and apply
 t	{0} 台を移設予定に追加しました。反映時に空きと接続を検査します	Added {0} structures to pending relocations. Space and connections are checked when applied
 x	同じ階から 2 台以上を選択してください	Select 2 or more structures from the same floor
@@ -1904,11 +1903,11 @@ x	解体を変更予定に追加しました。検査して反映してくださ
 x	設備 #{no} に移設・交換の変更予定があります	Structure #{no} has pending relocation or replacement changes
 x	設備の新設	Build structure
 x	設備の解体	Demolish structure
-x	読込時の階層図をSVGで保存	Save the floor diagram at load time as SVG
-x	読込時の階層図を保存しました	Saved the floor diagram at load time
+x	読み込み時の階層図をSVGで保存	Save the floor diagram at load time as SVG
+x	読み込み時の階層図を保存しました	Saved the floor diagram at load time
 x	選択した設備を解体	Demolish selected structures
 x	選択設備の相対配置をJSONで保存	Save relative layout of selected structures as JSON
-x	配置図を読込　同じ種類と台数を選び、Shift＋クリックで移設先を指定	Load layout  Choose the same types and count, then Shift+click to specify the destination
+x	配置図を読み込み　同じ種類と台数を選び、Shift＋クリックで移設先を指定	Load layout  Choose the same types and count, then Shift+click to specify the destination
 x	階層図	Floor diagram
 x	階層図を取得できません	Cannot get the floor diagram
 t	Lv.{0} が必要・継承不可	Requires Lv.{0}; cannot be inherited
@@ -1917,14 +1916,14 @@ x	この ID は本体の有効な候補にありません	This ID is not among t
 x	この個体は読み取り専用です	This Pal is read-only
 x	スキルの枠数を超えています	Exceeds the number of skill slots
 x	パルの基礎データを読み取れません	Cannot read the Pal base data
-x	ミッションのタマゴから孵化したゼロヴァースの固定パッシブ	Fixed passive of the Zeroverse hatched from the mission egg
+x	ミッションのタマゴから孵化したゼロヴァースの固定パッシブ	Fixed passive of the Astralym hatched from the mission egg
 x	ラッキー個体として出現したときにだけ付く技です。ラッキー個体ではないため付きません	This skill is only given when the Pal appears as a Lucky Pal. This Pal is not a Lucky Pal, so it does not get it
 x	レベルと経験値が一致しません	Level and experience do not match
 x	レベルの範囲は 1〜80 です	Level must be between 1 and 80
 x	レベルの経験値がありません	No experience value for the level
-t	上書き保存に失敗しました。保存前のバックアップ　{0}	Failed to overwrite the save. Backup from before saving  {0}
+t	上書き保存に失敗しました。保存前のバックアップ　{0}	Overwrite failed. Backup made before saving — {0}
 x	人間の初期技です。この種の習得表に該当せず、継承もできません	This is a human's starting skill. It is not in this species' learn table and cannot be inherited
-x	仲間用とは異なるゼロヴァースです。編集には Extended mode が必要です	This is a different Zeroverse from the companion one. Editing requires Extended mode
+x	仲間用とは異なるゼロヴァースです。編集には Extended mode が必要です	This is a different Astralym from the companion one. Editing requires Extended mode
 x	個体の形態　孵化した仲間用（BOSS_WorldTreeDragon_otomo）と異なる ID です。入手経路が不明なため、編集は Extended mode 限定です	Pal form  Differs from the hatched companion ID (BOSS_WorldTreeDragon_otomo). The acquisition route is unknown, so editing is limited to Extended mode
 x	個体値の範囲は 0〜100 です	IVs must be between 0 and 100
 x	出力先が不正です	Invalid output destination
@@ -1937,8 +1936,8 @@ x	固定個体と配合限定の組み合わせは未確認です	The combinatio
 x	固定個体のみ	Fixed Pals only
 x	変更がありません	No changes
 x	対象種の習得表にない継承不可技	Non-inheritable skill not in the target species' learn table
-x	希少個体の種族固定パッシブ	Species fixed passive of a rare Pal
-x	手術台	Surgery table
+x	希少個体の種族固定パッシブ	Species fixed passive of a Lucky Pal
+x	手術台	Pal Surgery Table
 x	技の実 · 世界樹の塔のクリア報酬	Skill Fruit · World Tree tower clear reward
 x	技の実 · 同じ属性の実を植えたスキルの実農園	Skill fruit · Skill Fruit Ranch planted with fruit of the same element
 x	技の表を読めません	Could not read the skill tables
@@ -1959,11 +1958,11 @@ x	自動バックアップを作成できないため、上書き保存を中止
 x	自動バックアップを作成できないため、別名保存を中止しました	Saving as a new file was canceled because an automatic backup could not be created
 t	親A  {0} ／ 親B  {1}	Parent A  {0} / Parent B  {1}
 x	親から到達できる経路が未確認	Route reachable from the parents is unconfirmed
-x	通常取得不可　孵化した仲間用ゼロヴァース専用です。抽選・手術台・配合からは取得できません	Not normally obtainable  Exclusive to the hatched companion Zeroverse. Cannot be obtained from draws, the surgery table or breeding
+x	通常取得不可　孵化した仲間用ゼロヴァース専用です。抽選・手術台・配合からは取得できません	Not normally obtainable  Exclusive to the hatched companion Astralym. Cannot be obtained from draws, the Pal Surgery Table or breeding
 x	通常抽選	Normal draw
 t	配合 · {0}	Breeding · {0}
 t	配合限定の技が {0} 個あります。親から継承できるのは最大 {1} 個です	{0} skills are breeding-only. At most {1} can be inherited from the parents
-x	野生の希少個体	Wild rare Pal
+x	野生の希少個体	Wild Lucky Pal
 x	タマゴから孵化	Hatched from an egg
 x	パル商人から購入	Bought from a Pal merchant
 x	フィールドボスを捕獲	Caught as a field boss
@@ -1982,9 +1981,9 @@ x	ランダムに変更できる項目を選択してください	Choose items t
 x	個体が見つかりません	Pal not found
 x	複製元の個体値・レベル・スキル数を確認してください	Check the source Pal's IVs, level and skill count
 t	複製数は 1〜{0} 体の範囲で指定してください	Specify the number of duplicates from 1 to {0}
-t	{0}　元の適性または対応する専門書がありません	{0}  The original suitability or the matching specialty book is missing
+t	{0}　元の適性または対応する専門書がありません	{0}  The original suitability or the matching work suitability book is missing
 t	{0}　基礎値と濃縮を含む上限は Lv.10 です	{0}  The maximum including base value and condensation is Lv.10
-x	{}　専門書が無効、または合計が Lv.10 を超えています	{}  The specialty book is invalid, or the total exceeds Lv.10
+t	{0}　専門書が無効、または合計が Lv.10 を超えています	{0}  The work suitability book is invalid, or the total exceeds Lv.10
 x	お気に入り　未対応の分類です	Favorite  Unsupported category
 x	セーブにある状態を軽くする・治すには Extended mode が必要です	Extended mode is required to lighten or cure conditions stored in the save
 x	パルソウル　強化段階の上限は 20 です	Pal Souls  The enhancement stage limit is 20
@@ -2001,11 +2000,11 @@ t	濃縮　★4 に進捗 {0} が残っています。ランクを維持して 0
 t	濃縮　★{0}の進捗 {1} は現行の必要数 {2} 以上です。旧版からの持ち越しの可能性があります	Condensation  Progress {1} at {0} stars is at or above the current requirement of {2}. It may carry over from an older version
 x	濃縮　ランクが範囲外です	Condensation  Rank is out of range
 x	火おこし	Kindling
-x	発電	Generating
-x	種まき	Sowing
+x	発電	Generating Electricity
+x	種まき	Planting
 x	種別と濃縮ランクを確認できないため作業適性を変更できません	Work suitability cannot be changed because the type and condensation rank cannot be confirmed
 x	育成条件　種別が本体のパラメータ表にありません	Training conditions  The type is not in the game's parameter table
-x	製薬	Medicine making
+x	製薬	Medicine Production
 x	覚醒　この種別に対応する覚醒晶がありません	Awakening  No awakening crystal for this type
 x	運搬	Transporting
 t	 ／ Lv.{0} で習得	/ Learned at Lv.{0}
@@ -2017,9 +2016,9 @@ t	{0}　威力 {1}　CT {2}	{0}  Power {1}  CT {2}
 t	{0}（他の効果は未確認）	{0} (other effects unconfirmed)
 x	すでに選択済みです	Already selected
 x	ひるみ無効	Flinch immunity
-x	グランジーラ【覇】のハイ技は 7 技まとめて習得します	Granzilla [Conqueror]'s high skills are learned as all 7 at once
-x	ハイ技　グランジーラ【覇】Lv.80 捕獲時に 7 技を一括習得	High skills  Granzilla [Conqueror] learns 7 skills at once when captured at Lv.80
-t	ハイ技　グランジーラ【覇】捕獲後の仲間専用（Lv.{0}）。継承・技の実不可	High skills  Exclusive to Granzilla [Conqueror] as a companion after capture (Lv.{0}). Cannot be inherited or learned via Skill Fruit
+x	グランジーラ【覇】のハイ技は 7 技まとめて習得します	Panthalus [Apex]'s high skills are learned as all 7 at once
+x	ハイ技　グランジーラ【覇】Lv.80 捕獲時に 7 技を一括習得	High skills  Panthalus [Apex] learns 7 skills at once when captured at Lv.80
+t	ハイ技　グランジーラ【覇】捕獲後の仲間専用（Lv.{0}）。継承・技の実不可	High skills  Exclusive to Panthalus [Apex] as a companion after capture (Lv.{0}). Cannot be inherited or learned via Skill Fruit
 x	ハイ技の捕獲条件を本体から照合できません	Cannot verify the high skill capture conditions against the game
 x	プレイヤーのHP自然回復量	Player HP natural recovery
 x	プレイヤーのスタミナ消費	Player stamina consumption
@@ -2030,7 +2029,7 @@ x	作業適性・牧場 Lv.	Work suitability · Ranch Lv.
 x	吹き飛び無効	Knockback immunity
 x	地属性攻撃ダメージ	Ground attack damage
 x	増えやすい	Increases more easily
-t	希少個体から {0}	{0} from rare Pals
+t	希少個体から {0}	{0} from Lucky Pals
 x	延長	Lengthened
 x	悪化	Worsened
 x	捕獲時に追加されるハイ技の対象外です	Not eligible for the high skills added on capture
@@ -2065,7 +2064,7 @@ t	個体値 {0}	IVs {0}
 x	変更履歴を保存しています…	Saving change history…
 x	変更履歴（名前や設定値を含みます）	Change history (includes names and settings)
 t	複製元　{0} / {1}	Duplicated from  {0} / {1}
-x	読込後の操作と変更内訳をJSONに保存しました	Saved the post-load operations and change breakdown to JSON
+x	読み込み後の操作と変更内訳をJSONに保存しました	Saved the post-load operations and change breakdown to JSON
 t	{0} に書き込めません。相対パスは実行ファイルのフォルダに書き込めるときだけ使えます	Cannot write to {0}. A relative path works only when the executable's folder is writable
 t	{0} を作成できません	Cannot create {0}
 t	{0} を新しい保存先へ写せません	Cannot copy {0} to the new data folder
@@ -2074,7 +2073,7 @@ x	保存先のパスが不正です	The data folder path is invalid
 x	保存先のパスに使えない文字があります	The data folder path contains characters that cannot be used
 x	実行ファイルの場所が分かりません	Cannot find where the executable is
 x	Pal Edit 所持品セット	Pal Edit inventory set
-t	{0}\n{1}品目の置換・数量減少が {2} 枠あります。反映しますか？	{0}\n{2} slots have replaced items or reduced quantities ({1} item types). Apply?
+t	品目の置換または数量の減少がある枠は {0} 枠です。反映しますか？	Items will be replaced or quantities reduced in {0} slots. Apply changes?
 t	{0}のプリセット	{0} presets
 x	この収納先の中身をプリセットに登録	Save this container's contents as a preset
 x	ギルドで共有する収納先です。\n	This storage is shared by the guild.\n
@@ -2168,13 +2167,13 @@ x	人間の初期技・習得表・技の実に該当しません	Does not match
 x	人間の固定パッシブ	Human fixed passives
 x	人間の固定パッシブが不正です	Invalid human fixed passive
 x	人間の固定枠が重複しています	Duplicate human fixed slots
-x	人間の固定枠・手術台での取得を確認できません	Cannot confirm acquisition via human fixed slots or the surgery table
+x	人間の固定枠・手術台での取得を確認できません	Cannot confirm acquisition via human fixed slots or the Pal Surgery Table
 x	人間の設定IDが不正です	Invalid human setting ID
 x	人間の設定に未対応の削除項目があります	Human settings contain an unsupported deletion item
 x	人間の設定件数が不正です	Invalid human setting count
 t	人間・Lv.{0} で習得	Human · Learned at Lv.{0}
 x	人間・初期技	Human · Starting skill
-x	人間・手術台	Human · Surgery table
+x	人間・手術台	Human · Pal Surgery Table
 x	人間・技の実	Human · Skill Fruit
 x	人間・技の実（塔の報酬）	Human · Skill Fruit (tower reward)
 x	人間用テーブルの種族IDが一致しません	Species ID in the human table does not match
@@ -2205,12 +2204,12 @@ x	在庫データが不足しています	Not enough stock data
 x	店の在庫件数が不正です	Invalid shop stock count
 x	店の在庫情報が不正です	Invalid shop stock info
 x	店の数が一致しません	The number of shops does not match
-x	手術台に未定義のパッシブがあります	The surgery table has an undefined passive
-x	手術台のパッシブが未設定です	The surgery table passive is not set
-x	手術台の情報が不正です	The surgery table data is invalid
-x	手術台の行が不足しています	The surgery table is missing rows
-x	手術台の行数が一致しません	The surgery table row count does not match
-x	手術台の設定形式が未対応です	The surgery table format is not supported
+x	手術台に未定義のパッシブがあります	The Pal Surgery Table has an undefined passive
+x	手術台のパッシブが未設定です	The Pal Surgery Table passive is not set
+x	手術台の情報が不正です	The Pal Surgery Table data is invalid
+x	手術台の行が不足しています	The Pal Surgery Table is missing rows
+x	手術台の行数が一致しません	The Pal Surgery Table row count does not match
+x	手術台の設定形式が未対応です	The Pal Surgery Table format is not supported
 x	技の再使用時間が不正です	The skill cooldown is invalid
 x	技の実の名前と技 ID が一致しません	The Skill Fruit name does not match the skill ID
 x	技の実の情報が不正です	The Skill Fruit data is invalid
@@ -2238,7 +2237,7 @@ x	習得技の条件が不正です	The skill learning conditions are invalid
 x	習得表の長さが不正です	The learning table length is invalid
 x	行の境界を検証できません	Cannot verify the row boundaries
 x	行名が重複しています	Duplicate row names
-x	覇の出現条件がありません	The Conqueror spawn condition is missing
+x	覇の出現条件がありません	Missing Apex spawn condition
 x	配合アイテムの効果を確認できません	Cannot verify the effect of the breeding item
 x	配合アイテムの形式が未対応です	The breeding item format is not supported
 x	配合アイテムの設定形式が未対応です	The breeding item settings format is not supported
@@ -2304,7 +2303,7 @@ x	移動先の枠と所属を照合しています…	Matching the destination s
 t	お気に入り{0}	Favorite {0}
 x	ラッキー（希少）	Lucky (rare)
 x	覚醒済み	Awakened
-x	遠征中	On expedition
+x	遠征中	Expedition in Progress
 x	遺伝子復元（グローバルから取込済み）	Gene restoration (imported from global)
 t	1 個あたり {0}	{0} per item
 x	4 枠を選択済み	4 slots selected
@@ -2337,7 +2336,7 @@ x	所持判定について	About ownership checks
 t	手順 {0} の子	Child of step {0}
 t	手順 {0}　{1}　{2}　個体を開く	Step {0}  {1}  {2}  Open Pal
 x	手順を閉じる	Close steps
-t	技を受け継ぐ {0}（装備中の受け継げる技から 1 つ）	Inherit a skill {0} (1 of the parent's equipped inheritable skills)
+t	技を受け継ぐ確率 {0}（装備中の受け継げる技から 1 つ）	Chance of inheriting a skill {0} (one eligible equipped skill)
 x	押すと条件から外す	Press to remove from conditions
 x	押すと継承の条件に追加	Press to add to inheritance conditions
 x	時間未設定	Time not set
@@ -2394,7 +2393,7 @@ x	この枠と入れ替える枠を次に選ぶ	Choose the slot to swap with nex
 x	すべて戻す	Undo all
 x	その組み合わせでは入れ替えられません	Those two slots cannot be swapped
 x	やめる	Cancel
-x	アクセサリー	Accessories
+x	アクセサリー	Accessory
 x	アクセサリー 	Accessory
 x	アクセサリー 1	Accessory 1
 x	アクセサリー 2	Accessory 2
@@ -2403,7 +2402,7 @@ x	アクセサリー 4	Accessory 4
 x	エサぶくろ	Food pouch
 x	グライダー	Glider
 x	スキル	Skills
-x	スフィアモジュール	Sphere module
+x	スフィアモジュール	Sphere Module
 x	バッグ	Bag
 t	プレイヤー名　{0}	Player name  {0}
 x	モジュール	Module
@@ -2425,7 +2424,7 @@ x	未所持	Not owned
 x	盾	Shield
 x	能力値	Stats
 x	装備	Equipment
-x	防具・アクセサリー・グライダー	Armor, accessories, and gliders
+x	防具・アクセサリー・グライダー	Armor, Accessory, and gliders
 x	頭	Head
 x	GlobalPalStorage.sav を選んでください	Choose GlobalPalStorage.sav
 x	Level.sav、GlobalPalStorage.sav または Players 内の *_dps.sav を選んでください	Select Level.sav, GlobalPalStorage.sav, or *_dps.sav in Players
@@ -2510,6 +2509,8 @@ x	未検出	Not found
 x	本体の設定が必要です	Game setting required
 x	標準	Standard
 x	標準に戻す	Reset to default
+x	文字サイズ	Text size
+x	ウィンドウの大きさに合わせて調整	Fit text to the window size
 x	演出の動き	Effect animation
 t	演出の動き　{0}	Effect animation  {0}
 x	相対パス	Relative path
@@ -2534,10 +2535,10 @@ x	設定・タグ・プリセット・標準のバックアップ・パルの絵
 x	読み込み直す	Reload
 t	読み込んだ版 v{0}　対応版は v{1} です	Loaded version v{0}; the supported version is v{1}
 t	読み込んだ版 v{0}（対応版）	Loaded version v{0} (supported)
-x	読込中を使う	Use the loaded one
+x	開いているセーブを使う	Use open save
 x	起動時に開くセーブ	Save to open at startup
 x	通常の取得条件を一部解除します。次回も有効です。整合性の検査は継続します。	Lifts some of the normal acquisition conditions. It stays enabled next time. Integrity checks continue.
-x	開いているセーブ（未読込なら起動時に開くセーブ）の位置から、ゲームと同じ並びで自動検出しています。グローバルパルボックスだけは別の場所のファイルを指定できます。	Found automatically from the open save (or the save opened at startup), laid out as the game does. Only the Global Palbox can be chosen from another place.
+x	開いているセーブ（未読み込みなら起動時に開くセーブ）の位置から、ゲームと同じ並びで自動検出しています。グローバルパルボックスだけは別の場所のファイルを指定できます。	Found automatically from the open save (or the save opened at startup), laid out as the game does. Only the Global Palbox can be chosen from another place.
 x	\nエディタが使うゲームの値\n	\nGame values the editor uses\n
 t	\n読めない表 {0} 件\n	\n{0} unreadable tables\n
 t	- [{0}] {1}: {2}（{3}）\n    {4}\n	- [{0}] {1}: {2} ({3})\n    {4}\n
@@ -2613,7 +2614,7 @@ x	取得経路を確認できない技・パッシブを外し、配合で引き
 t	外す　{0}	Remove  {0}
 x	外す技・パッシブはありません	No skills or passives to remove
 t	自動では解消できません　{0}	Cannot be resolved automatically  {0}
-x	要確認の一括解消	Bulk resolve review items
+x	要確認の一括解消	Resolve all review items
 x	10 ページ戻る	Back 10 pages
 x	10 ページ進む	Forward 10 pages
 t	{0} / {1} 枠	{0} / {1} slots
@@ -2634,7 +2635,7 @@ x	パルボックス	Palbox
 x	パル一覧	Pal list
 x	パル次元ストレージ	Dimensional Pal Storage
 x	ワールドの 1 階層上に GlobalPalStorage.sav がありません。別の場所にある場合は「セーブを開く」でファイルを直接選択してください。	GlobalPalStorage.sav is not one level above the world. If it is elsewhere, select the file directly with "Open save".
-x	ワールド内のプレイヤー別保管です。所有者とロッカーの個体IDが一致した個体を編集できます。	This is per-player storage in the world. You can edit Pals whose owner and locker Pal ID match.
+x	ワールド内のプレイヤー別保管です。所有者が選択中のプレイヤーで、個体IDがロッカーの記録と一致する個体を編集できます。	Storage for one player in this world. You can edit a Pal if the selected player owns it and its ID matches the locker record.
 x	一覧を表示	Show list
 x	他	Other
 t	使用 {0} 枠　空き {1} 枠	Used {0} slots  Free {1} slots
@@ -2655,7 +2656,7 @@ x	後の拠点	Next base
 x	手	P
 t	拠{0}	B{0}
 t	拠点 {0}　{1} 体	Base {0}  {1} Pals
-x	拠点にいるパル	Pals at bases
+x	拠点にいるパル	Base Pals
 t	指摘 {0} 体	{0} flagged Pals
 x	昇順	Ascending
 x	最低 Lv.	Min Lv.
@@ -2681,7 +2682,7 @@ x	詳細をリセット	Reset details
 x	適性の下限	Minimum suitability
 x	選択中のプレイヤーの *_dps.sav が Players フォルダにありません。	The selected player's *_dps.sav is not in the Players folder.
 x	遺伝子コピーパル 遺伝子復元されたパル	Gene copy Pal  Gene-restored Pal
-x	閲覧のみ	View only
+x	閲覧のみ	Read only
 t	閲覧のみ {0}	View only {0}
 x	降順	Descending
 x	順序	Order
@@ -2696,10 +2697,10 @@ x	保存後の再展開結果が一致しません	The re-decompressed result af
 x	変更する個体の保管場所が不明です	The storage location of the Pal to change is unknown
 x	複製の編集内容がありません	There are no edits for the duplicate
 x	複製先の保管枠が不一致です	The storage slot for the duplicate does not match
-x	読込後に個体一覧が変更されています。開き直してください	The Pal list changed after loading. Reopen
+x	読み込み後に個体一覧が変更されています。開き直してください	The Pal list changed after loading. Reopen
 x	ガラクタ	Junk
 x	ダンジョン入口	Dungeon entrance
-x	フィールドボス	Field boss
+x	フィールドボス	Field Boss
 x	プレイヤーの定義を取得できません	Cannot get the player definition
 x	プレデターパル	Predator Pal
 x	レア釣り場	Rare fishing spot
@@ -2710,7 +2711,7 @@ x	像	Effigy
 x	商人・NPC	Merchants and NPCs
 x	地図外または異なるマップへの移動はできません　{base}	Cannot move outside the map or to a different map  {base}
 x	女神像	Goddess statue
-x	指名手配	Wanted
+x	指名手配	Wanted Fugitive
 x	敵の拠点	Enemy base
 x	日誌	Journal
 x	果樹	Fruit tree
@@ -2836,19 +2837,18 @@ x	回復が必要な個体はありません	No Pals need healing
 x	回復が必要な個体はありません（HP の回復は Extended mode のみ）	No Pals need healing (healing HP is Extended mode only)
 x	回復は他の状態変更と分けて反映してください	Apply healing separately from other status changes
 x	変更は個体の「種族・形態」から	Change this from the Pal's "Species and form"
-x	希少個体	Rare Pal
+x	希少個体	Lucky Pal
 x	所有者が一致しません	The owner does not match
-x	手持ちパル	Party Pals
+x	手持ちパル	Party
 x	手持ちプリセット	Party presets
-x	手持ちプリセットのセット操作はホストの 1 件ずつ反映してください	Apply party preset set operations one at a time as the host
+x	手持ちプリセットの操作はホストのみ可能です。1 件ずつ反映してください	Only the host can manage party presets. Apply one operation at a time.
 x	手持ちプリセットの枠数が想定外です	The party preset slot count is unexpected
 x	手持ちプリセットを変更できません	Cannot change the party presets
 t	拠点{0}	Base {0}
 t	推定最大HP {0}　入力は 1HP＝1,000	Estimated max HP {0}  Input is 1 HP = 1,000
 x	最後に食べた料理・薬の効果。ブーストガンなどの効果は保存されません	The effect of the last meal or medicine eaten. Effects such as the Boost Gun are not saved
 x	本体の対象種と所持記録を照合	Matching the game's target species with ownership records
-x	次の加算までの経過秒数	Seconds elapsed until the next addition
-x	正気度	SAN
+x	前回の加算から経過した秒数	Seconds since the last increase
 x	状態・プリセットの項目数が変わりました	The number of status and preset items changed
 x	現在の手持ち・ボックスと照合できない登録	Entries that cannot be matched with the current party and box
 x	秒。0 で終了	Seconds. 0 to end
@@ -2904,15 +2904,15 @@ x	回復対象が重複しています	Duplicate heal targets
 x	回復対象を照合できません	Cannot match the heal targets
 x	回復対象外の個体情報が変更されました	The info of Pals not being healed changed
 x	手持ちパル・パルボックス・同ギルドの拠点	Party Pals, Palbox, and bases of the same guild
-t	正気度 {0} 以下で起きる作業イベント	Work events that occur at SAN {0} or lower
-x	満腹度・正気度を回復。HP・蘇生・治療は Extended mode 専用	Restores hunger and SAN. HP, revival and sickness treatment are Extended mode only
+t	SAN {0} 以下で起きる作業イベント	Work events that occur at SAN {0} or lower
+x	満腹度・SANを回復。HP・蘇生・治療は Extended mode 専用	Restores hunger and SAN. HP, revival and sickness treatment are Extended mode only
 x	状態異常の個体	Pals with a status condition
 x	病気の解除を確認できません	Cannot verify the sickness removal
 x	病気を治療	Cure sickness
 x	飢餓	Starving
 t	{0}1　{1}/{2}　{3}	{0}1  {1}/{2}  {3}
 t	{0}　{1}　対象ID={2}　報酬ID={3}	{0}  {1}  Target ID={2}  Reward ID={3}
-t	パルを見せる依頼・{0}	Show-a-Pal request  {0}
+t	パルを見せる依頼・{0}	Show-a-Pal quest  {0}
 x	会話と進行の再現は推定を含むため Extended mode 専用	Reproducing conversations and progress includes estimates, so it is Extended mode only
 x	会話の記録が上限を超えます	The conversation record exceeds the limit
 t	保護中　{0}	Protected  {0}
@@ -3007,20 +3007,20 @@ x	8 回の会話を確認済み。ゲーム内で最後の会話に進めます�
 t	{0}　報酬ID={1}	{0}  Reward ID={1}
 x	タマゴの初回受領は Extended mode 専用です	Receiving the egg for the first time is Extended mode only
 x	プレイヤーがいません	No player
-x	仲間用ゼロヴァースが既にいるため、重複受領を保護しています	A Zeroverse for companions already exists, so duplicate receipt is blocked
-x	保管データの一部を読み込めず、仲間用ゼロヴァースの重複を確認できません	Some stored data could not be read, so duplicate companion Zeroverses cannot be checked
-x	保護	Protected
-x	初回の依頼は完了済み。再会はゲーム内で進めてください	The first request is already complete. Continue the reunion in the game
+x	仲間用ゼロヴァースが既にいるため、重複受領を保護しています	This world already has a companion Astralym. Other players’ Pals also count. A second claim is blocked.
+x	保管データの一部を読み込めず、仲間用ゼロヴァースの重複を確認できません	Some stored data could not be read, so duplicate companion Astralyms cannot be checked
+x	保護	Protect
+x	初回の依頼は完了済み。再会はゲーム内で進めてください	The first quest is already complete. Continue the reunion in the game
 x	受領可能	Can receive
 x	受領時に最終会話と完了を記録し、バッグにタマゴと設計図を追加。タマゴの形式は通常のタマゴからの推定です。孵化はゲーム内で行ってください	On receipt, the final conversation and completion are recorded, and an egg and a blueprint are added to the bag. The egg format is estimated from a regular egg. Hatch it in the game
 x	受領済みです	Already received
 x	報酬の受取人が一致しません	The reward recipient does not match
 x	報酬の対象IDがありません	No target ID for the reward
 x	完了と会話を再確認できません	Cannot re-check completion and conversation
-x	星の終わり　ゼロヴァースのタマゴと設計図	End of the Star  Zeroverse egg and blueprint
+x	星の終わり　ゼロヴァースのタマゴと設計図	The End of the World  Astralym egg and blueprint
 x	最終会話の報酬・再会の分岐を照合できません	Cannot match the reward and reunion branches of the final conversation
 x	本体の報酬構成、数量またはタマゴの指定が異なります	The game's reward composition, quantity, or egg specification differs
-x	本体の対象依頼を照合できません	Cannot match the target request in the game
+x	本体の対象依頼を照合できません	Cannot match the target quest in the game
 x	このワールドに受領形式を照合できる未孵化の通常のタマゴがありません	This world has no unhatched regular egg whose receipt format can be matched
 x	タマゴのバージョンが混在しています	Egg versions are mixed
 x	バッグの保存形式を確認できません	Cannot confirm the bag's save format
@@ -3031,21 +3031,21 @@ x	本体に報酬のタマゴがありません	The reward egg is missing from t
 x	本体に設計図がありません	The blueprint is missing from the game
 x	本体の設計図・タマゴの型が異なります	The blueprint or egg type differs from the game
 x	設計図かタマゴが既に所持品・収納または動的アイテムにあります	The blueprint or egg is already in inventory, storage, or dynamic items
-x	「星の終わり」の受注を確認できません	Cannot confirm acceptance of "End of the Star"
-x	「星の終わり」を受注していません	"End of the Star" has not been accepted
+x	「星の終わり」の受注を確認できません	Cannot confirm acceptance of "The End of the World"
+x	「星の終わり」を受注していません	"The End of the World" has not been accepted
 t	会話 {0}/9 が次の目標です。第 9 段階で受領できます	Conversation {0}/9 is the next goal. You can receive it at stage 9
-x	依頼の段階または目的の形式が未確認です	The request stage or objective format is unconfirmed
-x	再会の依頼が既に記録されています	The reunion request is already recorded
+x	依頼の段階または目的の形式が未確認です	The quest stage or objective format is unconfirmed
+x	再会の依頼が既に記録されています	The reunion quest is already recorded
 x	受注が重複しています	Acceptance is duplicated
 x	受注と完了が重複しています	Acceptance and completion are duplicated
-x	受注中の依頼がありません	No request is in progress
+x	受注中の依頼がありません	No quest is in progress
 x	完了したクエストが重複しています	Completed quests are duplicated
 x	最終会話の処理が進んでいるため保護しています	Protected because the final conversation is already in progress
-x	本体の依頼・前提・会話の定義が未確認です	The game's request, prerequisite, and conversation definitions are unconfirmed
+x	本体の依頼・前提・会話の定義が未確認です	The game's quest, prerequisite, and conversation definitions are unconfirmed
 x	イベント中の設備・戦闘・報酬の整合性を保護	Protects the consistency of structures, battles, and rewards during the event
 t	オイルリグ {0}	Oil rig {0}
 x	ゲーム内時間の形式が異なります	The in-game time format differs
-t	フィールドイベントの再読込が一致しません　{0}	Field event reload does not match  {0}
+t	フィールドイベントの再読み込みが一致しません　{0}	Field event reload does not match  {0}
 x	交換した野営地の再照合に失敗しました	Failed to re-match the swapped camp
 t	拠点 {0}・襲撃の待機時間	Base {0}  Raid wait time
 x	拠点のIDが重複または空です	Base IDs are duplicated or empty
@@ -3056,7 +3056,7 @@ t	経過秒数。設定済みの待機期間 {0} 秒以内	Elapsed seconds. With
 x	警戒中	On alert
 x	進行中・待機未設定・対象外の時刻	In progress, wait not set, or time out of scope
 x	野外イベント	Field event
-x	Extended mode 専用。選んだ野営地と種族・レベルを入れ替えます。	Extended mode only. Swaps the species and level of the selected camp.
+x	Extended mode 専用。選んだ野営地どうしで、救出するパルの種族とレベルを入れ替えます。	Extended mode only. Swap the species and levels of the rescue Pals between the selected camps.
 t	{0}　{1} Lv.{2}	{0}  {1} Lv.{2}
 t	{0}　種族と救出履歴を維持。Extended mode 専用	{0}  Keeps species and rescue history. Extended mode only
 t	{0}　進行中・報酬未設定・所属不明	{0}  In progress, reward not set, affiliation unknown
@@ -3075,7 +3075,7 @@ t	{0} の全入口を閉じることはできません	Cannot close all entrance
 x	インスタンスと時刻を照合できません	Cannot match the instance and time
 x	ダンジョンIDが空または重複しています	Dungeon IDs are empty or duplicated
 x	ダンジョンの参照が重複しています	Dungeon references are duplicated
-x	ダンジョンを参照する別のデータがあります。対象の入口を外してください	Other data references this dungeon. Remove the target entrance
+x	ダンジョンを参照する別のデータがあります。この入口を変更対象から外してください	Other data references this dungeon. Exclude this entrance from the changes.
 x	ダンジョン参照が不足しています	Dungeon references are missing
 x	ワールドを確認できません	Cannot confirm the world
 x	不明なダンジョン形式です	Unknown dungeon format
@@ -3094,7 +3094,7 @@ x	未探索の通常入口の再出現予約は Extended mode 専用	Reserving r
 x	未接続の入口。ボス・報酬と攻略履歴は維持	Unconnected entrance. Boss, rewards, and clear history are kept
 x	現在の空のダンジョンを解除して再出現を予約。エリア最後の 1 件は維持	Releases the current empty dungeon and reserves a respawn. The last one in the area is kept
 x	複数のダンジョンが同じ入口を使用しています	Multiple dungeons use the same entrance
-t	Extended mode 専用。{0}着地までの時間と発生順を維持。配置・回収状態は変更しません	Extended mode only. Keeps the time until {0} lands and the spawn order. Placement and collection state are not changed
+t	Extended mode 専用。着地までの時間と発生順を維持します。配置と回収状態は変更しません。	Extended mode only. Keeps time to landing and spawn order. Placement and collection status stay unchanged.
 x	Extended mode 専用。配置と回収履歴を保護	Extended mode only. Protects placement and collection history
 t	{0} {1}・発生からの経過秒数	{0} {1}  Seconds elapsed since spawn
 t	{0} 分前	{0} min ago
@@ -3117,10 +3117,10 @@ t	1〜{0} 体のボックス個体を指定してください	Specify 1 to {0} P
 t	{0} {1} 体以上	{0}  {1} or more Pals
 t	{0}　{1} 体　経過 {2} 分。帰還判定と抽選はゲーム内です。\nボックス　{3}	{0}  {1} Pals  Elapsed {2} min. Return checks and draws happen in the game.\nBox  {3}
 t	{0}　個別に派遣	{0}  Dispatch individually
-x	「遠征先」の番号、ボックスの通し番号を空白区切りで入力。例　1 3 8（遠征先 1 に 3 番と 8 番）	Enter the "expedition" number and the box serial numbers separated by spaces. Example  1 3 8 (Pals 3 and 8 to expedition 1)
+x	遠征先の番号に続けて、パルボックス内の個体の通し番号を空白区切りで入力。例　1 3 8（遠征先 1 に 3 番と 8 番を派遣）	Enter the destination number and Palbox slot numbers, separated by spaces. Example 1 3 8 sends Pals in slots 3 and 8 to destination 1.
 x	この保存形式では遠征の整合性を確認できません	Expedition consistency cannot be confirmed in this save format
 x	ギルドの遠征情報がありません	No guild expedition data
-t	ボックス {0} は派遣できません	Box {0} cannot be dispatched
+t	パルボックスの {0} 番の個体は派遣できません	The Pal in Palbox slot {0} cannot be dispatched
 t	ボックス {0}　{1}	Box {0}  {1}
 x	ボックスの通し番号を空白で区切ってください	Separate the box serial numbers with spaces
 x	共有の遠征情報に未処理の参照があります	Shared expedition data has unprocessed references
@@ -3166,7 +3166,7 @@ x	遠征ギルドが重複しています	Expedition guilds are duplicated
 x	遠征データがありません	No expedition data
 x	遠征データが範囲外です	Expedition data is out of range
 x	遠征候補	Expedition candidates
-x	遠征先	Expedition destination
+x	遠征先	Pal Expeditions
 x	遠征先が不明です	The expedition destination is unknown
 x	遠征先を選択してください	Select an expedition destination
 x	遠征先番号と個体番号を入力してください	Enter an expedition destination number and Pal numbers
@@ -3176,7 +3176,7 @@ x	遠征名の番号が異なります	The expedition name numbers differ
 x	遠征形式を確認できません	Cannot confirm the expedition format
 x	遠征後の再照合に失敗しました	Re-matching after the expedition failed
 x	遠征施設IDが重複しています	Expedition structure IDs are duplicated
-x	遠征施設が失われました	Confirming an NPC joining is Extended mode only
+x	遠征施設が失われました	The expedition facility is missing
 x	遠征施設に登録されていない個体が派遣中です	A Pal not registered to the expedition structure is dispatched
 x	遠征状態と操作が一致しません	The expedition state and operation do not match
 x	遠征表が途中で切れています	The expedition table is cut off midway
@@ -3189,7 +3189,7 @@ x	（高難度）	(High difficulty)
 x	キー	Key
 t	{0} のキーが空または重複しています	Keys of {0} are empty or duplicated
 t	{0} のフラグ値が不正です	Flag values of {0} are invalid
-t	{0} の再読込結果が一致しません	The reload result of {0} does not match
+t	{0} の再読み込み結果が一致しません	The reload result of {0} does not match
 t	{0} の変更には Extended mode が必要です	Changing {0} requires Extended mode
 t	{0}　Extended mode 専用	{0}  Extended mode only
 t	{0}の霧	Fog of {0}
@@ -3212,10 +3212,10 @@ x	ムービー再生	Movie playback
 x	メインマップ	Main map
 x	ローカル	Local
 x	ワールド一覧の表示名	Display name in the world list
-x	ワールド名	World name
+x	ワールド名	World Name
 x	ワールド名は空欄にできません	The world name cannot be blank
 x	ワールド座標（cm）	World coordinates (cm)
-x	再読込で進捗項目が消えました	Progress entries disappeared after reload
+x	再読み込みで進捗項目が消えました	Progress entries disappeared after reload
 x	場所を非表示	Hide location
 x	存在しない進捗項目です	The progress entry does not exist
 x	対象の進捗項目がありません	No target progress entries
@@ -3226,7 +3226,7 @@ x	所属情報の形式を確認できません	Cannot confirm the affiliation i
 x	手持ちから召喚	Summon from party
 x	手記を確認	Check notes
 x	拠点・ギルド	Base  Guild
-x	提示依頼の再読込で受注・会話・報酬・完了が一致しません	After reloading the presented request, acceptance, conversation, rewards, and completion do not match
+x	提示依頼の再読み込みで受注・会話・報酬・完了が一致しません	After reloading the presented quest, acceptance, conversation, rewards, and completion do not match
 x	新しい建築	New building
 x	日時と連動する記録	Records linked to date and time
 x	時刻の上限を超えました	The time limit was exceeded
@@ -3238,8 +3238,8 @@ x	経過日数	Days elapsed
 x	経過日数を維持。イベント時刻に影響するため Extended mode 専用	Keeps days elapsed. Extended mode only because it affects event times
 x	記録	Records
 x	記録の所有者が一致しません	The record owner does not match
-x	読込エラー	Load error
-x	追加・削除後のピンの再読込結果が一致しません	The pin reload result after adding or removing does not match
+x	読み込みエラー	Load error
+x	追加・削除後のピンの再読み込み結果が一致しません	The pin reload result after adding or removing does not match
 x	遭遇	Encounters
 t	霧のない範囲 {0}%　地図の表示のみ。移動先や達成記録は維持	Fog-free area {0}%  Map display only. Destinations and achievement records are kept
 x	霧の画像がありません	No fog image
@@ -3252,18 +3252,18 @@ x	ギルドの研究記録がありません	No guild research records
 x	ギルドの追加データが重複しています	Guild extra data is duplicated
 x	ギルド名	Guild name
 x	ゲームでは監視台で変える　Extended mode 専用	Changed at the monitoring stand in the game  Extended mode only
-x	ハードワーク	Hard work
-x	パルの警戒態勢	Pal alert stance
-x	リラックス	Relax
-x	作業に専念します	Focuses on work
+x	ハードワーク	Hard Work
+x	パルの警戒態勢	Pal Alert Status
+x	リラックス	Relaxed Work
+x	作業に専念します	Focus on work
 t	作業パル {0} 体の Lv 中央値 {1}、補正 {2}。この段階で来うる相手：{3}{4}（地域で変わる）	Median Lv of {0} work Pals: {1}, adjustment {2}. Opponents that can come at this stage: {3}{4} (varies by region)
 t	作業パル {0}/{1}	Work Pals {0}/{1}
 x	働き方の値が範囲外です	Work style value is out of range
-t	全 {0} 拠点に共通。枠数を減らす変更は不可。通常モードはミッション達成時に 1 つ上げるだけ	Shared across all {0} bases. The slot count cannot be reduced. In Standard mode, it only goes up by 1 when a mission is completed
+t	全 {0} 拠点に共通。枠数を減らす変更は不可。Standard mode ではミッション達成時に 1 レベルだけ上げられます	Shared across all {0} bases. The slot count cannot be reduced. In Standard mode, it only goes up by 1 when a mission is completed
 x	前提研究が循環しています	Prerequisite research is circular
 x	同じプレイヤーが複数のギルドを管理しています	The same player manages multiple guilds
 x	名前には空白以外の文字が必要です	The name needs at least one non-space character
-x	外敵を迎撃します	Fights off intruders
+x	外敵を迎撃します	Attack Invaders
 x	所属する拠点の記録が不足しています	Records of the bases it belongs to are missing
 x	所属ギルド・パルボックス照合済み	Guild and Palbox affiliation matched
 t	拠点 {0} の{1}	Base {0}'s {1}
@@ -3283,11 +3283,11 @@ x	研究が進行中です。ゲーム内で完了してから変更してくだ
 x	研究表が不明です	The research table is unknown
 x	襲撃のときに拠点のパルが戦うかどうか	Whether base Pals fight during a raid
 x	警戒態勢の値が範囲外です	Alert stance value is out of range
-x	超ハードワーク	Super hard work
+x	超ハードワーク	Super Hard Work
 x	選択中のプレイヤーが管理するギルド	Guild managed by the selected player
 t	Level.sav　{0}　{1}	Level.sav  {0}  {1}
 x	アイテムの保管容器	Item storage containers
-x	オイルリグ	Oil rig
+x	オイルリグ	Oil Rig
 x	キャラクターとプレイヤー	Characters and players
 x	ギルドと組織	Guilds and organizations
 x	ゲーム内日時・経過時間	In-game date and time, elapsed time
@@ -3302,7 +3302,7 @@ x	個別状態を持つアイテム	Items with individual state
 x	共同保管・研究・遠征	Shared storage, research, expeditions
 x	単一項目	Single entries
 x	固定設備の破壊記録	Destruction records of fixed structures
-x	建築物と配置オブジェクト	Buildings and placed objects
+x	建築物と配置オブジェクト	Structures and placed objects
 x	手持ち・ボックス・拠点などの収納枠	Storage slots for party, box, bases, etc.
 x	手持ち回復オブジェクト	Party recovery objects
 x	拠点への襲撃	Base raids
@@ -3335,7 +3335,7 @@ x	パルの与ダメージ	Pal damage dealt
 x	パルの満腹度減少	Pal hunger depletion
 x	パルの睡眠時回復	Pal recovery while sleeping
 x	パルの被ダメージ	Pal damage taken
-x	ファストトラベル	Fast travel
+x	ファストトラベル	Fast Travel
 x	ファストトラベルを拠点に限定	Limit fast travel to bases
 x	プリセットを選ぶとその値をまとめて設定。値を手で変えるとカスタムになります	Choosing a preset sets all its values at once. Changing a value by hand switches to Custom
 x	プレイヤーのHP自然回復	Player HP natural regeneration
@@ -3421,9 +3421,9 @@ x	所持レリックの旧記録と一致しません	Does not match the old rec
 x	手記取得	Notes obtained
 x	拾得記録	Pickup record
 x	捕獲した種類数	Species captured
-x	捕獲ボーナス	Capture bonus
+x	捕獲ボーナス	Capture Bonus
 t	捕獲ボーナスが捕獲数を超えています　{0}	The capture bonus exceeds the capture count  {0}
-x	捕獲数	Capture count
+x	捕獲数	Capture Count
 x	捕食者討伐数	Predators defeated
 x	旧レリック記録と一致しません	Does not match the old relic record
 x	旧レリック記録を照合できません	Cannot match the old relic record
@@ -3470,19 +3470,19 @@ x	出力先の親フォルダがありません	The destination's parent folder 
 t	前回の上書き保存が途中で止まった可能性があります。保存前のバックアップ {0} から「バックアップと復元」で戻してください。問題がなければ、ワールドのフォルダの {1} を削除してから開いてください	The last overwrite may have stopped partway. Restore from the pre-save backup {0} in "Backup and restore". If everything is fine, delete {1} in the world folder, then open it.
 x	更新先がセーブ一覧にありません	The update target is not in the save list
 x	書き込んだ内容が一致しません	The written data does not match
-x	読込中にファイルが変更されました	The file was changed during loading
-t	開いた後に {0} が変更されました。ゲームを終了して開き直してください	{0} changed after it was opened. Quit the game and open it again.
+x	読み込み中にファイルが変更されました	The file was changed during loading
+t	セーブを開いた後に {0} が変更されました。ゲームを終了し、セーブを開き直してください	{0} changed after you opened this save. Quit the game and reopen the save.
 x	開いた後に元のセーブが変更されました。開き直してください	The original save was changed after opening. Reopen it
 t	{0} の完了が必要です	{0} must be completed
 t	{0} ・ 最終報告	{0}  Final report
 t	{0}　基礎経験値 {1} ・  Extended mode 専用 ・ {2}	{0}  Base EXP {1}  Extended mode only  {2}
 t	　{0} {1} 個	{0} ×{1}
-x	バッグの猛撃の秘薬 1 個を納品し、経験値を受け取ります	Delivers 1 Fierce Elixir from the bag and receives EXP
+x	バッグの猛撃の秘薬 1 個を納品し、経験値を受け取ります	Delivers 1 Might Remedy from the bag and receives EXP
 x	プレイヤーデータの版が異なります	The player data version differs
 x	会話の分岐が確認済みの本体と異なります	The conversation branches differ from the verified main data
 x	会話を確認できません	Cannot confirm the conversation
 x	会話回数が上限です	The conversation count is at its limit
-x	個体の複製を保存してから受け取ってください	Save a copy of the Pal before receiving
+x	複製した個体を先に保存してから、報酬を受け取ってください	Save the duplicated Pals before claiming the reward
 x	受取人がいません	No recipient
 x	受取人または手持ちが一致しません	The recipient or party does not match
 x	受取済みです	Already received
@@ -3494,19 +3494,19 @@ x	完了記録が重複しています	Completion records are duplicated
 t	後続の {0} がすでに進んでいます	The following {0} has already progressed
 x	後続の受注条件を確認できません	Cannot confirm the acceptance conditions of the follow-up
 x	後続の定義がありません	No definition for the follow-up
-x	後続依頼の初期状態が一致しません	The follow-up request's initial state does not match
-x	後続依頼の定義がありません	No definition for the follow-up request
-x	後続依頼を受注できません	Cannot accept the follow-up request
+x	後続依頼の初期状態が一致しません	The follow-up quest's initial state does not match
+x	後続依頼の定義がありません	No definition for the follow-up quest
+x	後続依頼を受注できません	Cannot accept the follow-up quest
 x	指定された報告は受け取れません	The specified report cannot be received
 x	最終会話の未達成を確認できません	Cannot confirm that the final conversation is incomplete
 x	最終報告の段階まで進めてください	Progress to the final report stage first
 x	最終報告は Extended mode で 1 件ずつ実行してください	Run final reports one at a time in Extended mode
 x	最終目的・後続・報酬が確認済みの形式と異なります	The final objective, follow-up, and rewards differ from the verified format
 x	未受注です	Not accepted
-x	本体の依頼が見つかりません	The game's request was not found
-x	猛撃の秘薬 1 個の納品条件が一致しません	The delivery condition for 1 Fierce Elixir does not match
+x	本体の依頼が見つかりません	The game's quest was not found
+x	猛撃の秘薬 1 個の納品条件が一致しません	The delivery condition for 1 Might Remedy does not match
 x	経験値が不明です	EXP is unknown
-x	落ちた袋を確認し、追憶の彷徨を自動受注します	Checks the dropped bag and automatically accepts the Wandering of Memories
+x	落ちた袋を確認し、追憶の彷徨を自動受注します	Checks the dropped bag and automatically accepts the Reminiscent Wandering
 t	HP 継続回復 {0}	HP regeneration {0}
 t	SAN の減少 {0}%	SAN decrease {0}%
 t	{0} 分 {1} 秒	{0} min {1} s
@@ -3524,24 +3524,24 @@ t	防御力 {0}%	Defense {0}%
 x	食事効果の形式が異なります	The meal effect format differs
 x	このレベルで使用できる初期技を確認できません	Cannot confirm the starting skills usable at this level
 x	この固有NPCが通常のプレイで登場する経路を確認できないため、生成は Extended mode 専用です	No way for this unique NPC to appear in normal play was found, so creating it needs Extended mode
-t	この種族がタマゴから生まれるのはボス個体だけです（{0}）。ボスでない個体は入手経路を確認できないため、生成は Extended mode 専用です	Only the Alpha of this species hatches from eggs ({0}). No way to obtain a non-Alpha one could be confirmed, so creating it is Extended mode only
-x	グランジーラ【覇】の捕獲レベル・ハイ技の追加条件が不明です	The capture level and extra high skill conditions for Granzilla [Conqueror] are unknown
-x	グランジーラの仲間版は通常戦のLv.70 以上が必要です	The companion version of Granzilla requires Lv.70 or higher in a regular battle
-x	テンプレートと再読込結果が一致しません	The template and the reload result do not match
+t	この種族がタマゴから生まれるのはアルファパルだけです（{0}）。ボスでない個体は入手経路を確認できないため、生成は Extended mode 専用です	Only the Alpha of this species hatches from eggs ({0}). No way to obtain a non-Alpha one could be confirmed, so creating it is Extended mode only
+x	グランジーラ【覇】の捕獲レベル・ハイ技の追加条件が不明です	The capture level and extra high skill conditions for Panthalus [Apex] are unknown
+x	グランジーラの仲間版は通常戦のLv.70 以上が必要です	The companion version of Panthalus requires Lv.70 or higher in a regular battle
+x	テンプレートと再読み込み結果が一致しません	The template and the reload result do not match
 x	テンプレートと生成条件が一致しません	The template and the generation conditions do not match
 x	レベルの累計経験値がありません	No cumulative experience for the level
 x	レベルは 1〜80 を指定してください	Specify a level from 1 to 80
 x	人間の初期パッシブを確認できません	Cannot confirm the human's starting passives
-x	会話専用の依頼個体は生成できません	Request Pals used only for conversation cannot be generated
+x	会話専用の依頼個体は生成できません	Quest Pals used only for conversation cannot be generated
 x	初期パッシブを確認できません	Cannot confirm the starting passives
 x	基礎HPが不明です	Base HP is unknown
 x	孵化・捕獲・救出・購入のどの経路でも入手を確認できないため、生成は Extended mode 専用です	No way to obtain it by hatching, catching, rescue or purchase was found, so creating it needs Extended mode
 x	指定した先頭枠は使用中または範囲外です	The specified first slot is in use or out of range
-x	指定位置以降の空き枠が不足しています	Not enough free slots from the specified position onward
+x	指定した枠から後の空き枠が足りません	Not enough free slots from the chosen slot onward
 x	捕獲できない個体（捕獲不可または捕獲率 0）のため、生成は Extended mode 専用です	It cannot be caught (uncapturable or capture rate 0), so creating it needs Extended mode
 x	捕獲可能な個体の基礎データを確認できません	Cannot confirm the base data of the capturable Pal
-x	捕獲時に置換されるため、グランジーラの仲間版を選択してください	It is replaced on capture, so select the companion version of Granzilla
-x	本人と相棒は「NPC加入」でペアとして受け取ってください	Receive the character and their partner as a pair through "NPC joining"
+x	捕獲時に置換されるため、グランジーラの仲間版を選択してください	It is replaced on capture, so select the companion version of Panthalus
+x	NPC と相棒は「NPC加入」でペアとして受け取ってください	Receive the character and their partner as a pair through "NPC joining"
 x	本体の種別と固有NPCの組み合わせを確認できません	Cannot confirm the combination of the game's type and the unique NPC
 x	生成した個体がありません	No generated Pals
 x	生成した個体の参照が一致しません	The references of the generated Pals do not match
@@ -3587,10 +3587,10 @@ x	ギルド個体の重複です	Guild Pals are duplicated
 x	ギルド移行	Guild transfer
 x	ギルド移行は Extended mode で 1 件ずつ反映してください	Apply guild transfers one at a time in Extended mode
 x	ゲスト	Guest
-x	サブマスター	Sub-master
+x	サブマスター	Sub Master
 x	プレイヤーのギルド記録がありません	No guild record for the player
 x	プレイヤー名または個体に不整合があります	The player name or Pals are inconsistent
-x	マスター	Master
+x	マスター	Guild Master
 x	マスターまたは所属が一致しません	The master or affiliation does not match
 x	マスター交代	Change master
 x	メンバー	Member
@@ -3641,7 +3641,7 @@ x	移行先のゲストに権限が付与されています	The destination's gu
 x	移行先の元データがありません	No original data at the destination
 x	移行対象外の個体・拠点・所有枠に差分があります	There are differences in Pals, bases, or owned slots outside the move
 x	移行条件を確認できません	Cannot confirm the transfer conditions
-x	空の標準倉庫だけが解散対象です	Only an empty standard storage can be disbanded
+x	共有倉庫が空で標準仕様のときだけギルドを解散できます	To disband the guild, its shared storage must be empty and use the default layout
 x	遠征または未対応の共有データが残っています	An expedition or unsupported shared data remains
 x	遠征を完了してから変更してください	Complete the expedition before changing
 x	GVAS の終端が異なります	The GVAS terminator differs
@@ -3675,10 +3675,11 @@ t	{0} 数量	{0} quantity
 t	{0} 耐久	{0} durability
 t	{0}　{1} まで。0 で空にする	{0}  up to {1}. 0 empties it
 t	{0}　{1} 個　変更時は数量 1・耐久最大	{0}  {1} items  Changing resets quantity to 1 and durability to max
+x	変更時は数量 1・耐久最大	Changing resets quantity to 1 and durability to max
 t	{0}　上限 {1}	{0}  limit {1}
 t	{0}　最大 {1}	{0}  max {1}
 t	{0}。ゲームはこのワールドを読み込めません（InvalidDynamicItemStaticId）	{0}. The game cannot load this world (InvalidDynamicItemStaticId)
-x	「星の終わり」の報酬・個別編集不可	"End of the Star" reward, cannot be edited individually
+x	「星の終わり」の報酬・個別編集不可	"The End of the World" reward, cannot be edited individually
 x	アイテムIDの形式が異なります	Item ID format differs
 x	アイテム表にない個別アイテム	Unique items not in the item table
 x	ギルド倉庫	Guild storage
@@ -3698,7 +3699,7 @@ x	削除した枠に品物が残っています	Items remain in the deleted slot
 x	削除する装備の参照がありません	No reference for the equipment to delete
 x	削除対象を参照するワールド情報があります	World data references the item to delete
 x	収納先の ID が重複しています	Storage destination IDs are duplicated
-x	収納先の再読込結果が一致しません	Reloaded storage destination does not match
+x	収納先の再読み込み結果が一致しません	Reloaded storage destination does not match
 x	収納先の区分が重複しています	Storage destination types are duplicated
 x	収納先の枠が足りません	Not enough slots in the storage destination
 x	収納先の枠数が異常です	Storage destination slot count is abnormal
@@ -3727,7 +3728,7 @@ x	更新後の品物が見つかりません	Updated item not found
 x	更新後の耐久が一致しません	Updated durability does not match
 x	更新後の装備データがありません	No equipment data after the update
 x	更新後の装備参照が一致しません	Updated equipment reference does not match
-x	未対応の依頼品・報酬です　{id}	Unsupported request item or reward  {id}
+x	未対応の依頼品・報酬です　{id}	Unsupported quest item or reward  {id}
 x	未対応の所持品操作です	Unsupported inventory operation
 x	未対応の装備です	Unsupported equipment
 x	本体で品物を確認できません	Cannot verify the item in the game data
@@ -3743,8 +3744,8 @@ x	装飾品の装備状況を確認できません	Cannot verify accessory equip
 x	診断	Diagnostics
 x	追加時は数量 1・耐久最大	Adding sets quantity to 1 and durability to max
 x	防具・装飾品	Armor and accessories
+t	防具・装飾品 {0}	Armor and accessories {0}
 x	餌箱	Feed box
-x	餌袋	Feed bag
 t	{0} 枠	{0} slots
 t	{0} 種・追加 {1} 枠	{0} types, +{1} slots
 t	{0}　{1} まで追加	{0}  add up to {1}
@@ -3787,7 +3788,7 @@ x	受取人のバッグがありません	The recipient has no bag
 x	報酬が空か枠数が不正です	Rewards are empty or the slot count is invalid
 x	報酬の枠に未知の情報があります	Reward slot has unknown information
 x	報酬の枠番号が重複または範囲外です	Reward slot numbers are duplicated or out of range
-x	対象外の遠征報酬または数量です　{}	Unsupported expedition reward or quantity  {}
+t	対象外の遠征報酬または数量です　{0}	Unsupported expedition reward or quantity  {0}
 t	既存の {0} の枠または数量が不正です	Existing {0} slot or quantity is invalid
 x	遠征報酬のキーを確認できません	Cannot verify the expedition reward key
 x	遠征報酬の保管先がありません	No storage for the expedition reward
@@ -3803,10 +3804,10 @@ t	{0}　{1} 個　({2})	{0}  {1} items  ({2})
 t	{0}　{1}　{2} 枠	{0}  {1}  {2} slots
 t	{0}番の品目・数量・収納条件を確認してください	Check the item, quantity and storage conditions of #{0}
 t	{0}番は保護中か収納先の範囲外です	#{0} is protected or outside the storage range
-x	{} に保護中または数量不明の枠が含まれています	{} contains protected slots or slots with unknown quantity
+t	{0} に保護中または数量不明の枠が含まれています	{0} contains protected slots or slots with unknown quantity
 x	この収納先に登録可能な品がありません	No items can be registered to this storage destination
 x	セットに対応していない収納先です	This storage destination does not support sets
-t	セットの{0}番に未知の品があります	Set #{0} has an unknown item
+t	セット内の {0} 番の枠に未知の品があります	Unknown item in slot {0} of the set
 x	セットの形式またはゲーム版が一致しません	Set format or game version does not match
 x	セットの枠数が範囲外です	Set slot count is out of range
 x	セットの枠番号が不正または重複しています	Set slot numbers are invalid or duplicated
@@ -3833,7 +3834,7 @@ t	入れ替え先の枠が不正です　{0}	Invalid destination slot  {0}
 x	同じ枠どうしは入れ替えられません	A slot cannot be swapped with itself
 x	所持品の形式が不明です	Unknown inventory format
 x	持ち物の入れ替え	Item swaps
-x	Extended mode 専用。本人と相棒をLv.1 で生成し、会話と完了を記録。初期HP・個体値と会話回数は推定	Extended mode only. Creates the character and companion at Lv.1 and records the conversation and completion. Initial HP, IVs and conversation count are estimated
+x	Extended mode 専用。NPC と相棒をLv.1 で生成し、会話と完了を記録。初期HP・個体値と会話回数は推定	Extended mode only. Creates the character and companion at Lv.1 and records the conversation and completion. Initial HP, IVs and conversation count are estimated
 x	NPCの加入確定は Extended mode 専用です	Confirming an NPC joining is Extended mode only
 t	{0} ・ 加入を確定	{0} · Confirm joining
 t	　NPC ID={0}　パル ID={1}	NPC ID={0}  Pal ID={1}
@@ -3842,12 +3843,12 @@ t	　初回加入・基礎経験値 {0}	First join, base EXP {0}
 t	　納品 {0} {1} 個（不足時は中止）	Deliver {0} {1} items (aborts if short)
 x	サヤの納品分岐がまだ進行中です	Saya's delivery branch is still in progress
 x	会話・納品が進行中のため保護しています	Protected because a conversation or delivery is in progress
-x	再加入には初回依頼の完了が必要です	Rejoining requires completing the first request
-x	初回加入依頼がありません	No first joining request
-x	初回加入依頼を特定できません	Cannot identify the first joining request
+x	再加入には初回依頼の完了が必要です	Rejoining requires completing the first quest
+x	初回加入依頼がありません	No first joining quest
+x	初回加入依頼を特定できません	Cannot identify the first joining quest
 x	加入会話を照合できません	Cannot match the joining conversation
-x	加入依頼がありません	No joining request
-x	加入依頼を受注していません	The joining request has not been accepted
+x	加入依頼がありません	No joining quest
+x	加入依頼を受注していません	The joining quest has not been accepted
 x	加入先のボックスに空きが 2 枠必要です	The destination box needs 2 free slots
 x	加入先のボックスを確認できません	Cannot verify the destination box
 x	加入報酬の組み合わせが不正です	Joining reward combination is invalid
@@ -3855,7 +3856,7 @@ x	加入報酬は受領済みです	The joining reward has already been received
 x	加入後の会話・受領記録が一致しません	Post-joining conversation and receipt records do not match
 x	受取人が一致しません	Recipient does not match
 x	最終会話に到達していないか、目標形式が未確認です	The final conversation has not been reached, or the target format is unverified
-x	本人か相棒がすでに存在します	The character or companion already exists
+x	NPC か相棒がすでに存在します	The character or companion already exists
 x	本体の加入ペアを照合できません	Cannot match the game's joining pair
 x	本体の加入会話が不明です	The game joining conversation is unknown
 x	本体の加入報酬がありません	No joining reward in the game
@@ -3864,7 +3865,7 @@ x	（再加入）	(Rejoin)
 t	{0} が {1} 個不足しています	Need {1} more {0}
 t	{0} の数量・収納形式が不正です	{0} quantity or storage format is invalid
 x	専用の納品物が重複しています	Dedicated delivery items are duplicated
-x	本体に依頼品がありません	No request item in the game data
+x	本体に依頼品がありません	No quest item in the game data
 t	納品に対応していないアイテムです　{0}	Item does not support delivery  {0}
 x	納品元のバッグがありません	No bag at the delivery source
 x	納品元の数量が不正です	Delivery source quantity is invalid
@@ -3892,13 +3893,13 @@ x	ダッシュを長押し	Hold to dash
 x	テクノロジーを開く	Open technology
 x	ボイスチャット・押して話す	Voice chat: push to talk
 x	マウス感度（100 で 1.0）	Mouse sensitivity (100 = 1.0)
-x	モーションブラー	Motion blur
+x	モーションブラー	Motion Blur
 x	保存されているUIキーが競合します	Saved UI keys conflict
 x	保存済みのUIキーのみ。Extended mode 専用。既定キーとの競合はゲーム内で確認してください。	Saved UI keys only. Extended mode only. Check conflicts with default keys in the game.
 x	全ワールド共通。接続履歴を含むため、ファイルを共有しないでください。	Shared across all worlds. Contains connection history, so do not share the file.
 x	共通設定	Common settings
 x	共通設定がありません	No common settings
-x	共通設定が再読込できません	Cannot reload common settings
+x	共通設定が再読み込みできません	Cannot reload common settings
 x	描画解像度（%）	Render resolution (%)
 x	明るさ（100 で 1.0）	Brightness (100 = 1.0)
 x	照準感度（100 で 1.0）	Aim sensitivity (100 = 1.0)
@@ -3913,7 +3914,7 @@ x	GotStatusPointList/経験値ボーナス	GotStatusPointList / EXP bonus
 x	Level.sav にない収納先	Storage not in Level.sav
 t	Lv.{0}　{1} {2} pt　{3}	Lv.{0}  {1} {2} pt  {3}
 x	Standard mode では新規解放の費用をここから消費	In Standard mode, the cost of new unlocks is spent from here
-t	{0} のランクは通常モードでは下げられません（ゲームではリセットで戻します）	The rank of {0} cannot be lowered in Standard mode (the game restores it with a reset)
+t	{0} のランクは Standard mode では下げられません（ゲームではリセットで戻します）	The rank of {0} cannot be lowered in Standard mode (the game restores it with a reset)
 t	{0} の前提技術 {1} が必要です	{0} requires prerequisite technology {1}
 t	{0} の回数が負です	{0} count is negative
 t	{0} の記録が重複しています	{0} records are duplicated
@@ -3926,7 +3927,7 @@ t	{0} を上げるには像が {1} 個必要です	Raising {0} needs {1} statues
 t	{0} を上げる像を持っていません	You have no statues to raise {0}
 t	{0}　追加	{0}  add
 t	{0}。{1}・所持 {2}	{0}. {1} · owned {2}
-t	{0}。ゲームは次の読込で空の収納先を作り直し、中身は戻りません	{0}. The game recreates the empty storage on the next load, and its contents do not come back
+t	{0}。ゲームは次の読み込みで空の収納先を作り直し、中身は戻りません	{0}. The game recreates the empty storage on the next load, and its contents do not come back
 t	{0}の色見本	{0} color swatch
 t	{0}ポイントが不足しています。必要数 {1}	Not enough {0} points. {1} required
 x	{name} の通常分と追加分は合計{cap}までです	The regular and added amounts of {name} total at most {cap}
@@ -3942,13 +3943,13 @@ x	カラーの形式が異なります	Color format differs
 x	キャラクターメイクのプリセット	Character creation preset
 x	キャラクターメイクの色見本	Character creation color swatch
 x	キャラクター作成本体プリセット	Character creation base preset
-x	ギルドの登録名・ホストの表示名も同期	Also syncs the guild registered name and host display name
+x	ギルドに登録されたプレイヤー名とホストの表示名も更新	Also update the player's name in the guild and the host's display name
 x	シールド耐久値	Shield durability
 x	スキルのランクが表の範囲外です	Skill rank is outside the table's range
 x	スキン	Skin
 x	スキンの登録変更は Extended mode 専用です	Changing registered skins is Extended mode only
 x	ステータス名が重複しています	Status names are duplicated
-x	セーブに項目がありません。ゲームが次の読込で 0 として補います	The save has no entry. The game fills in 0 on the next load
+x	セーブに項目がありません。ゲームが次の読み込みで 0 として補います	The save has no entry. The game fills in 0 on the next load
 x	セーブ内の登録数のみ。Extended mode 専用	Registered count in the save only. Extended mode only
 t	プリセット {0}（{1}・{2}・{3}）	Preset {0} ({1} · {2} · {3})
 x	プリセット以外	Not a preset
@@ -3958,7 +3959,7 @@ x	プレイヤーのファイルがありません	No player file
 x	プレイヤーの情報ではありません	Not player information
 x	プレイヤーの照合に失敗しました	Player matching failed
 x	プレイヤーの編集対象が不明です	Player edit target is unknown
-x	プレイヤー名	Player name
+x	プレイヤー名	Player Name
 t	プレイヤー座標 {0}	Player coordinates {0}
 x	プレイヤー項目数が変更されました	Player entry count changed
 x	ホスト名が一致しません	Host names do not match
@@ -3977,7 +3978,7 @@ x	上書きなし（装備のまま）	No override (as equipped)
 x	体型	Body type
 x	使用中のスキンです	This skin is in use
 x	保存単位は 1,000 で 1。通常は現在値まで	Stored in units of 1,000 = 1. Normally up to the current value
-x	個別の指定とは併用不可。通常は全ての前提条件が必要	Cannot be combined with individual selection. Normally all prerequisites are required
+x	個別の指定とは併用不可。通常はすべての前提条件が必要	Cannot be combined with individual selection. Normally all prerequisites are required
 t	入力した経験値はレベル {0} に対応します	The entered EXP corresponds to level {0}
 x	全テクノロジーを一括解放	Unlock all technologies at once
 x	前提を含め未完了	Incomplete including prerequisites
@@ -4031,7 +4032,7 @@ x	顔	Face
 x	食事効果	Meal effect
 x	食事効果の残り時間	Meal effect time remaining
 x	髪	Hair
-x	髪型	Hairstyle
+x	髪型	Hair Style
 t	（+{0}%）	(+{0}%)
 t	{0} ・ ボックスに戻す	{0} · Return to box
 t	{0} ・ 加入会話へ	{0} · To joining conversation
@@ -4040,11 +4041,11 @@ x	　加入ペア確認済み	Joining pair verified
 t	　基礎経験値 {0}	Base EXP {0}
 x	　最終会話待ち。Extended mode では加入を確定できます	Waiting for the final conversation. In Extended mode, joining can be confirmed
 t	　最終目的は「{0}」。段階スキップと加入の確定は Extended mode 専用	Final goal is "{0}". Skipping stages and confirming joining are Extended mode only
-t	　本人 {0} 体・相棒 {1} 体　ボックス空き {2} 枠	Character: {0}, companion: {1}  Box free slots: {2}
-x	　本人と相棒を未所持。再加入依頼をゲーム内で確認してください	You own neither the character nor the companion. Check the rejoin request in the game
+t	　NPC {0} 体・相棒 {1} 体　ボックス空き {2} 枠	Character: {0}, companion: {1}  Box free slots: {2}
+x	　NPC と相棒を未所持。再加入依頼をゲーム内で確認してください	You own neither the character nor the companion. Check the rejoin quest in the game
 x	　重複個体あり。自動選択はできません	Duplicate Pals exist. Cannot select automatically
 x	クエストの段階・目的を確認できません	Cannot verify the quest stage or objective
-x	ゾーイ初回依頼が不明です	Zoe's first request is unknown
+x	ゾーイ初回依頼が不明です	Zoe's first quest is unknown
 x	ボックスに 2 枠の空きが必要です	The box needs 2 free slots
 x	ボックス・保管先の個体を照合できません	Cannot match Pals in boxes and storage
 x	会話履歴に重複または負の回数があります	Conversation history has duplicates or negative counts
@@ -4055,7 +4056,7 @@ t	加入会話に進める組数に対し、ボックスの空きが不足して
 x	加入会話の段階から巻き戻せません	Cannot roll back from the joining conversation stage
 x	加入会話・出現条件を本体と照合できません	Cannot match the joining conversation and appearance conditions with the game
 x	加入準備と段階指定を同時に行うことはできません	Cannot prepare joining and specify a stage at the same time
-x	同じ保管先にある本人・相棒の各 1 体を空き 2 枠に移動。報酬・完了記録は変更しません。	Moves one character and one companion from the same storage into 2 free slots. Rewards and completion records are not changed.
+x	同じ保管先にあるNPC・相棒の各 1 体を空き 2 枠に移動。報酬・完了記録は変更しません。	Moves one character and one companion from the same storage into 2 free slots. Rewards and completion records are not changed.
 x	固有NPCと相棒の個体情報を確認してください	Check the Pal data of the unique NPC and companion
 x	塔の後続クエストを照合できません	Cannot match the follow-up tower quest
 x	完了・受注記録が重複しています	Completion and acceptance records are duplicated
@@ -4065,15 +4066,15 @@ x	専用アイテムをゲーム内で入手し、納品段階まで進めてく
 t	後続の {0} がすでに完了しています	The follow-up {0} is already completed
 x	最終会話の記録がすでにあります。ゲーム内で状態を確認してください	A final conversation record already exists. Check the state in the game
 t	未受注　{0}	Not accepted  {0}
-x	本人と相棒が両方とも移動可能な保管個体である必要があります	Both the character and companion must be movable stored Pals
-x	本人と相棒が各 1 体必要です	One character and one companion are required
-x	本人または相棒が既存です。重複加入を保護しています	The character or companion already exists. Duplicate joining is protected
+x	NPC と相棒が両方とも移動可能な保管個体である必要があります	Both the character and companion must be movable stored Pals
+x	NPC と相棒が各 1 体必要です	One character and one companion are required
+x	NPC または相棒が既にいるため、重複加入を防いでいます	The NPC or partner is already present. Duplicate recruitment is blocked.
 x	本体の再加入報酬が未確認です	The game rejoin reward is unverified
 x	本体の加入報酬が未確認です	The game joining reward is unverified
 x	異なる保管先の個体を自動で組み合わせることはできません	Pals from different storages cannot be combined automatically
 t	第{0} / {1}段階　{2}	Stage {0} / {1}  {2}
 x	関連する塔が不明です	Related tower is unknown
-t	関連する覚醒・再加入依頼 {0} が進行中です	Related awakening or rejoin request {0} is in progress
+t	関連する覚醒・再加入依頼 {0} が進行中です	Related awakening or rejoin quest {0} is in progress
 t	{0} の段階と会話 {1} の記録が一致しません	Stage of {0} and the record of conversation {1} do not match
 x	アウリ	Auri
 x	アウリ・加入会話	Auri: joining conversation
@@ -4081,12 +4082,12 @@ x	アクセル	Axel
 x	アクセルと相棒・加入会話	Axel and companion: joining conversation
 x	サヤ	Saya
 x	サヤ・加入会話	Saya: joining conversation
-x	ゼノグリフ	Xenoglyph
+x	ゼノグリフ	Shadowbeak
 x	ゾーイ・再加入報告	Zoe: rejoin report
 x	ゾーイ・納品	Zoe: delivery
 x	ビョルン・加入会話	Bjorn: joining conversation
 x	ビョルン・集落	Bjorn: settlement
-x	ボルゼクス	Bolzex
+x	ボルゼクス	Orserk
 x	マーカス・加入会話	Marcus: joining conversation
 x	マーカス・調査	Marcus: investigation
 x	リリィ・会話	Lily: conversation
@@ -4115,7 +4116,7 @@ x	同行者③	Companion 3
 x	塔の依頼人	Tower client
 x	敵	Enemy
 x	敵集団	Enemy group
-x	竹林の民	Bamboo grove people
+x	竹林の民	Bamboo Grove Inhabitant
 x	覚醒後・討伐対象	After awakening: defeat target
 x	討伐対象	Defeat target
 x	討伐対象①	Defeat target 1
@@ -4152,7 +4153,7 @@ x	後続の進行・納品・特殊な会話を保護。ゲーム内で進めて
 x	新規受注は Extended mode 専用。NPC出現条件を照合し、最終報告はゲーム内で実行	New acceptance is Extended mode only. Matches NPC appearance conditions; do the final report in the game
 x	最終報告の条件と Extended mode での受取は「NPC加入」で確認できます	Final report conditions and receiving in Extended mode can be checked in "NPC joining"
 x	最終報告の条件と受取は「クエスト報酬」で確認できます	Final report conditions and receiving can be checked in "Quest rewards"
-x	未受注のNPC依頼の追加は Extended mode 専用です	Adding unaccepted NPC requests is Extended mode only
+x	未受注のNPC依頼の追加は Extended mode 専用です	Adding unaccepted NPC quests is Extended mode only
 x	本体・前提クエスト・通常討伐を照合して受注	Accept after matching the game's data, prerequisite quests and regular defeats
 x	段階と以前の目的は同時に変更できません	Stage and previous objectives cannot be changed at the same time
 x	段階を確認できません	Cannot verify the stage
@@ -4227,8 +4228,8 @@ x	クエスト報酬のプレイヤーがいません	No player for the quest re
 x	報酬対象が不明です	Reward target is unknown
 x	報酬対象のプレイヤーが一致しません	Reward target players do not match
 t	手持ち {0} の成長を検証できません	Cannot verify growth of party Pal {0}
-x	手持ち {} のレベルと経験値が一致しません	Level and EXP of party Pal {} do not match
-x	手持ち {} の経験値パッシブが発動中か確認できません。ゲーム内で受け取ってください	Cannot verify whether the EXP passive of party Pal {} is active. Receive it in the game
+t	手持ち {0} のレベルと経験値が一致しません	Level and EXP of party Pal {0} do not match
+t	手持ち {0} の経験値パッシブが発動中か確認できません。ゲーム内で受け取ってください	Cannot verify whether the EXP passive of party Pal {0} is active. Receive it in the game
 x	手持ちの経験値表かセーブ形式が未対応です	Party EXP table or save format is unsupported
 x	手持ちコンテナを照合できません	Cannot match the party container
 x	手持ちパルのレベル差補正を確認できません	Cannot verify the level difference modifier of party Pals
@@ -4253,10 +4254,10 @@ t	受領履歴・{0}	Receipt history · {0}
 x	受領順が不明なため保護	Protected because the receipt order is unknown
 x	図鑑登録	Paldeck registration
 x	指定段階まで料理を納品し、報酬と経験値を順に受取。個別指定と併用不可	Delivers dishes up to the specified stage and receives rewards and EXP in order. Cannot be combined with individual selection
-x	料理の依頼	Dish request
-x	料理の依頼は達成数か個別のどちらかで指定してください	Specify dish requests either by achieved count or individually
-x	料理の依頼・達成数	Dish request · achieved count
-x	本体の依頼・報酬を照合できないため保護	Protected because the game's requests and rewards cannot be matched
+x	料理の依頼	Dish quest
+x	料理の依頼は達成数か個別のどちらかで指定してください	Specify dish quests either by achieved count or individually
+x	料理の依頼・達成数	Dish quest · achieved count
+x	本体の依頼・報酬を照合できないため保護	Protected because the game's quests and rewards cannot be matched
 t	照合済み {0} / {1}	Matched {0} / {1}
 x	追加の交換履歴。NPC経験値の確認に使用	Additional exchange history. Used to check NPC EXP
 x	順に受取	Receive in order
@@ -4332,7 +4333,7 @@ x	保管先の照合に失敗しました	Matching of the storage destination fa
 t	保管枠 {0} に種別不明のIDがあります	Storage slot {0} has an ID of unknown type
 t	保管枠 {0} を読めません	Cannot read storage slot {0}
 x	保管枠にプレイヤーが含まれています	Storage slot contains a player
-x	保管枠・個体・編集内容の再読込が一致しません	Reloaded storage slots, Pals and edits do not match
+x	保管枠・個体・編集内容の再読み込みが一致しません	Reloaded storage slots, Pals and edits do not match
 x	次元保管の所有者とファイル名を照合できません	Cannot match the Dimensional Pal Storage owner and file name
 x	複製先の保管枠が空ではありません	The duplication destination storage slot is not empty
 t	{0}　10000 で満水	{0}  10000 = full
@@ -4358,12 +4359,12 @@ x	建築名の参照先が不明です	Build name reference is unknown
 x	建築名の形式が異なります	Build name format differs
 x	建築名の行数が不正です	The number of structure name lines is invalid
 x	建築名の長さが不正です	The structure name length is invalid
-x	建築物	Buildings
+x	建築物	Structures
 x	建築物の ID が空か重複しています	Building IDs are empty or duplicated
 t	拠点{0} {1}　#{2}	Base {0} {1}  #{2}
 x	数値の項目ではありません	This is not a numeric field
 x	新設・解体できる設備を選択してください	Select a structure to build or dismantle
-x	新設・解体は Extended mode で建築物を 1 台ずつ反映してください	To build or dismantle, apply buildings one at a time in Extended mode
+x	新設・解体は Extended mode で建築物を 1 台ずつ反映してください	To build or dismantle, apply structures one at a time in Extended mode
 x	施錠	Lock
 x	施錠中	Locked
 x	更新した設備の参照がありません	The updated structure has no reference
@@ -4375,7 +4376,7 @@ x	蓄電量	Stored power
 x	製造・採集進捗	Production / gathering progress
 x	製造作業の識別子が重複しています	Production work identifiers are duplicated
 x	解錠済み	Unlocked
-x	設備の再読込結果が一致しません	The reloaded structure result does not match
+x	設備の再読み込み結果が一致しません	The reloaded structure result does not match
 x	設備の編集対象を照合できません	The structure edit target cannot be matched
 x	設備の連動モジュールが重複しています	The structure's linked modules are duplicated
 x	農作業の進捗	Farming progress
@@ -4390,6 +4391,7 @@ x	配置図のJSONを指定してください	Specify the layout plan JSON
 x	配置図の相対距離が不正です	The layout plan's relative distance is invalid
 x	配置図を読み込めません	The layout plan cannot be loaded
 t	X {0}　Y {1}　Z {2}　{3}素材の返却なし。反映後は設備番号が変わります。	X {0}  Y {1}  Z {2}  {3}No materials are returned. Structure numbers change after applying.
+t	X {0}　Y {1}　Z {2}　素材の返却なし。反映後は設備番号が変わります。	X {0}  Y {1}  Z {2}  No materials are returned. Structure numbers change after applying.
 x	X,Y,接地Z を指定してください	Specify X, Y and ground Z
 x	X,Y,接地Z を整数で指定してください	Specify X, Y and ground Z as integers
 t	{0} を見本に新設	Build from sample {0}
@@ -4453,7 +4455,7 @@ x	移設できる設備を選択してください	Select a structure that can b
 t	設備 #{0} が拠点の境界を越えます	Structure #{0} crosses the base boundary
 t	設備 #{0} と #{1} の間隔が狭すぎます	The spacing between structures #{0} and #{1} is too narrow
 t	設備 #{0} の接地面が一致しません	The ground surface of structure #{0} does not match
-x	#RRGGBB で指定。既に塗装した建築物の色は維持されます。	Specify as #RRGGBB. Colors of buildings already painted are kept.
+x	#RRGGBB で指定。既に塗装した建築物の色は維持されます。	Specify as #RRGGBB. Colors of structures already painted are kept.
 t	{0}　塗装済み {1}/{2}。対象すべてを変更。建築色を同時編集すると変更後のパレットを使用。	{0}  Painted {1}/{2}. Changes all targets. If you also edit the building color, the changed palette is used.
 t	パレット {0}	Palette {0}
 x	パレットの再検査に失敗しました	Re-checking the palette failed
@@ -4462,7 +4464,7 @@ x	パレットの枠数が一致しません	The palette slot count does not mat
 x	ホストの建築パレットを確認できません	The host's building palette cannot be verified
 x	一括塗装	Bulk paint
 x	塗装を解除	Remove paint
-x	建築物の塗装結果が一致しません	The buildings' paint result does not match
+x	建築物の塗装結果が一致しません	The structures' paint result does not match
 x	建築色	Building color
 t	拠点{0} {1}　{2} 件	Base {0} {1}  {2} results
 x	新しい建築色を選択してください	Select a new building color
@@ -4477,7 +4479,7 @@ x	交換先の座標が重複または不明です	The swap target's coordinates
 x	同じ拠点・種類の設備と位置・向き・接続先を交換。収納内容や個別設定は設備と一緒に移動します。	Swaps position, orientation and connection targets with a structure of the same type on the same base. Storage contents and individual settings move with the structure.
 x	本文と記入者を同期。空欄で消去。タグ不可、UTF-16 で 24 単位まで	Syncs the text and the writer. Leave blank to clear. Tags are not allowed; up to 24 UTF-16 units.
 x	看板	Sign
-x	看板にタグや空白だけの文字列は使えません	A sign cannot contain only tags or whitespace
+x	看板には < と > を含む文字列や、空白だけの文字列は使えません	Signs cannot contain < or > or consist only of whitespace.
 x	設備に不足する参照があります	The structure has missing references
 x	設備または関連データの ID が重複しています	IDs of the structures or related data are duplicated
 x	設備や支持材に追加の参照があるため配置変更を中止しました	The placement change was canceled because the structure or its supports have extra references
@@ -4550,7 +4552,7 @@ x	個体を重複なく選んでください	Select Pals without duplicates
 x	個体データが大きすぎます	The Pal data is too large
 x	入れ替え先が不明です	The swap destination is unknown
 x	共有中の持ち物は解除できません	Shared items cannot be released
-x	再読込時の保管枠・所有者・個体情報に差があります	The storage slots, owners or Pal info differ after reload
+x	再読み込み時の保管枠・所有者・個体情報に差があります	The storage slots, owners or Pal info differ after reload
 x	参照用の枠にも登録されています。ゲーム内で登録を解除してください	It is also registered in a reference slot. Unregister it in the game.
 x	収納先と個体の対応が異なります	The storage destination and Pal mapping differ
 x	収納枠の所有者や利用状態を確認できません	The storage slot's owner or usage state cannot be verified
@@ -4608,7 +4610,7 @@ x	個体を確認できません	The Pal cannot be verified
 x	個体値・信頼度の範囲を確認してください	Check the ranges of IVs and trust
 x	先にスキンを標準に戻してください	Return the skin to standard first
 x	先に個体の作業許可をすべて有効にしてください	Enable all of the Pal's work permissions first
-x	再読込後の個体・保管枠・所属が一致しません	The Pal, storage slot and affiliation after reload do not match
+x	再読み込み後の個体・保管枠・所属が一致しません	The Pal, storage slot and affiliation after reload do not match
 x	同種配合可能な基本種とそのボス・希少個体が対象です	Targets are base species that can breed with their own species, plus their Alpha and Lucky Pals
 x	基本種の本体データがありません	The base species' main data is missing
 x	変換先の基本種を照合できません	The target base species cannot be matched
@@ -4637,14 +4639,14 @@ x	 ほか	and more
 x	OFF にする	Turn off
 x	ON にする	Turn on
 x	Pal Edit ワールド設定	Pal Edit world settings
-t	{0} を提示・受領済み	{0} offered and received
+t	{0} を見せて報酬を受領済み	Showed {0} and claimed the reward
 t	{0} 件を変更予定に追加しました。変更予定から内容を確認できます	{0} added to pending changes. You can review them in pending changes.
 t	{0} 項目　・　値を変更した後に「検査して反映」で安全ゲートを通してください	{0} items  ·  After changing values, pass the safety gate with "Check and apply"
 t	{0} （{1}）	{0} ({1})
 t	{0}　{1} 項目	{0}  {1} items
 t	{0}　{1}　{2} にする	{0}  {1}  Set to {2}
 x	　NPC ID=	NPC ID=
-x	　ボス個体	Alpha Pal
+x	　アルファパル	Alpha Pal
 x	　変更あり	Changed
 x	　覚醒	Awakening
 x	　読み取り専用	Read-only
@@ -4677,7 +4679,7 @@ x	加入済み	Joined
 x	反映していない設定を破棄して一覧に戻りますか？	Discard settings not applied and return to the list?
 x	反映予定	To be applied
 x	取消	Cancel
-x	受注・提示するパルを選択	Select the Pal to accept and offer
+x	依頼を受けて見せるパルを選択	Accept the quest and choose a Pal to show
 x	受注予定	To be accepted
 x	受注済み	Accepted
 x	報告・報酬受領済み	Reported and reward received
@@ -4697,7 +4699,7 @@ x	既存の移動先を全解放	Unlock all existing destinations
 x	最小	Minimum
 x	最終報告と報酬の受領	Final report and reward received
 x	未指定	Not specified
-x	本人と相棒が加入	The player and companion join
+x	NPC と相棒が加入	NPC and partner joined
 x	条件・連動する項目	Conditions and linked items
 x	横断検索	Search all
 t	第{0}段階	Stage {0}
@@ -4708,8 +4710,8 @@ x	表示する項目	Items to show
 t	設定 {0} 件　連動 {1} 件　{2}{3}	{0} settings  {1} linked  {2}{3}
 x	該当する項目はありません。	No matching items.
 x	読み込んだ設定による変更はありません	The loaded settings make no changes
-x	読込時の値	Value at load
-x	進行・依頼	Progress and requests
+x	読み込み時の値	Value at load
+x	進行・依頼	Progress and quests
 x	関連ファイルの整合性を検査し、連動する変更を確認しています…	Checking related files for consistency and reviewing linked changes…
 x	項目	Item
 x	項目名・値・ID で検索	Search by item name, value or ID
@@ -4782,7 +4784,7 @@ x	プリセットのファイルが大きすぎます	The preset file is too lar
 t	プリセットのファイルを読めませんでした（{0}）。次に登録すると、元のファイルは別名で残してから保存します。	The preset file could not be read ({0}). The next time you register one, the original file is kept under another name before saving.
 x	プリセットの名前を変更しました	Renamed the preset
 t	プリセットを保存できません　{0}	Cannot save the preset  {0}
-x	プレイヤー・世界の収納先で登録した所持品の組み合わせです。	Item sets saved from containers on the Player and World tab.
+x	プレイヤー・世界の収納先で登録した所持品の組み合わせです。	Item sets saved from containers on the Player and world tab.
 x	並び順はランダム・	Random order,
 x	個体詳細の「プリセット」で登録したパッシブの組み合わせです。	Passive sets saved from "Presets" in a Pal's details.
 x	個体詳細の「プリセット」で登録した装備技の組み合わせです。種族ごとに分かれます。	Equipped skill sets saved from "Presets" in a Pal's details, separated by species.
@@ -4798,7 +4800,7 @@ x	登録順	Registration order
 x	種族ごとに保存・	Saved per species,
 x	適用	Apply
 x	適用できません	Cannot be applied
-x	適用中	Applying
+x	適用中	Active
 t	{0}　選択可 {1} / {2}　・　{3}	{0}  Selectable {1} / {2}  ·  {3}
 t	　レア度 {0}	Rarity {0}
 x	絞り込み	Filter
@@ -4812,7 +4814,7 @@ t	{0} / {1} 体	{0} / {1} Pals
 t	{0} の追加分を解除	Remove the extra {0}
 t	{0} を Lv.{1} に変更	Change {0} to Lv.{1}
 t	{0} を Lv.{1} に変更　追加 +{2}	Change {0} to Lv.{1}  Extra +{2}
-t	{0}　基礎 {1}　濃縮 +{2}　専門書 {3}	{0}  Base {1}  Condensation +{2}  Skill book {3}
+t	{0}　基礎 {1}　濃縮 +{2}　専門書 {3}	{0}  Base {1}  Condensation +{2}  Work suitability book {3}
 t	{0}の強化　現在 {1} / 20	{0} enhancement  Current {1} / 20
 t	{0}の覚醒晶	{0} awakening crystal
 t	{0}の追加値	{0} extra value
@@ -4836,8 +4838,8 @@ x	元の適性なし	No original suitability
 x	元の適性をすべて最大化	Max out all original suitabilities
 x	基本・強化	Basics and enhancement
 t	基礎と濃縮の合計は Lv.{0} です	The total of base and condensation is Lv.{0}
-x	基礎・濃縮・専門書の合計	Total of base, condensation and skill book
-x	対応する専門書または元の適性がありません	There is no matching skill book or original suitability
+x	基礎・濃縮・専門書の合計	Total of base, condensation and work suitability book
+x	対応する専門書または元の適性がありません	There is no matching work suitability book or original suitability
 x	対応する覚醒晶なし	No matching awakening crystal
 x	戦闘不能	Incapacitated
 x	新規習得	Newly learned
@@ -4856,9 +4858,9 @@ x	累積経験値	Total EXP
 x	累積経験値を変更	Change total EXP
 x	覚醒を付与	Grant awakening
 x	覚醒を解除	Remove awakening
-x	軽傷	Minor injury
-x	重傷	Serious injury
-t	{0}\n技・パッシブ・専門書の追加値を変更先の初期値に戻しますか？\n保存するまでは「変更」から取り消せます。	{0}\nReset extra values of skills, passives and skill books to the new form's defaults?\nUntil you save, you can undo in "Changes".
+x	軽傷	Minor Injury
+x	重傷	Major Injury
+t	{0}\n技とパッシブを変更先の初期状態に戻し、専門書による強化をリセットしますか？\n保存するまでは「変更」から取り消せます。	{0}\nReset active and passive skills to the new form's defaults and remove work suitability book bonuses?\nYou can undo this under Changes until you save.
 t	{0} を {1}（{2}）に変更	Change {0} to {1} ({2})
 t	{0}　{1} 番　・　Lv.{2}	{0}  #{1}  ·  Lv.{2}
 x	個体ID・所有者を保持	Keep Pal ID and owner
@@ -4867,8 +4869,8 @@ x	変更には Extended mode が必要です	Changing requires Extended mode
 x	変更先の種族と形態を選択してください	Select the target species and form
 x	変更時の扱い	Handling on change
 x	所属・育成条件・編成を検査しています…	Checking affiliation, training conditions and team…
-x	技・パッシブ・専門書の追加値を再設定	Reset extra values of skills, passives and skill books
-x	技・パッシブ・専門書を初期化	Initialize skills, passives and skill books
+x	技・パッシブ・専門書による強化を再設定	Reset skills, passives and book bonuses
+x	技・パッシブ・専門書による強化をリセット	Reset skills, passives and book bonuses
 t	最大HP ≈ {0}	Max HP ≈ {0}
 x	検査して反映	Check and apply
 x	検索結果から変更先を選択してください	Select the target from the search results
@@ -4903,9 +4905,9 @@ x	　Extended	Extended
 x	　／　	/
 x	このプレイヤーには手持ち・ボックスの個体がありません	This player has no Pals in the party or Palbox
 x	この個体の保存していない変更をすべて取り消しますか？	Undo all unsaved changes to this Pal?
-x	この個体を戻す	Revert this Pal
+x	この個体を戻す	Undo this Pal’s edits
 x	すべての変更を戻す	Revert all changes
-x	すべての変更を破棄し、読込時の状態に戻しますか？	Discard all changes and return to the state at load?
+x	すべての変更を破棄し、読み込み時の状態に戻しますか？	Discard all changes and return to the state at load?
 x	インストール先の Palworld フォルダ	Palworld folder in the install location
 x	エディタ	Editor
 x	グローバルパルボックス　変更はアカウント側の保管ファイルに保存します	Global Palbox  Changes are saved to the account's storage file
@@ -4918,7 +4920,7 @@ x	ツールバー	Toolbar
 x	テーマ設定を保存できません。今回の起動中のみ適用します	The theme setting cannot be saved. It applies only for this session.
 x	ドラッグか Alt+矢印キーで並べ替え	Drag or use Alt+arrow keys to reorder
 x	ドラッグか Alt+矢印キーで並べ替え・ドラッグで装備技の枠へ移動	Drag or use Alt+arrow keys to reorder; drag to move into an equipped skill slot
-x	ハイ技は 7 種セットです。習得済みのハイ技とその装備をまとめて外しますか？	High skills come as a set of 7. Remove the learned high skills and their equipment together?
+x	ハイ技は 7 種セットです。習得したハイ技をすべて忘れさせ、装備技からも外しますか？	All 7 High Skills go together. Forget all learned High Skills and remove them from equipped skills too?
 x	バックアップと復元	Backup and restore
 x	バックアップ画面を閉じました	Closed the backup screen
 x	パルと世界	Pals and world
@@ -4930,6 +4932,7 @@ x	プレイヤー・世界	Player and world
 x	ワールドを開く	Open world
 x	ワールド・別保管	World and separate storage
 x	一覧に戻る	Back to list
+x	上書き保存	Save over
 x	上書き保存　変更なし	Save over  No changes
 x	上書き保存・保存前に自動バックアップ（Ctrl+S）	Save over, with an automatic backup first (Ctrl+S)
 x	世界の変更	World changes
@@ -4945,7 +4948,7 @@ x	個体を選ぶと判定理由が開きます。Extended mode 専用は編集�
 x	個体生成を閉じました	Closed Pal creation
 t	全 {0} 体	All {0} Pals
 t	全 {0} 体の判定内訳	Verdict breakdown for all {0} Pals
-x	全個体の判定と読込時からの差分を JSON に保存しました	Saved all Pals' verdicts and differences from load to JSON
+x	全個体の判定と読み込み時からの差分を JSON に保存しました	Saved all Pals' verdicts and differences from load to JSON
 x	全個体の判定・差分を JSON 保存	Save all Pals' verdicts and differences to JSON
 x	全個体を回復（HP・満腹度・SAN）	Heal all Pals (HP, hunger, SAN)
 x	全個体を回復（満腹度・SAN）	Heal all Pals (hunger, SAN)
@@ -4954,6 +4957,7 @@ x	判定を見る	View verdict
 x	判定内訳を開く	Open verdict breakdown
 x	判定基準	Verdict criteria
 x	判定対象外	Not evaluated
+x	別名で保存	Save as
 x	別名で保存　変更なし	Save as  No changes
 x	別名で保存・新しいフォルダに書き出し（Ctrl+Shift+S）	Save as a new folder (Ctrl+Shift+S)
 x	削除（Delete）	Delete (Delete)
@@ -4975,7 +4979,7 @@ x	差分の範囲	Diff scope
 x	戻る	Back
 x	押すと選択	Press to select
 x	拠点パルの所属・操作権限を確認できません	Base Pal affiliation and operation permission cannot be verified
-x	指定した操作と再読込時の表示項目の差分です。内部の参照更新は含みません。	Differences between the specified operations and the items shown at reload. Internal reference updates are not included.
+x	指定した操作と再読み込み時の表示項目の差分です。内部の参照更新は含みません。	Differences between the specified operations and the items shown at reload. Internal reference updates are not included.
 x	指定・連動の内訳	Specified and linked breakdown
 t	指摘なし  {0} 体	No issues  {0} Pals
 x	本体の名前・スキル・配合表を読み込みました	Loaded the game's names, skills and breeding table
@@ -4994,28 +4998,28 @@ x	習得済み	Learned
 x	育成・取得経路を確認	Check training and acquisition route
 x	育成・適性	Training and suitability
 x	育成条件を確認	Check training conditions
-x	育成条件・レベル・技の実・手術台・出生経路を検査します。配合では親が対象技を装備する前提です。	Checks training conditions, level, skill fruit, surgery table and birth route. For breeding, it assumes the parent has the target skill equipped.
+x	育成条件・レベル・技の実・手術台・出生経路を検査します。配合では親が対象技を装備する前提です。	Checks training conditions, level, skill fruit, Pal Surgery Table and birth route. For breeding, it assumes the parent has the target skill equipped.
 x	装備不可	Cannot equip
 x	装備中	Equipped
 x	装備中（セーブの習得技の行にはありません）	Equipped (not in the save's learned skill rows)
 t	複製  {0} 体	Duplicate  {0} Pals
-x	複製時に戻す	Revert on duplicate
+x	複製した時点の値に戻す	Restore values from the time of duplication
 x	複製（Ctrl+D）	Duplicate (Ctrl+D)
 t	要確認  {0} 体	Needs review  {0} Pals
 t	要確認  {0} 項目	Needs review  {0} items
 t	要確認　{0} 体　内訳を開く	Needs review  {0} Pals  Open breakdown
 x	要確認の個体はありません。	No Pals need review.
-x	要確認を一括で解消…	Resolve all needing review…
+x	要確認を一括で解消…	Resolve all review items…
 x	設定	Settings
 x	設定の反映内容	What settings apply
 x	設定を保存	Save settings
 x	設定を開く	Open settings
 x	該当する候補がありません	No matching candidates
-x	読込時と現在の個体を照合しています…	Matching the Pals at load with the current ones…
-x	調べる	Look up
+x	読み込み時と現在の個体を照合しています…	Matching the Pals at load with the current ones…
+x	調べる	Examine
 x	選んだ技は習得技にも追加されます。	The selected skill is also added to learned skills.
 t	選択プレイヤーの手持ち・ボックス・次元にある★4 の {0} 体で、残っている濃縮進捗を 0 に戻しますか？\n一覧の絞り込みに関係なく対象全体に適用します。★0〜3 の進捗とランクは変更しません。\n保存までは「変更」で取り消せます。	Reset leftover condensation progress to 0 for the {0} ★4 Pals in the selected player's party, Palbox and dimension?\nApplies to all targets regardless of the list filter. Progress and rank for ★0 to 3 are unchanged.\nUntil you save, you can undo in "Changes".
-x	選択個体を読込時の値に戻しました	Reverted the selected Pal to its value at load
+x	選択個体を読み込み時の値に戻しました	Reverted the selected Pal to its value at load
 x	選択時に他の技・パッシブとの両立も検査します。	When selecting, compatibility with other skills and passives is also checked.
 x	閲覧のみ　対応形式と個体ID、次元保管では所有者とロッカーの照合が必要です	View only  A supported format and Pal ID are required, and for Dimensional Pal Storage, owner and locker matching
 x	このワールドにない項目や対応外の項目があります	There are items not in this world or unsupported items
@@ -5185,7 +5189,7 @@ x	この研究から解放	Unlocked by this research
 x	すべての研究を完了	Complete all research
 t	全体 {0} / {1}	Overall {0} / {1}
 x	前提が未完了	Prerequisite not done
-t	前提を含めて完了　{0} 件	Complete with prerequisites  {0}
+t	前提の研究も含めて {0} 件を完了する	Complete research including prerequisites · Total {0}
 x	研究できる	Can research
 x	研究の分野	Research fields
 x	研究の記録がありません。ギルドの研究所で研究を始めると表示されます。	No research records. They appear once the guild starts research at a lab.
@@ -5204,7 +5208,7 @@ t	{0}を 1 上げる（通常分と追加分の合計が上限）	Raise {0} by 1
 x	押すと続けて入れ替え	Press to swap again
 x	その他の装備枠	Other equipment slots
 t	レベル {0}　最高レベル	Level {0}  Max level
-t	レベル {0}　次のレベルまで {1}%　あと {2}	Level {0}  {1}% to next level  {2} to go
+t	レベル {0}　次のレベルまでの進捗 {1}%　残り経験値 {2}	Level {0}  Progress to next level {1}%  XP remaining {2}
 t	レベル {0}　経験値の進捗は不明	Level {0}  Experience progress unknown
 x	重量を取得できません	Weights could not be read
 t	{0} / 上限不明	{0} / limit unknown
@@ -5228,3 +5232,705 @@ t	解放予定 {0} pt　解放後の残り {1} pt（参考値）	Staged unlocks 
 t	解放予定 {0} pt	Staged unlocks {0} pt
 t	{0}の技へ移動	Go to {0} skills
 x	相性の倍率（参考値）	Matchup multiplier (approx.)
+x	無名のギルド	Unnamed Guild
+x	働き方	Work style
+x	プレイ時間	Play time
+x	エリア発見	Area discovered
+x	レリック取得	Relic obtained
+x	一括回復	Heal all
+x	採石場	Stone Pit
+x	伝説の美食家	Legendary Gourmet
+x	再出現までのゲーム内分	In-game minutes until respawn
+x	最終報告	Final report
+x	騎乗装備	Mount gear
+x	牧場の産出候補	Ranch drop candidates
+x	拾ったタマゴの孵化候補	Hatch candidates for found eggs
+t	第{0} / {1}段階	Stage {0} / {1}
+t	NPC ID={0}	NPC ID={0}
+t	パル ID={0}	Pal ID={0}
+t	{0}属性	{0} element
+x	サヤの依頼	Saya's Request
+x	本体の出現・会話条件を照合。実際の出現はゲーム側で判定	Matches the game's appearance and conversation conditions. Actual appearance is decided by the game
+x	個別に派遣	Dispatch individually
+x	同種配合＋スペシャルケーキ	Same-species breeding + Special Cake
+x	親A	Parent A
+x	親B	Parent B
+x	パルの永久喪失	Permanent Pal loss
+x	データが壊れているか、未対応の形式です	The data is damaged or uses an unsupported format.
+t	{0}の追加候補を閉じる	Hide available {0}
+x	\n直近のイベントです。最終発生記録も更新します。	\nLatest event. Its last spawn record will also be updated.
+x	開いているゲームの場所を使う	Use current game folder
+x	開いているセーブの親フォルダを使う	Use open save’s parent folder
+x	設定ファイルの項目が不正です	Invalid settings file entry
+x	ウィンドウの設定が不正です	Invalid window settings
+x	別のウィンドウでゲームデータを更新中です	Another window is updating the game data
+x	ギルドで共有する収納先です。	This storage is shared by the guild.
+x	価格不明	Unknown price
+x	空き枠がありません	No empty slots
+x	空き枠が足りません	Not enough empty slots
+t	1 回に {0} ファイル	{0} files per backup
+x	算出不能	Cannot calculate
+t	削除対象　{0} 体	Pals to delete — {0}
+x	ゲームデータが必要です	Requires game data
+x	Extended mode で上書き保存します。ゲームでの動作は保証できません。続けますか？	Overwrite in Extended mode. The game may not handle these changes correctly. Continue?
+x	Extended mode で書き出します。ゲームでの動作は保証できません。続けますか？	Export in Extended mode. The game may not handle these changes correctly. Continue?
+t	前回の上書き保存が途中で止まった可能性があります。保存前のバックアップ {0} から「バックアップと復元」で戻してください。問題がなければ、{1} を削除してから開いてください	The last overwrite may have been interrupted. Use Backup and restore to restore the save from the pre-save backup {0}. If the save is intact, delete {1} before opening it.
+x	このワールドに仲間用ゼロヴァースがいます。他のプレイヤーの個体も含めて重複受領を防いでいます	This world already has a companion Astralym. Other players’ Pals also count. A second claim is blocked.
+t	{0}　個体値（攻撃 / 防御 / HP）{1} / {2} / {3}	{0}  IVs (Attack / Defense / HP) {1} / {2} / {3}
+x	グランジーラ	Panthalus
+x	ゼロヴァース	Astralym
+x	ブラウン博士	Dr. Brawn
+x	ラッキー個体	Lucky Pal
+x	パル手術台	Pal Surgery Table
+x	星の終わり	The End of the World
+x	猛撃の秘薬	Might Remedy
+x	追憶の彷徨	Reminiscent Wandering
+x	希少パル	Lucky Pal
+x	監視台	Monitoring Stand
+x	Level.sav、パル次元ストレージまたはグローバルパルボックスを選択してください	Select Level.sav, Dimensional Pal Storage, or Global Palbox
+x	パル次元ストレージの所有者が不明です	The owner of the Dimensional Pal Storage is unknown
+x	パル次元ストレージはワールド内の Players から選択してください	Select the Dimensional Pal Storage from Players in the world
+x	選んだパル次元ストレージを照合できません	Cannot match the selected Dimensional Pal Storage
+x	グローバルパルボックスの説明を確認済み	Global Palbox explanation confirmed
+x	グローバルパルボックスがありません	No Global Palbox
+x	グローバルパルボックスの更新先がありません	No update destination for Global Palbox
+x	グローバルパルボックスの重複を確認できません	Cannot verify Global Palbox duplicates
+x	パル次元ストレージの所有者とファイル名を照合できません	Cannot match the Dimensional Pal Storage owner and file name
+x	Level.sav・パル次元ストレージ・グローバルパルボックス	Level.sav, Dimensional Pal Storage and Global Palbox
+x	グローバルパルボックスとワールドフォルダを同じ出力先に並べます。	Places the Global Palbox and world folder in the same output location.
+x	閲覧のみ　対応形式と個体ID、パル次元ストレージでは所有者とロッカーの照合が必要です	View only  A supported format and Pal ID are required, and for Dimensional Pal Storage, owner and locker matching
+t	{0} #{1}　{2}	{0} #{1}  {2}
+t	{0} ほか {1} 体	{0} and {1} more
+t	{0} を削除しますか？\n登録中の作業も解除します。保存するまで元のファイルは変更しません。	Delete {0}?\nCurrent assignments will also be cleared. Files stay unchanged until you save.
+t	{0}　変更できる項目を選ぶか「そのまま複製」を選択してください。	{0}  Select a field to vary or make an exact copy.
+t	{0}　空き枠を自動選択	{0}  Choose free slots automatically
+t	{0}　要確認の項目があります。「判定を見る」で内容を確認してください。	{0}  Some details need review. Open the validation report.
+t	{0}の枠のページを {1} 戻す　現在 {2} / {3}	{0}  Back {1} pages of slots  Page {2} / {3}
+t	{0}の枠のページを {1} 進める　現在 {2} / {3}	{0}  Forward {1} pages of slots  Page {2} / {3}
+x	性別は配合、個体値は能力に影響します。個体値は 0〜99 の別の値に変え、100 と未設定は維持します。	Gender affects breeding. IVs affect stats. IVs below 100 change to another value between 0 and 99. A value of 100 or an unset value stays as is.
+x	移動先	Move to
+x	複製先	Copy to
+x	選択した個体	Selected Pals
+x	選択個体の前のページ	Previous page
+x	選択個体の次のページ	Next page
+t	閲覧のみ {0} 体	Read-only Pals — {0}
+x	ゲームデータの準備が完了していません	Game data is not ready
+x	保存したゲームデータに対応表がありません	The cached game data has no mapping table
+x	画像の保存を確認できません	Could not verify the saved image
+x	画像の保存先が不正です	Invalid image destination
+x	確認結果を保存できません	Could not save the check results
+t	目標地点　{0}: {1}	Target location  {0}: {1}
+t	タマゴの抽選　{0} {1}: {2}	Egg draw  {0} {1}: {2}
+t	ボス戦: {0}	Boss fight: {0}
+t	配合アイテム: {0}	Breeding item: {0}
+t	地図の区画　{0}: {1}	Map region  {0}: {1}
+t	地図の地点　DT_PalSpawnerPlacement: {0}	Map point  DT_PalSpawnerPlacement: {0}
+t	地図の地点　{0} 件　{1}	Map points — {0}  {1}
+t	{0}　パル抽選数が不正です	{0}  Invalid number of Pal draws
+t	{0}　交換個数か価格が不正です	{0}  Invalid exchange quantity or price
+t	{0}　販売レベルが不正です　{1}〜{2} / {3}	{0}  Invalid sale level  {1}–{2} / {3}
+t	商人　{0}: {1}	Merchant  {0}: {1}
+t	商品表: {0}	Product table: {0}
+t	販売パル表: {0}	Pals for sale: {0}
+x	ノイズ画像のサイズが不正です	Invalid noise image dimensions
+x	マスク画像のサイズが不正です	Invalid mask image dimensions
+x	技の属性が範囲外です	Skill element out of range
+t	タマゴの抽選: {0}	Egg draw: {0}
+t	{0}　{1} 件　拡大して確認	{0}  Count {1}  Zoom in to inspect
+t	{0}　不明	{0}  Unknown
+t	{0}　{1}　{2}, {3}, {4}　地図で見る	{0}  {1}  {2}, {3}, {4}  View on map
+t	{0}　地点 {1}	{0}  Point {1}
+t	{0}　段階 {1}{2}{3}	{0}  Stage {1}{2}{3}
+t	{0}　段階 {1}　目標 {2}	{0}  Stage {1}  Objective {2}
+x	　地図で見る	  View on map
+x	地図　矢印キーで移動・Enter で中央を塗る	Map  Move with arrow keys and press Enter to paint the center
+x	地図　矢印キーで移動・Enter で中央を範囲の端に指定	Map  Move with arrow keys and press Enter to mark a corner at the center
+x	読み込めないグローバルパルボックスも原本のまま含みます。復元できない場合があります。	The original Global Palbox is included even if unreadable. You may be unable to restore it.
+x	ラッキー個体の追加技	Extra skill for Lucky Pals
+x	レベル習得	Learned by leveling up
+t	{0} 件を延長しました。上限を超える {1} 件は変更していません	Extended — {0}. Unchanged because they would exceed the limit — {1}.
+t	{0}の効果を延長できません　{1}	Cannot extend the effect of {0}  {1}
+x	上限を超えます	Exceeds the limit
+t	オス {0}%　メス {1}%	Male {0}%  Female {1}%
+t	レベルを {0} にする	Set level to {0}
+x	性別と個体値を抽選します。「指定」で生成前に決められます。初期HPは推定値です。習得技はレベルの目盛りに並び、マウスを重ねると内容を表示します。捕獲数・会話・クエスト進行は変わりません。	Gender and IVs are random unless you set them before creation. Initial HP is estimated. Hover over level markers for skills. Capture counts, dialogue and quests are unchanged.
+x	選んだ人物のレベルと生成先、体数を指定します。会話やクエストは進みません。	Choose the character's level, destination and quantity. This does not advance dialogue or quests.
+x	0%（メス 0%）　性別なし	0% (female 0%)  No gender
+t	{0}　Lv.{1}	{0}  Lv.{1}
+t	{0}　レア度 {1}	{0}  Rarity {1}
+t	{0}〜{1}（★0〜★{2}）	{0}–{1} (★0–★{2})
+t	、確率 {0}	, chance {0}
+x	で付く	 grants it
+x	に付く	 can have it
+t	ステータス（Lv.{0} は個体値 0〜100、強化・パッシブなし）	Stats at Lv.{0} (IVs 0–100, no upgrades or passives)
+x	ダンジョンのボス	Dungeon boss
+t	ドロップ{0}{1}	Drops {0}{1}
+t	ドロップ（{0}）	Drops ({0})
+x	ランク配合の抽選対象外	Excluded from rank-based breeding
+x	レイド	Raid
+x	中	Medium
+x	付与条件	How to obtain
+x	入手方法	How to obtain
+x	古代テクノロジー	Ancient Technology
+x	大	Large
+x	射撃	Ranged
+x	小	Small
+x	技術の分類	Technology type
+x	拠点のパル	Base Pals
+t	放浪商人　{0}	Wandering merchant  {0}
+x	本体の表からは確認できません	Unavailable in game tables
+x	枠の確率は不明	Unknown slot probability
+x	檻	Cage
+x	武器商人	Weapons merchant
+x	気絶	Stun
+x	炎属性	Fire
+x	睡眠	Sleep
+x	素材の合計（各 1 回分）	Total materials (one of each)
+x	自身	Self
+x	解放内容と素材（各 1 回分）	Unlocks and materials (one of each)
+x	訪問商人	Visiting merchant
+x	近接	Melee
+x	闘技場の商人	Arena merchant
+x	電力	Electricity
+t	［{0}］	[{0}]
+x	出現しません	Does not appear
+t	変異したとき {0}%　タマゴ 1 個あたり {1}%　{2}	{0}% of mutations  {1}% per egg  {2}
+x	大きい数字は突然変異が起きたときの割合です。古代文明の配合器では特別な突然変異も含みます。	The larger number is the chance given a mutation. The Ancient Hatchery also counts special mutations.
+t	約 {0} 個に 1 体	About 1 in {0} eggs
+x	1 回の指数 ÷ 発動間隔（騎乗中は待ちなし）	Power per use ÷ cooldown (no wait while mounted)
+x	1 発の指数 × 射撃間隔・弾数・リロードと溜め時間から求めた倍率	Power per shot × factor from fire interval, ammo, reload and charge time
+t	{0} / {1}　攻撃・属性ダメージに影響するもの	{0} / {1}  Affects attack and elemental damage
+x	× 相性倍率	× type multiplier
+t	×{0}〜{1}	×{0}–{1}
+x	×（1 ＋ 強化率）	× (1 + boost)
+t	×（Lv ＋ 1）の {0} 乗	× (Lv. + 1) to the power of {0}
+t	一致するとき ×{0}	Matching type ×{0}
+t	上限は {0} 個です。選択中のパッシブを外してください。	Limit {0}. Remove a selected passive.
+x	乱数の範囲	Random range
+t	威力 × {0} ÷ 100	Power × {0} ÷ 100
+x	威力と攻撃	Power and attack
+x	属性一致	Matching element
+x	属性強化	Element boost
+x	最終倍率	Final multiplier
+t	武器の攻撃力 × {0} ÷ 100 × 弱点部位 × 相性	Weapon attack × {0} ÷ 100 × weak spot × type
+x	火力指数	Damage index
+x	火力指数（各段階で小数を切り捨て）	Damage index (round down at each step)
+x	現在のレベルまで	Up to current level
+x	相性	Type matchup
+x	相手の防御は含みません。	Does not include the target's defense.
+x	近距離で散弾や矢がすべて当たる場合の目安です。	Estimate for close range when every pellet or arrow hits.
+t	（100 ＋ ポイント × {0}）×（1 ＋ 料理）	(100 + points × {0}) × (1 + food)
+x	矢印の先に有効。属性を選ぶと詳細へ移動します。	Strong against the element the arrow points to. Select an element to see details.
+x	ダメージ乱数の上限	Maximum damage roll
+x	ダメージ乱数の下限	Minimum damage roll
+x	ベビーシッター	Babysitter
+x	博士の手術の成功率と個体値の増減	Surgery success rate and IV changes
+x	孵化器の速度	Incubator speed
+x	手持ちの技のクールタイム倍率	Party skill cooldown multiplier
+x	技のレベル補正の指数	Skill level scaling exponent
+x	技の最終倍率	Final skill multiplier
+x	捕獲のレベル差と残り HP	Capture level difference and remaining HP
+x	捕獲の基本確率と揺れ	Base catch chance and shake
+x	測れません（	Unmeasurable (
+x	確かめられません（	Unverified (
+x	天落	Feybreak
+x	2 つの抽選では	With two draws
+x	HP を必ず含み、1/3 の確率で 3 つとも受け継ぐ	Always includes HP. A 1/3 chance to inherit all three.
+t	{0} 段目	Stage {0}
+t	{0}の釣り場{1}{2}{3}	{0} fishing grounds {1}{2}{3}
+t	{0}・{1}（重みの割合）	{0} · {1} (relative weight)
+t	{0}・第 {1} 波	{0} · Wave {1}
+t	{0}・難しさ {1}・{2}	{0} · Difficulty {1} · {2}
+x	この素材の累計	Cumulative quantity of this material
+x	パッシブと研究の加算）	Passive and research bonuses)
+x	ランク差	Rank difference
+x	ランク差による倍率	Rank difference multiplier
+x	ランク差による倍率は表から確認できません	Game tables do not show the rank difference multiplier
+x	状態異常ごとに加算（推定）	Added per status effect (estimate)
+x	補正を反映	Apply modifiers
+x	配合の抽選設定を確認できません	Breeding draw settings unavailable
+x	（1 ＋	(1 +
+t	v{0} の参考値：{1}　{2}	Reference value in v{0}: {1}  {2}
+t	{0} は突然変異で生まれる可能性があります。	{0} may hatch through mutation.
+t	{0}　{1}を外す	{0}  Remove {1}
+t	{0}　外す	{0}  Remove
+t	{0}　種族の入手方法　{1}	{0}  How to obtain this species  {1}
+t	{0}　種族の入手経路は未確認	{0}  No verified acquisition route
+t	{0}を指定	Select {0}
+x	スキルの取得元	Skill sources
+x	・選択中	 · Selected
+x	一覧をスクロールして行を選ぶと、各項目を確認できます。	Scroll the list and choose a row to see its fields.
+x	再読み込み	Reload
+x	子を指定して親を探す	Find parents for a child
+x	実行ファイルは未確認	Executable not verified
+x	所持数	Owned
+x	所持状況	Ownership
+x	手動確認	Manual check
+x	条件に合う項目がありません。検索と絞り込みを解除できます。	No matches. Clear the search and filters to see all entries.
+x	検索と絞り込みを解除	Clear search and filters
+t	相手の顔を選ぶと、親 {0} に入ります。きらめきの印は特殊配合です。	Select a portrait for parent {0}. Sparkles mark special breeding pairs.
+x	突然変異で孵化	Hatched through mutation
+x	要再確認	Recheck
+x	親と子を調べる	Parents and offspring
+t	通常配合では {0} は生まれません。親を 1 体外すと、{1} が生まれる相手を表示します。	{0} cannot hatch from this ordinary pairing. Remove one parent to see partners that can produce {1}.
+t	野生で捕獲（{0}）	Wild capture ({0})
+t	ピンの種類　{0}	Pin type  {0}
+x	値の入力を終えてからピンを変更してください	Finish entering the value before editing pins
+t	{0}　{1}。先に装備と習得技から外すか、レベルを戻してください	{0}  {1}. Remove it from equipped and learned skills first, or restore the level.
+x	この形態の入手経路を確認できません。スキルの一括解消では形態は変わりません	No verified way to obtain this form. Resolving skill issues does not change the form.
+x	ゲームデータを読み込めません。設定の「ゲームデータ」で「読み込み直す」を選んでください	Could not load game data. Choose Reload under Settings → Game data.
+x	ゲーム本体のバージョンを確認し、ゲームファイルの整合性を確認してから読み込み直してください	Check the game version and verify the game files before reloading.
+x	ラッキー個体の出現時にだけ付く追加技は 1 つまでです	A Lucky Pal can have only one extra move from spawning.
+x	レベルと累計経験値が一致しません。複製・取り込みでは元の値を維持します	Level and total XP do not match. Copies and imports retain the original values.
+x	捕獲したグランジーラの固定パッシブ	Fixed passive of a captured Panthalus
+t	{0}　空き枠がありません。先に外すか交換してください	{0}  No empty slots. Remove or replace a skill first.
+t	ハイ技の捕獲条件を本体から照合できません　{0}	Cannot verify High Skill capture conditions from game data  {0}
+t	{0} に書き込めません	Cannot write to {0}
+x	エディタのデータはセーブとは別のフォルダに保存してください	Store editor data in a separate folder from your saves
+x	セーブとは別のフォルダ	A folder separate from your saves
+x	保存先を記録するフォルダがありません	No folder for saving the destination
+t	{0} 番　{1}　{2} から {3}	Slot {0}  {1}  From {2} to {3}
+x	交換・減少	Replace or reduce
+t	#{0}　このタグで一覧を検索	#{0}  Filter the list by this tag
+t	#{0}　選択した個体からタグを外す	#{0}  Remove from selected Pals
+t	#{0}　選択した全員に付ける	#{0}  Add to all selected Pals
+t	{0}\n元のファイルを退避し、空の設定を作り直しますか？ 既存の削除保護は引き継がれません。	{0}\nBack up the original file and create empty settings? Existing deletion protection will not carry over.
+t	タグと削除保護を作り直しました。退避先　{0}	Recreated tags and deletion protection. Backup location  {0}
+t	タグと削除保護を読み込めません　{0}　{1}	Cannot load tags and deletion protection  {0}  {1}
+x	図鑑番号の接尾辞を読み取れません	Cannot read the Paldeck number suffix
+x	覇の捕獲レベルまたは出現条件が対応版と異なります	The Apex capture level or spawn conditions differ from the supported version
+x	覇の捕獲時に付くハイ技の構成が対応版と異なります	The High Skills granted on Apex capture differ from the supported version
+t	\nグローバルパルボックスの上書き先　{0}	\nGlobal Palbox overwrite destination  {0}
+t	\nワールドとは別の場所に指定したグローバルパルボックスを上書きします。\n{0}	\nThis will overwrite the Global Palbox specified outside the world folder.\n{0}
+t	\n保存は完了しました。保存済みの印を削除できませんでした　{0}	\nSaved, but could not remove the save marker  {0}
+t	グローバルパルボックスが 2 か所にあります。ワールドの隣のファイルを使いますか？\nはい　{0}\nいいえ　{1}\nキャンセルすると、グローバルパルボックスを開かずに続けます。	Two Global Palboxes found. Use the file next to the world?\nYes  {0}\nNo  {1}\nCancel to continue without opening a Global Palbox.
+x	ゲームデータを読み込み直し、同じセーブを開きました	Reloaded the game data and reopened the same save
+t	タグと削除保護を読み込めません。「タグ・削除保護」で退避して作り直せます　{0}　{1}	Could not load tags and deletion protection. Back up and reset under Tags and deletion protection  {0}  {1}
+t	{0}に空きが足りません。複数の個体は空き枠に順に移動します	Not enough space in {0}. Multiple Pals move into vacant slots in order.
+x	このセーブにグローバルパルボックスがありません	This save has no Global Palbox
+t	拠点 {0} の解放済みの枠は {1} 枠です。空きのある拠点を選んでください	Unlocked slots at base {0} — {1}. Choose a base with free slots.
+t	{0} ＋ {1} → {2}	{0} + {1} → {2}
+t	{0}　{1}　{2} 手順	{0}  {1}  Steps — {2}
+t	　{0} {1} 番	  {0} #{1}
+x	性別の指定なし	Any gender
+x	配合手順を表示	Show breeding steps
+t	\n上限は {0} に所持重量 1 ポイントごとに {1} を足した値で、パルのスキルやパッシブによる増減は含みません。	\nThe limit starts at {0} plus {1} per weight point. Pal skill and passive modifiers are excluded.
+x	\n重い品	\nHeavy items
+t	\n重さの分からない品 {0} 枠は含みません	\nExcluded slots with unknown item weights — {0}
+t	{0}　入れ替え予定	{0}  Swap pending
+t	{0}　変更できません	{0}  Cannot edit
+t	{0}　変更予定	{0}  Pending change
+t	{0}　最小	{0}  Minimum
+t	{0}　最高ランク	{0}  Highest rank
+t	{0}　未使用ポイントが足りません	{0}  Not enough unspent points
+t	{0}　未解放	{0}  Locked
+t	{0}　次のランクまで {1} pt	{0}  {1} pt to next rank
+t	{0}所持重量	{0} Weight
+x	　ここと入れ替えできます	  Can swap here
+x	　変更予定	  Pending change
+x	　押すと続けて入れ替え	  Click to swap again
+t	　超過 {0}	  Over by {0}
+x	　追加	  Add
+t	　通常分と追加分の合計 {0} / {1}	  Regular and extra slots {0} / {1}
+t	プレイヤー名　{0}　変更予定	Player name  {0}  Pending change
+x	万	×10,000
+x	使用できない枠です	Unavailable slot
+x	個別の変更予定がある枠です。先に反映するか変更を戻してください	This slot has a pending edit. Apply or undo it first.
+x	億	×100,000,000
+x	入れ替えを元に戻しました	Swap undone
+x	入れ替え予定の枠です。編集するには先に反映するか、入れ替えを戻してください	A swap is pending. Apply or undo the swap before editing this slot.
+x	別の枠を選んでください。空き枠同士は入れ替えられません	Choose a different slot. You cannot swap two empty slots.
+x	品の種類が枠に合いません	The item type does not fit this slot
+x	報酬の品は同じ入れ物の中でのみ移動できます	Reward items can only move within their current container
+t	所持重量（参考値）\n{0}	Weight (estimate)\n{0}
+t	武器 {0}	Weapon {0}
+x	空き	Empty
+x	読み取り専用の枠です	Read-only slot
+x	Extended mode を有効にする	Enable Extended mode
+t	　{0} / {1}	  {0} / {1}
+t	エディタのデータ　フォルダを選択　{0}	Editor data  Choose folder  {0}
+t	エディタのデータ　標準に戻す　{0}	Editor data  Restore default  {0}
+t	グローバルパルボックス　ファイルを選択　{0}	Global Palbox  Select file  {0}
+t	グローバルパルボックス　自動検出に戻す　{0}	Global Palbox  Restore automatic detection  {0}
+x	処理が終わるまで設定を変更したり閉じたりできません	Wait for the operation to finish before closing or changing settings
+x	動き	Motion
+x	絵・数値・地図をゲーム本体から作り直し、開いているセーブを再度読み込みます。	Rebuild images, values and maps from game files and reload the open save.
+t	編集モード　{0}	Edit mode  {0}
+x	起動・画面切替・ホバーや、覚醒、レア度、世界樹パッシブの演出を切り替えます。システムは Windows の「アニメーション効果」に従います。	Toggle startup, transition, hover, awakening, rarity and World Tree passive effects. System follows Windows animation settings.
+t	{0} 件の問題（表 {1}・値の違い {2}・不足 {3}・その他 {4}）	Issues — {0} (tables {1}, different values {2}, missing {3}, other {4})
+x	ゲームデータを更新できません。元のデータを維持しました	Could not update game data. Kept the original data.
+x	保存先の形式が違います	Invalid destination format
+t	元のゲームデータの退避先　{0}	Previous game data backed up to {0}
+x	地図の地点を読めません。設定の「ゲームデータ」で「読み込み直す」を選んでください	Cannot read map points. Choose Reload under Settings → Game data.
+x	画像の保存を確認できません。設定の「ゲームデータ」で「読み込み直す」を選んでください	Could not verify the saved images. Choose Reload under Settings → Game data.
+t	確認結果を保存できません: {0}	Cannot save check results: {0}
+x	読み込み中にゲーム本体が変更されました。もう一度お試しください	Game files changed during loading. Try again.
+x	プリセットの怪我・空腹・病気の指定が範囲外です	Preset injury, hunger or illness out of range
+x	個体値　攻撃 / 防御 / HP	IVs  Attack / Defense / HP
+x	（%）	 (%)
+t	手持ちパル・パルボックス・同じギルドの拠点にいるパルの{0}を最大まで回復しますか？\n蘇生と負傷・空腹・病気の治療は Extended mode で行います。\n保存までは「変更」で取り消せます。	Fully restore {0} for all Pals in the party, Palbox and bases of the same guild?\nRevival and treatment of injuries, hunger and illness require Extended mode.\nYou can undo this in Change before saving.
+x	負傷	Injury
+x	取得経路を確認できない技・パッシブを外し、配合で引き継げる数を超えた技を減らします。チェックを外した個体は変更しません。「変更」で個体を戻すと、一括解消より前の未保存の編集も取り消されます。	Remove skills and passives with no verified acquisition route, and reduce inherited skills to the breeding limit. Unchecked Pals stay unchanged. Reverting a Pal in Change also undoes its unsaved edits from before this operation.
+x	適用する個体を選択してください	Select Pals to apply changes to
+x	GlobalPalStorage.sav が見つかりません	GlobalPalStorage.sav not found
+t	{0} 件（{1} 体中）	{0} results (out of {1} Pals)
+t	{0}　{1}　{2}（範囲外）	{0}  {1}  {2} (out of range)
+x	　Extended mode 専用	  Extended mode only
+t	　要確認 {0} 件	  Needs review ({0})
+x	　閲覧のみ	  Read only
+x	パル次元ストレージが見つかりません	Dimensional Pal Storage not found
+x	図鑑の読み込みを待っています	Waiting for the guide to load
+x	拠点レベルで未解放の枠	Slot locked at the current base level
+x	移動先の保管場所を選んでください	Select a storage destination
+x	ピンは X,Y,種類(0〜15) の順に入力してください	Enter X,Y,type (0–15) for the pin
+x	削除するピン番号を確認してください	Check the pin number to remove
+t	復元した保管データを読み込めません　{0}	Cannot read restored storage  {0}
+x	名称未設定	Untitled
+t	作業速度 −{0}%	Work speed −{0}%
+x	作業速度の補正を確認できません	Cannot verify work speed modifiers
+x	負傷・空腹の解除を確認できません	Cannot verify that injury and hunger were cleared
+t	{0}　会話と進行の再現には推定を含みます　{1}　対象ID={2}　報酬ID={3}	{0}  Dialogue and progression are partly inferred  {1}  Target ID={2}  Reward ID={3}
+x	初回受注のみ可能	Only accepting for the first time is available
+x	初回受注可能。提示には HP が残っている個体が必要です	You can accept the request. Showing a Pal requires positive HP.
+x	受注と提示は Extended mode 専用	Accepting and showing require Extended mode
+x	提示には HP が残っている個体が必要です	The Pal must have HP left to be shown
+x	提示不可	Cannot show
+x	パルの提示条件と報酬を照合できません　DT_PalDisplayNPCData	Cannot verify Pal requirements and rewards  DT_PalDisplayNPCData
+x	待機時間が未設定です	Wait time not set
+x	襲撃が進行中です	Raid in progress
+x	襲撃の待機時間が対象範囲外です	Raid wait time out of range
+t	野営地 {0}・{1} のレベル	Camp {0} · Level of {1}
+x	ダンジョンの再出現時刻が範囲外です	Dungeon respawn time out of range
+t	接続済み。ボス状態 {0}。{1}　{2}	Connected. Boss state {0}. {1}  {2}
+x	通常ダンジョン	Normal dungeon
+t	{0}　{1} 体　経過 {2} 分。帰還判定と抽選はゲーム内です。\nパルボックス　{3}	{0}  Pals — {1}  Elapsed — {2} min. The game determines return and rewards.\nPalbox  {3}
+x	ほかのメンバーの施設または合同の遠征に派遣中です。ゲーム内で帰還させてください。	Deployed at another member's facility or on a joint expedition. Recall in game.
+x	パルボックスの通し番号を空白で区切ってください	Separate Palbox slot numbers with spaces
+x	個別派遣にはこの通し番号を使います。「パルの個性」の「遠征候補から除外」で変更できます。	Use this slot number for manual dispatch. Change exclusion from expedition candidates under Pal traits.
+t	拠点のパルを扱う権限がありません。　{0}	You do not have permission to manage base Pals.  {0}
+x	遠征の解放条件の形式が異なります	Unexpected expedition unlock format
+x	遠征先番号	Expedition destination number
+x	遠征先番号は半角の数字で入力してください	Enter the destination using digits 0–9
+x	インベントリ	Inventory
+x	ジャンプ	Jump
+x	スフィア投げ	Throw sphere
+x	パル召喚	Summon Pal
+x	ホストの端末の記録	Host device records
+x	マップとローカルの端末記録はホストを選ぶと編集できます。	Select the host to edit the map and local device records.
+x	リロード	Reload
+t	地点 {0}	Location {0}
+x	操作	Controls
+x	武器切替	Change weapon
+x	経過日数とダンジョン再出現の残り時間を維持。野外イベントの待ち時間は変わります。Extended mode 専用	Preserves elapsed days and time until dungeon respawn. Field event wait times will change. Extended mode only.
+x	この拠点の監視台で変更できます	Adjustable at this base's Monitoring Stand
+x	使用できる監視台を確認できません。変更は Extended mode 専用です	No usable Monitoring Stand verified. Changes require Extended mode.
+t	未確認の研究（{0}）	Unverified research ({0})
+x	本体の襲撃候補または補正を確認できません	Cannot verify raid candidates or modifiers
+x	ハードコアの難易度は変更できません	Hardcore difficulty cannot be changed
+x	画面にあるプリセット対象の値をまとめて設定します。個別に変更するとカスタムになります。拠点の上限は下げません。	Applies all visible preset values. Editing an individual setting switches to Custom.
+x	難易度のプリセットに連動します	Linked to the difficulty preset
+x	個人ピンの追加・削除	Add or remove a personal pin
+x	地上の地図で地点を指定。直接入力は X,Y,種類（0〜15）、削除は -番号。複数は空白区切り。	Select a point on the surface map or enter X,Y,type (0–15). To remove a pin, enter its number with a minus sign.
+x	本体の個人ピン上限を確認できません	Cannot verify the personal pin limit
+t	個別の捕獲記録と捕獲した種類数が一致しません　{0} / {1}	Individual capture records and species count disagree  {0} / {1}
+x	捕獲した種類数は個別の捕獲記録と分けて反映してください	Apply the number of captured species separately from individual capture records
+x	覇	Apex
+x	討伐済みかどうかを変えるには Extended mode が必要です	Changing defeat status requires Extended mode
+x	高難易度	High difficulty
+x	Level.sav が重複しています	Duplicate Level.sav files
+x	Players フォルダがありません	Missing Players folder
+x	Players フォルダが重複しています	Duplicate Players folders
+t	{0} の読み取り専用属性を解除してください	Clear the read-only attribute of {0}
+t	保存の中断記録を確認できません　{0}	Cannot check for an interrupted save  {0}
+x	元に戻しました	Reverted
+t	元に戻せなかったファイルがあります（{0}）。バックアップから戻してください	Could not restore some files ({0}). Restore from a backup.
+t	前回の保存済みの印を削除できません　{0}	Cannot remove the previous save marker  {0}
+x	外部の変更を検出しました	External changes detected
+x	復旧結果が一致しません	Restored data does not match
+t	{0}　基礎経験値 {1} ・ Extended mode 専用	{0}  Base XP {1} · Extended mode only
+t	「{0}」の完了が必要です	Complete "{0}" first
+t	後続の「{0}」がすでに進んでいます	The following quest "{0}" has already progressed
+x	未確認の依頼	Unverified quest
+t	SANの減少 {0}%	SAN decrease {0}%
+x	先に料理を選んでください	Select a dish first.
+x	捕獲できない種族です。どちらのモードでも生成できません	This species cannot be caught or created in either mode.
+t	空き枠が {0} 枠足りません	Free up {0} more slots.
+x	WorldOption.sav がないため人数の上限と再加入の待ち時間を確認できません	WorldOption.sav is missing. Cannot check the member limit or the waiting period for rejoining.
+t	{0}に移行　#{1}	Transfer to {0}  #{1}
+t	{0}をゲストとして移行	Transfer {0} as a guest
+x	交代できるメンバーがいません。ほかのメンバーのセーブを確認してください。	No eligible members. Check the other members' saves.
+x	個体ID、所有者またはセーブ形式を確認できません	Cannot verify the instance ID, owner or save format.
+x	先にギルドマスターを交代してください	Transfer guild leadership first.
+x	別のプレイヤーが所有しています	Owned by another player.
+x	移行元に作業・建築・パル次元ストレージの参照があります。ゲーム内で作業を解除し、建築物とパル次元ストレージの所有を確認してください	The source guild still has work, building or Dimensional Pal Storage links. End work assignments in the game and check building and storage ownership.
+x	遠征中です。ゲーム内で帰還させてください	On an expedition. Recall in the game first.
+x	同じ種類の装備形式を確認できないため新規追加できません	Cannot add equipment without a matching equipment format.
+x	未解放の枠です。空き枠への移動のみ可能です	Locked slot. You can only move its contents to an empty slot.
+x	複数のプレイヤーが同じ個人用収納を参照しています	Multiple players share a reference to the same personal storage.
+x	セットに品目名のない枠または数量 0 の枠があります	A slot in this set has no item name or a quantity of zero.
+x	使用中のキーの重複	Duplicate key binding
+x	全ワールド共通。オフにするとボタンを押さずに音声が送信される場合があります。	Applies to all worlds. Turning this off may send voice audio without a button press.
+x	全ワールド共通。ゲーム内で割り当てを確認してください。	Applies to all worlds. Check the bindings in the game.
+x	全ワールド共通。保存済みのUIキーのみ。Extended mode 専用。既定キーとの競合はゲーム内で確認してください。	Applies to all worlds. Saved UI bindings only. Extended mode only. Check for conflicts with default keys in the game.
+x	LevelMeta.sav を Level.sav と同じフォルダに置いてください	Place LevelMeta.sav in the same folder as Level.sav.
+t	Lv.{0}　{1} {2} pt	Lv. {0}  {1} {2} pt
+x	WorldOption.sav の禁止テクノロジー一覧を確認できません	Cannot check the disabled technologies in WorldOption.sav.
+t	{0} の前提技術「{1}」が必要です	{0} requires the technology “{1}”.
+t	{0} は {1}【覇】の討伐記録を確認できません	Cannot verify the defeat of {1} [Apex] for {0}.
+x	　ワールド設定により無効	  Disabled in world settings
+x	　前提研究を確認できません	  Cannot verify research requirements
+t	　研究 {0}　{1}	  Research {0}  {1}
+t	　討伐 {0}{1}	  Defeat {0}{1}
+x	【覇】	 [Apex]
+t	スキン {0}	Skin {0}
+x	前提技術	Required technology
+x	外見の色が範囲外です	Appearance color out of range.
+x	対象パル	Target Pal
+x	必要経験値と未使用ポイントを自動調整。レベルや最大HPを下げても現在HPは変わりません	Adjusts required EXP and unspent points. Lowering the level or maximum HP leaves current HP unchanged.
+x	負の能力値ポイントがあるためレベルと割り振りを変更できません	Negative stat points prevent changes to level and point allocation.
+x	　Standard mode では現在の目的をすべて達成してから次の段階へ進めます	  In Standard mode, complete all current objectives to advance.
+x	　加入会話へ進むにはボックスに 2 枠の空きが必要です	  Free up two Palbox slots to start the recruitment dialogue.
+t	先に「{0}」をゲーム内で完了してください	Complete “{0}” in the game first.
+t	後続の「{0}」がすでに完了しています	The follow-up quest “{0}” is already complete.
+t	関連する覚醒・再加入依頼「{0}」が進行中です	Related awakening or rejoining quest “{0}” in progress.
+t	{0} には「{1}」の完了が必要です	{0} requires completion of “{1}”.
+t	{0} には該当する塔の通常討伐記録が必要です	{0} requires a recorded victory at the corresponding tower on normal difficulty.
+t	前提「{0}」 ・ 	Requires “{0}” · 
+x	加入会話へ進むにはボックスに 2 枠の空きが必要です	Free up two Palbox slots to start the recruitment dialogue.
+x	完了記録のみ ・ 報酬なし ・ Extended mode 専用	Completion record only · No rewards · Extended mode only
+x	完了記録のみ。解除するとゲーム内で再受注・報酬の再取得が可能になる場合があります。Extended mode 専用	Completion record only. Clearing it may let you restart the quest and collect rewards again in the game. Extended mode only.
+x	後続クエストまたは特殊な進行を保護	Follow-up quests or special progress protected
+x	条件形式が未確認または受注・完了が重複しています	Unverified condition format or duplicate active or completed quest.
+x	関連する依頼	Related quests
+x	ゲーム内で確認	Check in the game
+t	パルを見せる依頼 {0}	Show a Pal quest {0}
+t	依頼 {0}	Quest {0}
+x	旧経験値表 DT_PalExpTable_V1 を確認できません	Cannot verify the legacy EXP table DT_PalExpTable_V1.
+t	隠し依頼 {0}	Hidden quest {0}
+t	手持ち {0} のレベルと経験値が一致しません。手持ちから外して受け取ってください	Level and EXP do not match for {0}. Remove this Pal from your party before claiming.
+t	Standard mode では読み込み時に条件を満たした報酬だけ受け取れます　{0}　{1} / {2}	In Standard mode, only rewards earned when the save was loaded can be claimed.  {0}  {1} / {2}
+x	実績報酬を保護中	Achievement rewards protected
+x	料理依頼を保護中	Cooking quests protected
+t	本体の表を確認できません　{0}	Cannot verify game data  {0}
+x	経験値表の残りが不足	Not enough entries left in the EXP table
+t	プレイヤーとワールドの個体情報が一致しません　{0}	Player and world character data do not match  {0}
+x	プレイヤーのレベルを確認できません	Cannot verify player level.
+t	{0} の入力を確認してください	Check the value for {0}.
+t	{0} は {1} 〜 {2} の範囲で入力してください	Enter a value between {1} and {2} for {0}.
+t	{0} は整数で入力してください	Enter a whole number for {0}.
+t	{0} は読み取り専用です	{0} is read-only.
+x	ギルド操作・遠征・新設と解体・最終報告・加入と復帰・手持ち切替は 1 件ずつ反映してください	Apply guild actions, expeditions, construction, demolition, final reports, recruitment, rejoining and party changes one at a time.
+x	入れ替える枠の品物・数量・耐久は別に反映してください	Apply changes to the item, quantity and durability separately from a slot swap.
+x	回復・プリセットのセット操作・他の状態変更は分けて反映してください	Apply healing, preset sets and other status changes separately.
+x	報酬の受取とレベル・経験値・獲得倍率・能力値・スキル・技術ポイントは別に反映してください	Apply rewards separately from changes to level, EXP, multipliers, stats, skills or technology points.
+x	孵化時間は 0.5 時間刻みで入力してください	Enter incubation time in half-hour increments.
+x	探索と記録	Exploration and records
+t	グローバルパルボックスは未選択です。開き直して使用するファイルを選んでください。設定の指定先　{0}	No Global Palbox selected. Reopen the save and select a file. Configured path  {0}
+t	DT_MapObjectNameText　{0}	DT_MapObjectNameText  {0}
+x	LocalData.sav の建築パレットを確認できません。一括塗装と色の編集を保護しています	Cannot verify the building palette in LocalData.sav. Bulk painting and color editing are locked.
+t	WorldOption.sav・DT_BuildObjectDataTable　{0}	WorldOption.sav · DT_BuildObjectDataTable  {0}
+t	{0}　生育中・0〜9999。収穫期への移行はゲーム内で行います	{0}  Growing · 0–9999. Advance to harvest in the game.
+x	対象の建築名がありません	Missing building name.
+x	建築数の上限	Building limit
+x	建築物の名称	Building name
+x	確認できません	Cannot verify
+x	X,Y は整数、接地Z は候補から指定してください	Enter whole numbers for X and Y and select ground Z from the list.
+x	上限を確認	Check limit
+x	同じ種類の設備が拠点内の設置上限に達しています	This base has reached the limit for this type of facility.
+x	建築数の上限を確認できません	Cannot verify the building limit.
+x	拠点の建築数がワールド設定の上限に達しています	This base has reached the building limit set in world settings.
+x	本体の同種設備の設置上限を確認できません	Cannot verify the game's limit for this type of facility.
+x	設備データの長さが異なります	Facility data lengths differ.
+x	階層図を書き込めません	Cannot write the hierarchy diagram.
+x	DT_BuildObjectDataTable の建築物を確認できません	Cannot verify this building in DT_BuildObjectDataTable.
+t	UE 座標 (cm)　支持材 #{0}　中心 X {1}・Y {2} から半径 {3} cm 内の床・土台。地形と経路は未判定。	UE coordinates (cm)  Support #{0}  Floors and foundations within {3} cm of X {1}, Y {2}. Terrain and paths unchecked.
+x	建築物の上限を確認できません	Cannot verify the building limit.
+x	不明な状態は変更できません	Unknown states cannot be changed.
+x	タグを追加	Add tag
+t	\n除外した項目\n{0}	\nExcluded items\n{0}
+x	WorldOption.sav がないためワールド設定は編集できません	WorldOption.sav is missing. World settings cannot be edited.
+t	{0}　{1}　値を入力	{0}  {1}  Enter a value
+t	{0}　{1}　変更できません	{0}  {1}  Locked
+t	{0}　この変更を戻す	{0}  Undo this change
+t	{0}　候補を閉じる	{0}  Close suggestions
+t	ワールド設定 {0} 件を変更予定に追加しました。差分を確認してください{1}	Queued {0} world setting changes. Review the differences.{1}
+t	一緒に反映できない組み合わせが {0} 件あります。変更予定を確認してください	{0} combinations cannot be applied together. Review pending changes.
+x	予定なし	None pending
+x	先に品物を選んでください	Select an item first.
+x	入れ替え予定の枠は編集できません	Slots queued for a swap cannot be edited.
+x	入力対象が変わったため、値を反映しませんでした	The target changed. The value was not applied.
+x	再出現	Respawn
+x	収納先	Storage destination
+x	品物	Item
+x	変更予定はありません	No pending changes
+x	完了記録を解除しますか？ ゲーム内で再受注・報酬の再取得が可能になる場合があります。	Clear completion record? This may let you restart the quest and collect rewards again in the game.
+x	建築の種類	Building type
+x	数量	Quantity
+t	未使用ポイントと合計上限を確認してください。現在の上限は {0} です	Check unspent points and the total limit. Current limit  {0}
+x	未塗装	Unpainted
+t	読み込んだ設定による変更はありません{0}	No changes from imported settings{0}
+x	通常個体	Normal Pal
+t	{0} に戻す	Reset to {0}
+t	{0}　オス {1}%　メス {2}%	{0}  Male {1}%  Female {2}%
+t	{0}（範囲外）	{0} (out of range)
+t	保存時の HP {0} が推定最大 HP {1} を超えています	Saved HP {0} exceeds estimated maximum HP {1}.
+t	満腹度　{0}	Fullness  {0}
+x	画像なし	No image
+x	記録なし	No record
+t	連れ歩くとプレイヤーと同じ Lv.{0} として戦います	In your party, this Pal fights at your level (Lv. {0}).
+t	{0}　{1}を削除	{0}  Delete {1}
+t	{0}の適用時に順番をランダムにする　{1}	Shuffle when applying {0}  {1}
+t	プリセットのファイルを読めませんでした（{0}）。次に保存すると、元のファイルは別名で残します。	Could not read the preset file ({0}). The next save will keep the original under a different name.
+x	プリセットを保存しました	Preset saved
+x	プリセットを削除しました	Preset deleted
+x	適用時に順番をランダムにする	Shuffle on apply
+t	{0}　Lv.{1}　現在 Lv.{2}	{0}  Lv. {1}  Current Lv. {2}
+x	この個体の状態と編集モードでは変更できません	Locked for this Pal's status and editing mode.
+x	この個体は覚醒の条件を満たしていません	This Pal does not meet the awakening requirements.
+x	この種族では選べない性別です	This gender is unavailable for this species.
+x	これ以上変更できません	Limit reached
+x	変更できません	Locked
+x	育成	Training
+t	{0}　変更一覧	{0}  Changes
+t	{0}　装備不可	{0}  Cannot equip
+x	　Extended mode	  Extended mode
+x	処理中…	Working…
+t	変更予定が {0} 件あります。先に「検査して反映」を押してください	{0} changes pending. Select “Check and apply” first.
+t	要確認　{0} 体　Extended mode 専用　{1} 体　内訳を開く	Needs review  {0}  Extended mode only  {1}  Show details
+t	{0}　{1} → {2}　登録済みの拠点・作業枠を保護するため上限を下げられません	{0}  {1} → {2}  Cannot lower the limit below registered bases or assigned work slots.
+t	「{0}」の反映後の値が一致しません	The applied value for “{0}” does not match.
+t	ワールド設定の形式が不正です　{0} 行目・{1} 列目	Invalid world settings at line {0}, column {1}.
+x	反映後のワールド設定を確認できません	Cannot verify world settings after applying changes.
+x	孵化時間の数値表記が不正です	Invalid number format for incubation time.
+x	次のLv.	Next
+x	基礎	Base
+x	補正後	Adjusted
+x	捕獲した種類数を確認できません	Cannot verify the captured species count.
+t	{0} にする	Set to {0}
+t	レベル差 {0}	Level difference {0}
+x	シャドーラのショットガン	Dragostrophe’s Shotgun
+x	ダクネシスのパワーコンバータ	Daknesis’s Power Converter
+x	リオサージのサドル	Boltmane Saddle
+x	捕獲判定	Capture check
+x	孵化速度ボーナス	Hatching speed bonus
+x	ワールドを読み込めません	World cannot be loaded
+x	手持ち・ボックス・持ち物の欠けた入れ物を空で再作成	Recreate missing party, box and inventory containers empty
+x	同属性は軽減、無属性は軽減なし	Same element resists except Neutral
+x	植えた実	Planted fruit
+x	同属性のレア度	Same-element rarity
+x	植えた実 15、同属性のレア度 1 / 2 / 3 → 15 / 7 / 3、∅ 60、SkillCard_Psychokinesis 0	Planted fruit 15 · Same-element rarity 1 / 2 / 3 → 15 / 7 / 3 · ∅ 60 · SkillCard_Psychokinesis 0
+x	DynamicItemSaveData.ID ∉ DT_ItemDataTable → ワールドを読み込めません	DynamicItemSaveData.ID ∉ DT_ItemDataTable → World cannot be loaded
+x	炎 > 草, 氷 · 草 > 地 > 雷 > 水 > 炎 · 氷 > 竜 > 闇 > 無 · 同属性は軽減、無属性は軽減なし	Fire > Grass, Ice · Grass > Ground > Electric > Water > Fire · Ice > Dragon > Dark > Neutral · Same element resists except Neutral
+x	段階	Stage
+x	手順	Steps
+x	上限	Limit
+x	選択可	Available
+x	自動編成	Auto-select
+x	再加入	Rejoin
+x	製造	Production
+x	採集進捗	Gathering progress
+x	野営地	Camps
+x	色	Color
+x	高難度	Hard
+x	チュートリアル	Tutorial
+x	コマンド	Commands
+x	セーブ診断	Save health
+x	差分と復元	Compare and restore
+x	別ワールドから取り込む	Import from another world
+x	一括編集	Batch edit
+x	スマートボックス	Smart boxes
+x	進捗	Progress
+x	拠点配置	Base staffing
+x	ピン留め	Pins
+x	図鑑	Paldeck
+x	設計図	Blueprint
+x	元に戻す	Undo
+x	やり直す	Redo
+x	下書きを保存	Save draft
+x	下書きを開く	Open draft
+x	表示密度	Display density
+x	検索条件を保存	Save search
+x	検索	Search
+x	入力	Input
+x	保存	Save
+x	保存しました	Saved
+x	前へ	Previous
+x	次へ	Next
+x	比較	Compare
+x	プレビュー	Preview
+x	コピー	Copy
+x	取り込み	Import
+x	匿名レポート	Anonymous report
+x	バージョン	Version
+x	ゲームとサーバーを終了してください	Close the game and server
+x	パッシブ追加	Add passive
+x	パッシブ削除	Remove passive
+x	パッシブ置換	Replace passive
+x	技を忘れる	Forget move
+x	一括解消	Batch repair
+x	整理候補	Review duplicates
+x	配合候補	Breeding candidates
+x	両親の個体値	Parent IVs
+x	継承元	Donors
+x	育成済み	Trained
+x	正規	Standard
+x	条件付き	Conditional
+x	拡張	Extended
+x	不整合	Inconsistent
+x	新規生成	Generate new
+x	現在のみ	Current only
+x	ワールド設定	World settings
+x	スロット	Slot
+x	個体ID	Pal ID
+x	容量	Capacity
+x	所有者	Owner
+x	未割り当て	Unassigned
+x	参照切れ	Broken links
+x	保管データ	Storage data
+x	封印	Sealed
+x	作業指数	Work index
+x	準備完了	Ready
+x	警告	Warning
+x	選択数	Selected
+x	対応するPalworld	Supports Palworld
+x	保護・権限外	Locked
+t	全{0}体中{1}体に反映	Apply to {1} of {0}
+x	表示外の個体も対象です	Includes hidden Pals
+x	対象が変わりました。一括編集をやり直してください	The selection or its data changed. Start the batch edit again.
+t	{0}体に反映・未保存	{0} changed · Unsaved
+t	表示外 {0}	Hidden {0}
+x	比較の基準	Comparison reference
+x	未保存	Unsaved
+x	保存済み・再読込に失敗しました	Saved · Could not reopen
+x	クリックで移動元と移動先を選択	Click the source, then the destination
+x	元の順序	Original order
+x	表示分で再計算	Recalculate from shown items
+x	選択の内訳	Selection breakdown
+x	絞り込み条件	Filter criteria
+x	比較を固定	Pin comparison
+x	項目を転写	Transfer fields
+x	前の表示に戻る	Back to previous view
+x	問題を確認	Review issues
+x	変更ファイル	Changed files
+x	関連項目	Related items
+x	前提条件	Prerequisites
+x	通知履歴	Notification history
+x	移動先を選択	Select destination
+x	調整し直す	Readjust
+x	書き込み中	Writing
+x	再読み込み中	Reloading
+x	参照のみ	View only
+x	この個体に関係する項目	Items related to this Pal
+x	下書きと比較	Compare with draft
+x	表示設定を含める	Include display settings
+x	移動先を選択中。Escで中止	Selecting destination. Press Esc to cancel
+x	反映前	Before applying
+x	未確認の関連項目が残る場合があります	Some related items may remain unreviewed
+x	現在の選択から変更されました	Changed from the current selection
+x	変更を検査中	Checking changes
+x	表示順	Display order
+x	操作を選択	Select an action
+x	表示条件の変更は反映対象に影響しません	Changing display filters does not affect what will be applied
+x	設定ファイルが変更されました。開き直してください	The settings file changed. Reopen it before saving.
+x	読み込めない保管ファイルは原本のまま復元します	Unreadable storage files will be restored unchanged.
+x	別の保存先のグローバルパルボックス	Global Palbox from a different location

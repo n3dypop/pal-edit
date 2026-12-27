@@ -13,6 +13,26 @@ const LAB: &str = "研究";
 const PAIRS: &str = "MapProperty:StructProperty:StructProperty";
 const RAW: &str = "ArrayProperty:ByteProperty";
 
+fn raid_workers(levels: impl Iterator<Item = Option<u8>>) -> Option<(usize, f64)> {
+    // A level-one worker normally has no serialized Level property.
+    let mut levels: Vec<_> = levels.map(|level| level.unwrap_or(1)).collect();
+    let n = levels.len();
+    levels.sort_unstable();
+    Some((n, f64::from(*levels.get(n / 2)?)))
+}
+
+#[cfg(test)]
+#[test]
+fn raid_median_counts_workers_with_omitted_level() {
+    assert_eq!(
+        raid_workers([None, None, Some(50)].into_iter()),
+        Some((3, 1.))
+    );
+    assert_eq!(raid_workers([None].into_iter()), Some((1, 1.)));
+    assert_eq!(raid_workers([None, Some(20)].into_iter()), Some((2, 20.)));
+    assert_eq!(raid_workers(std::iter::empty()), None);
+}
+
 fn ranks(game: &Game) -> Option<Vec<(u32, u32)>> {
     let (names, d) = game.assets.table("DT_BaseCampLevelData").ok()?;
     let n = word(&d, 10)? as usize;
@@ -54,49 +74,37 @@ struct Topic {
 }
 
 fn research(g: &Game) -> Option<HashMap<String, Topic>> {
-    let (names, d) = g.assets.table("DT_LabResearchDataTable").ok()?;
+    let table = g.assets.data_table("DT_LabResearchDataTable").ok()?;
     let titles = labels(g, "DT_LabResearchText", 10).unwrap_or_default();
-    let n = word(&d, 10)? as usize;
-    let mut starts = d
-        .windows(2)
-        .enumerate()
-        .filter_map(|(i, bytes)| (bytes == [0x80, 0x2d]).then(|| i.checked_sub(8)).flatten())
-        .take(10_001)
-        .collect::<Vec<_>>();
-    if starts.len() != n || n > 10000 || starts.first() != Some(&14) {
+    if !(1..=10_000).contains(&table.rows.len()) {
         return None;
     }
-    starts.push(d.len() - 4);
     let mut catalog = HashMap::new();
-    for pair in starts.windows(2) {
-        let id = name(&names, &d, pair[0])?;
-        let row = d.get(pair[0] + 8..pair[1])?;
-        // First seven fields are present. A zero-mask bit for field 7
-        // denotes a root node, otherwise an FName references its parent.
-        if row.len() < 64 || row[2] & 127 != 0 || row[5] != 0 {
+    for (id, row) in &table.rows {
+        let title = row.get("TextId")?.text()?;
+        let amount = row.get("RequiredWorkAmount")?.number()?;
+        if !(100.0..=100_000_000.).contains(&amount) || amount % 100. != 0. {
             return None;
         }
-        let title = name(&names, row, 6)?;
-        let goal = word(row, 24)?;
-        if goal == 0 || goal > 100_000_000 || goal % 100 != 0 {
-            return None;
-        }
-        let previous = if row[2] & 128 == 0 {
-            Some(name(&names, row, 56)?)
-        } else {
-            None
+        let previous = match row.get("RequiredResearchId") {
+            None => None,
+            Some(value) if value.number() == Some(0.) => None,
+            Some(value) => value
+                .text()
+                .filter(|v| !matches!(*v, "None" | ""))
+                .map(str::to_owned),
         };
-        catalog.insert(
-            id.clone(),
-            Topic {
-                title: titles.get(&title.to_lowercase()).cloned().unwrap_or(id),
-                goal,
-                previous,
-            },
-        );
-    }
-    if catalog.len() != n {
-        return None;
+        let topic = Topic {
+            title: titles
+                .get(&title.to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| id.clone()),
+            goal: amount as u32,
+            previous,
+        };
+        if catalog.insert(id.clone(), topic).is_some() {
+            return None;
+        }
     }
     for t in catalog.values() {
         if let Some(k) = &t.previous
@@ -150,6 +158,48 @@ fn lab_progress(d: &[u8], lab: &Fields) -> Result<(LabProgress, String)> {
     r.take(4)?;
     r.done()?;
     Ok((progress, active))
+}
+
+// Only a finished, undamaged-enough stand attached to the same base
+// and guild enables the in-game work setting.
+fn monitoring_stands(d: &[u8], world: &Fields, guild: Guid) -> Result<HashSet<Guid>> {
+    let name = "MapObjectSaveData";
+    let (n, mut rows) = world
+        .get(name, "ArrayProperty:StructProperty")?
+        .reader(d)
+        .struct_array(name, "StructProperty:PalMapObjectSaveData")?;
+    let mut sites = HashSet::new();
+    for _ in 0..n {
+        let row = rows.fields()?;
+        if !matches!(
+            row.get("MapObjectId", "NameProperty")?.text(d)?.as_str(),
+            "BaseCampWorkHard" | "BaseCampWorkHard02" | "BaseCampWorkHard03"
+        ) {
+            continue;
+        }
+        let model = row
+            .get("Model", "StructProperty:PalMapObjectModelSaveData")?
+            .fields(d)?;
+        let mut raw = model.raw(d)?;
+        let bytes = raw.take(261)?;
+        raw.done()?;
+        if bytes[48..64] == guild
+            && i32::from_le_bytes(bytes[64..68].try_into()?) > 0
+            && model
+                .get(
+                    "BuildProcess",
+                    "StructProperty:PalMapObjectBuildProcessSaveData",
+                )?
+                .fields(d)?
+                .raw(d)?
+                .take(1)?
+                == [1]
+        {
+            sites.insert(bytes[32..48].try_into()?);
+        }
+    }
+    rows.done()?;
+    Ok(sites)
 }
 
 impl World {
@@ -247,7 +297,7 @@ impl Document<'_> {
                     .position(|&cap| cap == table[level])
                     .unwrap_or(level);
                 let detail = format!(
-                    "全 {} 拠点に共通。枠数を減らす変更は不可。通常モードはミッション達成時に 1 つ上げるだけ",
+                    "全 {} 拠点に共通。枠数を減らす変更は不可。Standard mode ではミッション達成時に 1 レベルだけ上げられます",
                     group.camps.len()
                 );
                 // Normal mode follows the game: one level up, and only once
@@ -302,8 +352,9 @@ impl Document<'_> {
                 .game
                 .assets
                 .data_table("DT_PalInvader")
-                .map(|t| t.rows)
-                .unwrap_or_default();
+                .ok()
+                .map(|t| t.rows);
+            let stands = monitoring_stands(d, world, selected.id).ok();
             let (n, mut r) = camps.map(d)?;
             let before = self.patch.delta;
             let mut seen = HashSet::new();
@@ -336,8 +387,14 @@ impl Document<'_> {
                 )? {
                     self.rename(tag, span, &text)?;
                 }
-                self.camp_modes(&f, &key, i, &ui)?;
-                self.raid_forecast(i, &invaders)?;
+                self.camp_modes(
+                    &f,
+                    &key,
+                    i,
+                    &ui,
+                    stands.as_ref().is_some_and(|s| s.contains(&key)),
+                )?;
+                self.raid_forecast(i, invaders.as_deref())?;
             }
             ensure!(
                 seen.len() == selected.camps.len(),
@@ -465,21 +522,34 @@ impl Document<'_> {
     fn raid_forecast(
         &mut self,
         i: usize,
-        invaders: &[(String, crate::assets::datatable::Value)],
+        invaders: Option<&[(String, crate::assets::datatable::Value)]>,
     ) -> Result<()> {
-        let mut levels: Vec<u8> = self
+        let levels = self
             .world
             .pals
             .iter()
             .filter(|p| p.location == super::super::Location::Camp(i))
-            .filter_map(|p| p.stats.level)
-            .collect();
-        if levels.is_empty() {
+            .map(|p| p.stats.level);
+        let Some((workers, median)) = raid_workers(levels) else {
             return Ok(());
-        }
-        levels.sort_unstable();
-        let median = f64::from(levels[levels.len() / 2]);
-        let offset = self.game.settings.get("InvadeGradeOffset").unwrap_or(0.);
+        };
+        let (Some(invaders), Some(offset)) = (
+            invaders,
+            self.game
+                .settings
+                .get("InvadeGradeOffset")
+                .filter(|n| n.is_finite()),
+        ) else {
+            self.add(
+                CLUB,
+                &format!("camp/{i}/raid"),
+                format!("拠点 {i} の襲撃グレード"),
+                "本体の襲撃候補または補正を確認できません",
+                "不明",
+                Control::ReadOnly,
+            )?;
+            return Ok(());
+        };
         let grade = (median + offset).max(1.);
         let num = |r: &crate::assets::datatable::Value, f: &str| {
             r.get(f).and_then(|v| v.number()).unwrap_or(0.)
@@ -522,7 +592,7 @@ impl Document<'_> {
             format!("拠点 {i} の襲撃グレード"),
             format!(
                 "作業パル {} 体の Lv 中央値 {}、補正 {:+}。この段階で来うる相手：{}{more}（地域で変わる）",
-                levels.len(),
+                workers,
                 median,
                 offset,
                 if names.is_empty() {
@@ -546,6 +616,7 @@ impl Document<'_> {
         key: &Guid,
         i: usize,
         ui: &HashMap<String, String>,
+        stand: bool,
     ) -> Result<()> {
         let d = self.data;
         let text = |k: &str, or: &str| {
@@ -586,8 +657,10 @@ impl Document<'_> {
                     })
                     .collect();
                 // Read only (Normal mode) shows the level's name, not its number.
-                let control =
-                    self.gated(true, Control::Choice(std::sync::Arc::new(choices.clone())));
+                let control = self.gated(
+                    !stand,
+                    Control::Choice(std::sync::Arc::new(choices.clone())),
+                );
                 let shown = if matches!(control, Control::ReadOnly) {
                     choices[usize::from(head[9])].1.clone()
                 } else {
@@ -597,7 +670,11 @@ impl Document<'_> {
                     CLUB,
                     &format!("camp/{i}/workhard"),
                     format!("拠点 {i} の働き方"),
-                    "ゲームでは監視台で変える　Extended mode 専用",
+                    if stand {
+                        "この拠点の監視台で変更できます"
+                    } else {
+                        "使用できる監視台を確認できません。変更は Extended mode 専用です"
+                    },
                     shown,
                     control,
                 )? {
@@ -671,9 +748,14 @@ impl Document<'_> {
             return Ok(());
         };
         let (progress, active) = lab_progress(self.data, lab)?;
-        let running = topics
-            .get(&active)
-            .map_or_else(|| "なし".to_owned(), |t| t.title.clone());
+        let locked = active != "None" && !active.is_empty();
+        let running = if locked {
+            topics
+                .get(&active)
+                .map_or_else(|| format!("未確認の研究（{active}）"), |t| t.title.clone())
+        } else {
+            "なし".to_owned()
+        };
         self.add(
             LAB,
             "lab/active",
@@ -699,26 +781,31 @@ impl Document<'_> {
                 .unwrap_or("なし");
             let detail = format!("{id}　必要作業量 {}　前提 {prev}", topic.goal);
             let pct = ((old as f64 * 100. / topic.goal as f64).floor() as i64).min(100);
-            let mut next = pct;
+            let mut work = old;
             if let Some(s) = self.add(
                 LAB,
                 &format!("lab/{id}"),
                 format!("{}（%）", topic.title),
                 detail,
                 pct,
-                Control::Number {
-                    min: 0,
-                    max: 100,
-                    step: 10,
+                if locked {
+                    Control::ReadOnly
+                } else {
+                    Control::Number {
+                        min: 0,
+                        max: 100,
+                        step: 10,
+                    }
                 },
             )? {
-                next = s.parse()?;
+                let next = s.parse::<i64>()?;
                 let value = (topic.goal as i64 / 100 * next) as f32;
+                work = value;
                 self.patch
                     .replace(off..off + 4, value.to_le_bytes().to_vec());
                 changes.insert(id.clone());
             }
-            values.insert(id, next);
+            values.insert(id, work);
         }
         if changes.is_empty() {
             return Ok(());
@@ -729,12 +816,14 @@ impl Document<'_> {
         );
         for (id, &progress) in &values {
             let topic = &topics[id];
-            if progress > 0
+            if progress > 0.
                 && let Some(previous) = topic.previous.as_ref()
                 && (changes.contains(id) || changes.contains(previous))
             {
                 ensure!(
-                    values.get(previous) == Some(&100),
+                    values
+                        .get(previous)
+                        .is_some_and(|&v| f64::from(v) >= f64::from(topics[previous].goal)),
                     "{} の前提研究「{}」が完了していません",
                     topic.title,
                     topics[previous].title

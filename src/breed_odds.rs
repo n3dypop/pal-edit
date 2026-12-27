@@ -15,6 +15,11 @@ pub struct Odds {
     pub active: Option<f64>,
 }
 
+pub(crate) fn valid_weights(weights: &[f64]) -> bool {
+    let total: f64 = weights.iter().sum();
+    total.is_finite() && total > 0. && weights.iter().all(|&w| w >= 0.)
+}
+
 fn choose(n: usize, k: usize) -> f64 {
     if k > n {
         return 0.;
@@ -39,12 +44,12 @@ pub fn odds(
         .flat_map(|l| l.iter())
         .map(String::as_str)
         .collect();
-    if !want_passives.is_empty() {
+    if !want_passives.is_empty() && valid_weights(inherit) && valid_weights(add) {
         let u = union.len();
         let t = want_passives.len();
         let carried = want_passives.iter().all(|w| union.contains(w.as_str()));
         let total: f64 = inherit.iter().sum();
-        let no_extra = add.first().copied().unwrap_or(0.) / add.iter().sum::<f64>().max(1e-9);
+        let no_extra = add.first().copied().unwrap_or(0.) / add.iter().sum::<f64>();
         let (mut all, mut exact) = (0., 0.);
         if carried && total > 0. {
             for (i, w) in inherit.iter().enumerate() {
@@ -104,6 +109,53 @@ mod tests {
         );
         assert!((o.passives.unwrap() - 1.).abs() < 1e-9);
         assert!((o.exact.unwrap() - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_blocked_and_large_parent_pools() {
+        let blocked = BTreeSet::from(["X".into()]);
+        let empty = s(&[]);
+        let a = s(&["A", "B", "C", "D"]);
+        let b = s(&["D", "E", "X"]);
+        let p = odds(
+            [&empty, &empty],
+            [&empty, &empty],
+            &a,
+            &s(&["X"]),
+            &blocked,
+            &[1.],
+            &[1.],
+        );
+        assert_eq!(
+            (p.passives, p.exact, p.active),
+            (Some(0.), Some(0.), Some(0.))
+        );
+        let p = odds(
+            [&a, &b],
+            [&a, &b],
+            &a,
+            &s(&["X"]),
+            &blocked,
+            &[0., 0., 0., 1.],
+            &[1.],
+        );
+        assert_eq!(
+            (p.passives, p.exact, p.active),
+            (Some(1. / 15.), Some(1. / 15.), Some(0.))
+        );
+        let p = odds([&a, &b], [&a, &b], &[], &s(&["E"]), &blocked, &[1.], &[]);
+        assert_eq!(p.active, Some(0.2));
+    }
+
+    #[test]
+    fn missing_draw_does_not_hide_valid_active_odds() {
+        let a = s(&["A"]);
+        for bad in [&[][..], &[0.], &[-1., 2.], &[f64::INFINITY], &[f64::NAN]] {
+            for (i, r) in [(bad, &[1.][..]), (&[1.][..], bad)] {
+                let o = odds([&a, &[]], [&a, &[]], &a, &a, &BTreeSet::new(), i, r);
+                assert_eq!((o.passives, o.exact, o.active), (None, None, Some(1.)));
+            }
+        }
     }
 
     #[test]

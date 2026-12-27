@@ -41,7 +41,7 @@ impl Route {
     pub fn label(self) -> &'static str {
         match self {
             Self::Breeding => "配合",
-            Self::BossBirth => "配合でボス個体になる",
+            Self::BossBirth => "配合でアルファパルになる",
             Self::Mutation => "突然変異",
             Self::SpecialMutation => "古代文明の配合器の特別な突然変異",
         }
@@ -86,6 +86,16 @@ impl Hatch {
         mutation: &Mutation,
         boss_rate: f64,
     ) -> Self {
+        Self::with_bonus(forms, bred, mutation, boss_rate, 0.)
+    }
+
+    pub fn with_bonus<'a>(
+        forms: Vec<Form>,
+        bred: impl Iterator<Item = &'a str>,
+        mutation: &Mutation,
+        boss_rate: f64,
+        max_bonus: f64,
+    ) -> Self {
         let index = forms
             .iter()
             .enumerate()
@@ -103,24 +113,32 @@ impl Hatch {
                 list.push((route, from.to_owned()));
             }
         };
-        for x in bred {
+        let rules = &mutation.rules;
+        let ordinary = rules.chance(0., 0.) < 1.;
+        let can_mutate = rules.chance(max_bonus, 0.) > 0.;
+        for x in bred.filter(|_| ordinary) {
             let x = low(x);
-            add(&mut h, x.clone(), Route::Breeding, &x);
+            let boss = h.rare(&x).filter(|id| *id != x).map(str::to_owned);
+            if boss_rate < 1. || boss.is_none() {
+                add(&mut h, x.clone(), Route::Breeding, &x);
+            }
             if boss_rate > 0.
-                && let Some(b) = h.rare(&x).map(str::to_owned)
+                && let Some(b) = boss
             {
                 add(&mut h, b, Route::BossBirth, &x);
             }
         }
         let reachable = mutation.reachable();
-        if mutation.rules.rate > 0. {
+        if can_mutate {
             for (x, _) in &reachable {
                 let at = h.mutation_form(x);
                 add(&mut h, at, Route::Mutation, x);
             }
         }
-        let rules = &mutation.rules;
-        if rules.special_rate > 0. && reachable.iter().any(|r| r.1 <= rules.special_threshold) {
+        if can_mutate
+            && rules.special_rate > 0.
+            && reachable.iter().any(|r| r.1 <= rules.special_threshold)
+        {
             for (x, _) in mutation.special_draw() {
                 let at = h.special_form(x);
                 add(&mut h, at, Route::SpecialMutation, x);
@@ -213,6 +231,26 @@ mod tests {
             tribe: tribe.into(),
             boss,
             apart,
+        }
+    }
+    #[test]
+    fn boss_rate_endpoints() {
+        let mut m = Mutation::default();
+        m.rules.rate = 0.;
+        for rate in [0., 0.05, 1.] {
+            let h = Hatch::build(
+                vec![
+                    form("a", "a", false, false),
+                    form("boss_a", "a", true, false),
+                    form("b", "b", true, false),
+                ],
+                ["a", "b"].into_iter(),
+                &m,
+                rate,
+            );
+            assert_eq!(h.can_hatch("a"), rate < 1.);
+            assert_eq!(h.can_hatch("boss_a"), rate > 0.);
+            assert_eq!(h.routes("b").len(), 1);
         }
     }
     #[test]

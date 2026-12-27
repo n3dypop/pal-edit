@@ -17,7 +17,7 @@ use std::sync::Mutex;
 const MAGIC: &[u8; 8] = b"PALKEEP\0";
 /// Raised whenever the layout, or what a start needs from the game,
 /// changes: an older copy is then made again.
-const FORMAT: u32 = 12;
+const FORMAT: u32 = 16;
 
 /// What tells whether a copy fits the game, read before the rest.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -57,6 +57,7 @@ struct Manifest {
 pub(super) struct Kept {
     head: Head,
     file: Mutex<File>,
+    misses: Mutex<std::collections::BTreeSet<String>>,
     base: u64,
     files: HashMap<String, Entry>,
     listed: HashMap<(String, String), Vec<String>>,
@@ -64,23 +65,125 @@ pub(super) struct Kept {
 }
 
 type Maps = (HashMap<String, String>, HashMap<(String, String), String>);
-static MISSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Files asked of the kept copy that it does not hold, for checks.
-pub fn misses() -> Vec<String> {
-    MISSES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub(crate) fn valid_version(s: &str) -> bool {
+    s.len() <= 64
+        && s.split('.').count() == 4
+        && s.split('.')
+            .all(|n| n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok())
 }
 
-/// The size and change time of the game's PAK.
+pub(crate) fn older(candidate: &str, version: &str) -> bool {
+    let numbers = |s: &str| {
+        s.split('.')
+            .filter_map(|v| v.parse::<u32>().ok())
+            .collect::<Vec<_>>()
+    };
+    valid_version(candidate) && valid_version(version) && numbers(candidate) < numbers(version)
+}
+
+const TMP_PREFIX: &str = ".pal-edit-cache-";
+
+pub(crate) fn temporary(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(TMP_PREFIX)
+        .rand_bytes(12)
+        .tempfile_in(dir)
+}
+
+pub(crate) fn expired_temp(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .and_then(|s| s.strip_prefix(TMP_PREFIX))
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 7 * 86400)
+}
+
+fn matches_name(path: &Path, version: &str) -> bool {
+    valid_version(version)
+        && path
+            .file_name()
+            .is_some_and(|f| f == std::ffi::OsStr::new(&format!("source-{version}.bin")))
+}
+
+/// A cheap, opaque cache key, shared by extracted tables, pictures and
+/// timings. Installers can preserve the old mtime on replacement. Include
+/// file identity and filesystem change time without scanning a 40 GB PAK.
 pub fn stamp(pak: &Path) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(pak).ok()?;
-    let time = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some((meta.len(), time))
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let file = File::open(pak).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut key = DefaultHasher::new();
+    meta.modified().ok()?.hash(&mut key);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        };
+        let mut basic = FILE_BASIC_INFO::default();
+        let mut id = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: both calls use the open file's handle and the documented
+        // output structure for that query. No pointer escapes either call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut basic).cast(),
+                std::mem::size_of_val(&basic) as u32,
+            ) != 0
+                && GetFileInformationByHandle(file.as_raw_handle(), &mut id) != 0
+        };
+        if ok {
+            (
+                basic.ChangeTime,
+                id.dwVolumeSerialNumber,
+                id.nFileIndexHigh,
+                id.nFileIndexLow,
+            )
+                .hash(&mut key);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut key);
+    }
+    Some((meta.len(), key.finish()))
+}
+
+#[test]
+fn same_size_and_restored_mtime_do_not_reuse_the_previous_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("example.pak");
+    std::fs::write(&path, b"old")?;
+    let mtime = path.metadata()?.modified()?;
+    let before = stamp(&path).unwrap();
+    assert_eq!(stamp(&path), Some(before));
+    let replacement = dir.path().join("update");
+    std::fs::write(&replacement, b"new")?;
+    File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(mtime)?;
+    std::fs::rename(&replacement, &path)?;
+    assert_eq!(mtime, path.metadata()?.modified()?);
+    assert_ne!(Some(before), stamp(&path));
+    let current = stamp(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, b"two")?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(mtime)?;
+    assert_ne!(Some(current), stamp(&path));
+    Ok(())
 }
 
 fn dir() -> Option<PathBuf> {
@@ -88,6 +191,9 @@ fn dir() -> Option<PathBuf> {
 }
 
 fn file_for(version: &str) -> Option<PathBuf> {
+    if !valid_version(version) {
+        return None;
+    }
     Some(dir()?.join(format!("source-{version}.bin")))
 }
 
@@ -103,6 +209,25 @@ fn read_head(f: &mut File) -> Result<Head> {
     let mut head = vec![0; len as usize];
     f.read_exact(&mut head)?;
     Ok(serde_json::from_slice(&head)?)
+}
+
+fn check_crc(f: &mut File) -> Result<()> {
+    let len = f
+        .metadata()?
+        .len()
+        .checked_sub(4)
+        .context("保存したゲームデータが壊れています")?;
+    let mut body = flate2::CrcReader::new(f.take(len));
+    std::io::copy(&mut body, &mut std::io::sink())?;
+    let crc = body.crc().sum();
+    let mut trailer = [0; 4];
+    f.read_exact(&mut trailer)?;
+    ensure!(
+        crc.to_le_bytes() == trailer,
+        "保存したゲームデータが壊れています"
+    );
+    f.rewind()?;
+    Ok(())
 }
 
 fn read_u64(f: &mut impl Read) -> Result<u64> {
@@ -126,7 +251,8 @@ pub fn find(pak: &Path, language: &str) -> Option<(PathBuf, Head)> {
         else {
             continue;
         };
-        if head.pak_len == len
+        if matches_name(&e.path(), &head.version)
+            && head.pak_len == len
             && head.pak_time == time
             && head.languages.iter().any(|l| l == language)
         {
@@ -144,10 +270,19 @@ pub fn forget(version: &str) -> std::io::Result<()> {
     }
 }
 
+pub(super) fn verify(path: &Path) -> Result<()> {
+    Kept::open(path).map(|_| ())
+}
+
 impl Kept {
     pub(super) fn open(path: &Path) -> Result<(Self, Maps)> {
         let mut f = File::open(path).with_context(|| format!("{} を開けません", path.display()))?;
+        check_crc(&mut f)?;
         let head = read_head(&mut f)?;
+        ensure!(
+            matches_name(path, &head.version),
+            "保存したゲームデータの形式が違います"
+        );
         let len = read_u64(&mut f)?;
         ensure!(len <= 256 << 20, "保存したゲームデータが壊れています");
         let mut body = vec![0; len as usize];
@@ -160,6 +295,7 @@ impl Kept {
             Self {
                 head,
                 file: Mutex::new(f),
+                misses: Default::default(),
                 base,
                 files: m.files.into_iter().map(|e| (e.path.clone(), e)).collect(),
                 listed: m.listed.into_iter().map(|(d, s, l)| ((d, s), l)).collect(),
@@ -174,15 +310,25 @@ impl Kept {
         self.results.get(key).map(String::as_str)
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn misses(&self) -> Vec<String> {
+        self.misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     fn entry(&self, path: &str) -> Result<&Entry> {
         let key = path.to_ascii_lowercase();
         match self.files.get(&key) {
             Some(e) if e.data => Ok(e),
             _ => {
-                MISSES
+                self.misses
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(key.clone());
+                    .insert(key.clone());
                 bail!(
                     "保存したゲームデータに {key} がありません。設定の「ゲームデータ」の「読み込み直す」で作り直してください"
                 )
@@ -202,7 +348,9 @@ impl Kept {
         ensure!(e.size <= limit, "PAK の展開サイズが上限を超えました");
         let packed = self.packed(e)?;
         let mut out = Vec::with_capacity(e.size as usize);
-        DeflateDecoder::new(&packed[..]).read_to_end(&mut out)?;
+        DeflateDecoder::new(&packed[..])
+            .take(e.size + 1)
+            .read_to_end(&mut out)?;
         ensure!(
             out.len() as u64 == e.size,
             "保存したゲームデータが壊れています"
@@ -213,7 +361,18 @@ impl Kept {
     fn packed(&self, e: &Entry) -> Result<Vec<u8>> {
         ensure!(e.packed <= 1 << 30, "保存したゲームデータが壊れています");
         let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        f.seek(SeekFrom::Start(self.base + e.at))?;
+        let start = self
+            .base
+            .checked_add(e.at)
+            .context("保存したゲームデータが壊れています")?;
+        let len = f.metadata()?.len();
+        ensure!(
+            start
+                .checked_add(e.packed)
+                .is_some_and(|end| end <= len.saturating_sub(4)),
+            "保存したゲームデータが壊れています"
+        );
+        f.seek(SeekFrom::Start(start))?;
         let mut packed = vec![0; e.packed as usize];
         f.read_exact(&mut packed)?;
         Ok(packed)
@@ -240,8 +399,10 @@ pub(super) fn write(
     version: &str,
     language: &str,
     results: BTreeMap<String, String>,
+    dir: PathBuf,
 ) -> Result<PathBuf> {
-    let out = file_for(version).context("保存先のフォルダを決められません")?;
+    ensure!(valid_version(version), "ゲームのバージョンを取得できません");
+    let out = dir.join(format!("source-{version}.bin"));
     let (pak_len, pak_time) = stamp(game).context("ゲーム本体の PAK が見つかりません")?;
     let super::pak::Reads {
         seen,
@@ -335,9 +496,9 @@ pub(super) fn write(
     })?;
     let dir = out.parent().context("保存先のフォルダを決められません")?;
     std::fs::create_dir_all(dir)?;
-    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let tmp = crate::assets::kept::temporary(dir)?;
     {
-        let mut w = BufWriter::with_capacity(1 << 20, tmp.as_file());
+        let mut w = flate2::CrcWriter::new(BufWriter::with_capacity(1 << 20, tmp.as_file()));
         w.write_all(MAGIC)?;
         w.write_all(&FORMAT.to_le_bytes())?;
         w.write_all(&(head.len() as u64).to_le_bytes())?;
@@ -347,12 +508,15 @@ pub(super) fn write(
         for b in &blobs {
             w.write_all(b)?;
         }
+        let crc = w.crc().sum();
+        w.get_mut().write_all(&crc.to_le_bytes())?;
         w.flush()?;
     }
     // Closed before the rename, which Windows needs. The copy the open
     // screens still read from may hold the old file: the standard rename
     // replaces it with POSIX semantics, so the readers keep the old data
     // until they let it go, where a plain replace is refused (os error 5).
+    tmp.as_file().sync_all()?;
     drop(earlier);
     let tmp = tmp.into_temp_path();
     std::fs::rename(&tmp, &out).context(
@@ -404,4 +568,42 @@ fn pack(pak: &Pak, paths: &[String]) -> Result<(Vec<u64>, Vec<Vec<u8>>)> {
         blobs.push(data);
     }
     Ok((sizes, blobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checksum_covers_the_whole_copy() {
+        let mut f = tempfile::tempfile().unwrap();
+        let mut w = flate2::CrcWriter::new(&mut f);
+        w.write_all(b"head-manifest-and-data").unwrap();
+        let sum = w.crc().sum();
+        f.write_all(&sum.to_le_bytes()).unwrap();
+        f.rewind().unwrap();
+        check_crc(&mut f).unwrap();
+        for at in [0, 6, 19, 25] {
+            f.seek(SeekFrom::Start(at)).unwrap();
+            let mut b = [0];
+            f.read_exact(&mut b).unwrap();
+            for byte in [b[0] ^ 1, b[0]] {
+                f.seek(SeekFrom::Start(at)).unwrap();
+                f.write_all(&[byte]).unwrap();
+                f.rewind().unwrap();
+                assert_eq!(check_crc(&mut f).is_ok(), byte == b[0]);
+            }
+        }
+        f.set_len(22).unwrap();
+        assert!(check_crc(&mut f).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn source_filename_and_header_must_agree() {
+    let path = Path::new("source-1.1.1.12.bin");
+    assert!(matches_name(path, "1.1.1.12"));
+    for version in ["", "1.1.1.+12", "a.2.3.4", "1.1.1.11", "../1.1.1.12"] {
+        assert!(!matches_name(path, version));
+    }
 }

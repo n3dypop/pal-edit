@@ -57,7 +57,7 @@ impl Cat {
     pub fn title(self) -> &'static str {
         match self {
             Cat::Pal => "パル",
-            Cat::Other => "ボス・派生個体",
+            Cat::Other => "アルファ・派生個体",
             Cat::Item => "アイテム",
             Cat::Active => "アクティブスキル",
             Cat::Passive => "パッシブスキル",
@@ -85,8 +85,19 @@ pub enum Icon {
     None,
 }
 
+/// Semantic fields used outside the guide. Labels remain display text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineRole {
+    Text,
+    Rank,
+    PartnerName,
+    PartnerEffect,
+    PartnerRequirement,
+}
+
 #[derive(Clone, Debug)]
 pub struct Line {
+    pub role: LineRole,
     pub label: String,
     pub value: String,
     pub link: Option<(Cat, String)>,
@@ -106,10 +117,12 @@ pub struct Tile {
     pub badge: Option<String>,
     /// Drop chance in percent.
     pub rate: Option<f64>,
+    pub context: String,
 }
 
 #[derive(Clone, Debug)]
 pub enum Visual {
+    Food(u32),
     /// One linked entry. A section of these is laid out as a grid.
     Tile(Tile),
     /// Entries needed together, such as the materials of a building.
@@ -131,10 +144,16 @@ pub enum Visual {
         special: bool,
     },
     /// A measured value against the highest of its kind.
-    Bar { value: f64, max: f64 },
+    Bar {
+        value: f64,
+        max: f64,
+    },
     /// Work suitability: index into the save's work list, and the level
     /// (0 when only the kind of work matters).
-    Work { index: usize, level: u8 },
+    Work {
+        index: usize,
+        level: u8,
+    },
     /// Chance of a male, in percent.
     Sex(f64),
     /// Element numbers as the game orders them, with their names.
@@ -183,11 +202,11 @@ pub enum Visual {
     Gauges(Vec<(String, f64, Option<f64>)>),
     /// Coloured spans of the value, from the game's rich text.
     Ink(Vec<(Range<usize>, Ink)>),
-    /// Where the species lives, as the game's Paldex map draws it: world
-    /// X and Y of each point, by day and by night (DT_PaldexDistributionData).
     /// Entries drawn side by side at their relative sizes, each with a
     /// caption under it: the eggs by rarity at the game's EggScale.
     Sizes(Vec<(Tile, f32, String)>),
+    /// Where the species lives, as the game's Paldex map draws it: world
+    /// X and Y of each point, by day and by night (DT_PaldexDistributionData).
     Habitat {
         day: Vec<[f32; 2]>,
         night: Vec<[f32; 2]>,
@@ -330,8 +349,47 @@ impl Ink {
     }
 }
 
+impl Tile {
+    pub fn caption(&self) -> String {
+        let mut out = if self.name.is_empty() {
+            self.id.clone()
+        } else {
+            self.name.clone()
+        };
+        if let Some(b) = &self.badge {
+            out.push_str(&format!("、{b}"));
+        }
+        if let Some(r) = self.rate {
+            out.push_str(&format!("、確率 {}", percent(r)));
+        }
+        out
+    }
+}
+
 impl Line {
+    fn role(mut self, role: LineRole) -> Self {
+        self.role = role;
+        self
+    }
     fn with(mut self, v: Visual) -> Self {
+        match &v {
+            Visual::Set(tiles) | Visual::Card { tiles, .. } => {
+                for tile in tiles {
+                    if self.value == tile.caption() {
+                        continue;
+                    }
+                    if !self.value.is_empty() {
+                        self.value.push('、');
+                    }
+                    self.value.push_str(&tile.caption());
+                }
+            }
+            Visual::Make { output, .. } if output.badge.is_some() => {
+                self.value.push_str(" → ");
+                self.value.push_str(&output.caption());
+            }
+            _ => {}
+        }
         self.vis = Some(v);
         self
     }
@@ -402,12 +460,14 @@ fn tile(cat: Cat, id: &str, name: String, badge: Option<String>) -> Tile {
         name,
         badge,
         rate: None,
+        context: String::new(),
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Section {
     pub title: String,
+    pub banner: Option<&'static str>,
     pub lines: Vec<Line>,
     /// Raw table fields, shown collapsed.
     pub raw: bool,
@@ -495,6 +555,7 @@ pub struct PartyEffect {
     pub value: f64,
     /// Whether a rise is bad, as for the stamina it costs.
     pub lower_better: bool,
+    pub percentage: bool,
 }
 
 impl PartyEffect {
@@ -503,7 +564,7 @@ impl PartyEffect {
         if self.value == 0. {
             String::new()
         } else {
-            signed(self.value)
+            effect_amount(self.value, self.percentage)
         }
     }
     /// Whether it helps: a rise, or a fall of what is better lower.
@@ -517,7 +578,13 @@ impl PartyRule {
     pub fn effect(&self) -> String {
         self.effects
             .iter()
-            .map(|e| effect_text(&format!("{}の{}", e.who, e.what), e.value))
+            .map(|e| {
+                let label = crate::i18n::format(
+                    "{0}の{1}",
+                    &[&crate::i18n::text(&e.who), &crate::i18n::text(&e.what)],
+                );
+                effect_text(&label, e.value, e.percentage)
+            })
             .collect::<Vec<_>>()
             .join("、")
     }
@@ -554,16 +621,8 @@ fn party_rules(
                 who: who.to_owned(),
                 what: effect_name(t, x),
                 value: v,
-                lower_better: matches!(
-                    t,
-                    "EnemySightDetectionRate"
-                        | "FallDamageRate"
-                        | "PlayerSP_DecreaseRate"
-                        | "EquipmentDurabilityRate"
-                        | "ShopBuyPrice_Money_Increase"
-                        | "OperatingTableCost_Increase"
-                        | "PlayerShield_RecoverStartTimeRate"
-                ),
+                lower_better: lower_better(t),
+                percentage: percentage(t),
             });
         }
         if parts.is_empty() {
@@ -685,7 +744,7 @@ const NOT_FACETS: [&str; 9] = [
 /// Section whose line labels are the entry's values (its work kinds).
 const LABEL_FACETS: [&str; 1] = ["作業適性"];
 /// Lines holding several values joined by ・.
-const SPLIT_FACETS: [&str; 1] = ["属性"];
+const SPLIT_FACETS: [&str; 2] = ["属性", "効果の対象"];
 
 /// The value of a line as a number, if it is one (`1,234`, `25%`).
 fn as_number(v: &str) -> Option<f64> {
@@ -722,6 +781,13 @@ fn facet_pairs(section: &str, l: &Line) -> Vec<(String, String)> {
     if LABEL_FACETS.contains(&section) {
         return vec![(section.to_owned(), l.label.clone())];
     }
+    if matches!(l.label.as_str(), "ランク" | "必要レベル") && as_number(&l.value).is_some()
+    {
+        return vec![(l.label.clone(), l.value.clone())];
+    }
+    if l.label.ends_with("に付く") || l.label.ends_with("で付く") {
+        return vec![("付与条件".into(), l.label.clone())];
+    }
     if NOT_FACETS.contains(&l.label.as_str()) || as_number(&l.value).is_some() {
         return vec![];
     }
@@ -733,16 +799,19 @@ fn facet_pairs(section: &str, l: &Line) -> Vec<(String, String)> {
             .collect();
     }
     // `大分類 / 小分類`, as items and buildings show their kind.
-    if l.label == "種別"
-        && let Some((a, b)) = v.split_once(" / ")
-    {
-        let _ = b;
-        return vec![("分類".to_owned(), a.trim().to_owned())];
+    if l.label == "種別" {
+        let a = v.split_once(" / ").map_or(v, |(a, _)| a.trim());
+        return vec![(l.label.clone(), a.to_owned())];
     }
     vec![(l.label.clone(), v.to_owned())]
 }
 
 impl Entry {
+    pub fn partner_section(&self) -> Option<&Section> {
+        self.sections
+            .iter()
+            .find(|s| s.lines.iter().any(|l| l.role == LineRole::PartnerName))
+    }
     /// The words this entry shows for filter `label`.
     pub fn facet(&self, label: &str) -> Vec<String> {
         self.sections
@@ -767,6 +836,10 @@ impl Entry {
 
 impl Facets {
     pub fn of(entries: &[Entry]) -> Facets {
+        Self::from_entries(entries.iter())
+    }
+    pub fn from_entries<'a>(entries: impl ExactSizeIterator<Item = &'a Entry>) -> Facets {
+        let total = entries.len().max(1);
         let mut words: Vec<(String, Vec<(String, usize)>)> = vec![];
         // Entries that show each filter, for its coverage.
         let mut shown: HashMap<String, usize> = HashMap::new();
@@ -786,12 +859,15 @@ impl Facets {
                             }
                         }
                         Some(Visual::Work { index, .. }) => {
-                            marks.entry((s.title.clone(), l.label.clone())).or_insert(
-                                Visual::Work {
-                                    index: *index,
-                                    level: 0,
-                                },
-                            );
+                            let key = if l.label == "分野" {
+                                (l.label.clone(), l.value.clone())
+                            } else {
+                                (s.title.clone(), l.label.clone())
+                            };
+                            marks.entry(key).or_insert(Visual::Work {
+                                index: *index,
+                                level: 0,
+                            });
                         }
                         _ => {}
                     }
@@ -837,10 +913,16 @@ impl Facets {
                 }
             }
         }
-        let total = entries.len().max(1);
-        let filters = words
+        let mut filters: Vec<_> = words
             .into_iter()
             .filter(|(label, values)| {
+                if matches!(
+                    label.as_str(),
+                    "ランク" | "必要レベル" | "効果の対象" | "付与条件"
+                ) {
+                    return (2..=100).contains(&values.len())
+                        && shown.get(label).is_some_and(|n| n * 3 >= total);
+                }
                 !bad.contains(label)
                     // Shown by most entries: a property, not a recipe line.
                     && shown.get(label).is_some_and(|n| n * 3 >= total)
@@ -849,9 +931,29 @@ impl Facets {
                     && values.iter().filter(|(_, n)| *n >= 2).count() * 2 >= values.len()
             })
             .collect();
+        for (label, values) in &mut filters {
+            match label.as_str() {
+                "属性" => {
+                    values.sort_by_key(|(v, _)| match marks.get(&(label.clone(), v.clone())) {
+                        Some(Visual::Elements(el)) => el.first().map(|x| x.0).unwrap_or(u8::MAX),
+                        _ => u8::MAX,
+                    })
+                }
+                "サイズ" => values.sort_by_key(|(v, _)| {
+                    ["XS", "S", "M", "L", "XL"]
+                        .iter()
+                        .position(|&s| s == v)
+                        .unwrap_or(5)
+                }),
+                "ランク" | "必要レベル" => {
+                    values.sort_by_key(|(v, _)| v.parse::<i32>().unwrap_or(i32::MAX))
+                }
+                _ => {}
+            }
+        }
         let numbers = numbers
             .into_iter()
-            .filter(|(_, n)| n * 3 >= total)
+            .filter(|(key, n)| n * 3 >= total || RIDE_SPEEDS.contains(&key.as_str()))
             .map(|(k, _)| k)
             .collect();
         Facets {
@@ -896,6 +998,37 @@ fn key(v: &Value) -> Option<&str> {
         _ => None,
     }
 }
+/// Format a probability already scaled to percent without rounding a
+/// possible outcome to impossible, or a non-guaranteed one to certain.
+pub fn percent(p: f64) -> String {
+    if !p.is_finite() {
+        return "—".into();
+    }
+    if p > 0. && p < 0.01 {
+        return "<0.01%".into();
+    }
+    if p < 100. && p > 99.99 {
+        return ">99.99%".into();
+    }
+    format!("{}%", fmt_num(p))
+}
+
+fn status_name(effect: &str) -> &str {
+    match effect {
+        "Poison" => "毒",
+        "Burn" => "火傷",
+        "Wetness" => "水濡れ",
+        "Freeze" => "凍結",
+        "Electrical" | "Electric" => "感電",
+        "Muddy" => "泥まみれ",
+        "IvyCling" => "ツタ",
+        "Darkness" => "暗闇",
+        "Sleep" | "Sleeping" => "睡眠",
+        "Stun" => "気絶",
+        other => other,
+    }
+}
+
 /// A number with at most two decimals and no trailing zeros.
 pub fn fmt_num(n: f64) -> String {
     if (n - n.round()).abs() < 1e-6 {
@@ -907,6 +1040,7 @@ pub fn fmt_num(n: f64) -> String {
 }
 fn line(label: impl Into<String>, value: impl Into<String>) -> Line {
     Line {
+        role: LineRole::Text,
         label: label.into(),
         value: value.into(),
         link: None,
@@ -915,13 +1049,13 @@ fn line(label: impl Into<String>, value: impl Into<String>) -> Line {
 }
 fn link(label: impl Into<String>, value: impl Into<String>, cat: Cat, id: &str) -> Line {
     Line {
+        role: LineRole::Text,
         label: label.into(),
         value: value.into(),
         link: Some((cat, id.to_owned())),
         vis: None,
     }
 }
-/// A linked entry drawn as a tile; the label names it for the text forms.
 /// A single reference drawn as a tile beside its label, such as the
 /// technology that unlocks a recipe.
 fn ref_line(label: impl Into<String>, value: impl Into<String>, t: Tile) -> Line {
@@ -929,6 +1063,7 @@ fn ref_line(label: impl Into<String>, value: impl Into<String>, t: Tile) -> Line
     link(label, value, cat, &id).with(Visual::Set(vec![t]))
 }
 
+/// A linked entry drawn as a tile; the label names it for the text forms.
 fn tile_line(label: impl Into<String>, value: impl Into<String>, t: Tile) -> Line {
     let (cat, id) = (t.cat, t.id.clone());
     link(label, value, cat, &id).with(Visual::Tile(t))
@@ -939,9 +1074,36 @@ fn more(lines: &mut Vec<Line>, total: usize, shown: usize) {
         lines.push(line("", format!("ほか {} 件", total - shown)));
     }
 }
-fn section(title: impl Into<String>, lines: Vec<Line>) -> Option<Section> {
-    (!lines.is_empty()).then(|| Section {
-        title: title.into(),
+fn section(title: impl Into<String>, mut lines: Vec<Line>) -> Option<Section> {
+    if lines.is_empty() {
+        return None;
+    }
+    let title = title.into();
+    for l in &mut lines {
+        let tag = if l.label.is_empty() || title == l.label {
+            title.clone()
+        } else {
+            format!("{}　{}", title, l.label)
+        };
+        match &mut l.vis {
+            Some(Visual::Tile(tile)) => tile.context = title.clone(),
+            Some(Visual::Set(tiles)) | Some(Visual::Card { tiles, .. }) => {
+                for tile in tiles {
+                    tile.context = tag.clone();
+                }
+            }
+            Some(Visual::Make { inputs, output, .. }) => {
+                output.context = tag.clone();
+                for tile in inputs {
+                    tile.context = tag.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Section {
+        banner: None,
+        title,
         lines,
         raw: false,
     })
@@ -956,6 +1118,7 @@ fn raw(stem: &str, row: &Value) -> Section {
         v => vec![line("値", v.display())],
     };
     Section {
+        banner: None,
         title: format!("全項目　{stem}"),
         lines,
         raw: true,
@@ -987,83 +1150,63 @@ pub fn decode_tables(assets: &Assets) -> (BTreeMap<String, DataTable>, Vec<(Stri
 
 /// Where a Pal waits in a cage or bites on a line, with its share of
 /// that place's draw and its levels.
-fn caught(cx: &Ctx, id: &str) -> Vec<Line> {
-    let mut out = vec![];
-    let share = |stem: &str, group: &str, key: &str, pal: &str| -> Vec<(String, f64, f64, f64)> {
-        let rows = cx.rows(stem);
-        let mut totals: HashMap<String, f64> = HashMap::new();
-        for (_, r) in rows {
-            *totals
-                .entry(text(r, group).unwrap_or_default().to_owned())
-                .or_default() += num(r, "Weight");
+fn caught(cx: &Ctx) -> HashMap<String, Vec<Line>> {
+    let mut out: HashMap<String, Vec<Line>> = HashMap::new();
+    for (table, group, key, lo, hi, kind) in [
+        (
+            "DT_CapturedCagePal",
+            "FieldName",
+            "PalID",
+            "MinLevel",
+            "MaxLevel",
+            "檻",
+        ),
+        (
+            "DT_PalFishPondLotteryDataTable",
+            "LotteryName",
+            "CharacterId",
+            "CharacterLevelMin",
+            "CharacterLevelMax",
+            "生け簀",
+        ),
+    ] {
+        let rows = cx.rows(table);
+        let mut totals = HashMap::new();
+        for (_, row) in rows {
+            if let Some(g) = text(row, group) {
+                *totals.entry(g).or_insert(0.) += num(row, "Weight");
+            }
         }
-        rows.iter()
-            .filter(|(_, r)| text(r, key).is_some_and(|p| p.eq_ignore_ascii_case(pal)))
-            .map(|(_, r)| {
-                let g = text(r, group).unwrap_or_default().to_owned();
-                let total = totals.get(&g).copied().unwrap_or_default();
-                let p = if total > 0. {
-                    num(r, "Weight") / total * 100.
-                } else {
-                    0.
-                };
-                (g, p, 0., 0.)
-            })
-            .collect()
-    };
-    let levels = |r: &Value, lo: &str, hi: &str| range(num(r, lo), num(r, hi));
-    for (_, r) in cx.rows("DT_CapturedCagePal") {
-        if text(r, "PalID").is_some_and(|p| p.eq_ignore_ascii_case(id)) {
-            let g = text(r, "FieldName").unwrap_or_default();
-            let p = share("DT_CapturedCagePal", "FieldName", "PalID", id)
-                .into_iter()
-                .find(|x| x.0 == g)
-                .map_or(0., |x| x.1);
-            out.push(line(
-                format!("檻（{g}）"),
-                format!(
-                    "Lv.{}　{}%",
-                    levels(r, "MinLevel", "MaxLevel"),
-                    fmt_num((p * 10.).round() / 10.)
-                ),
+        for (_, row) in rows {
+            let (Some(pal), Some(g)) = (text(row, key), text(row, group)) else {
+                continue;
+            };
+            let total = totals[g];
+            if total <= 0. || num(row, "Weight") <= 0. {
+                continue;
+            }
+            let location = match g {
+                "Small" => "小",
+                "Medium" => "中",
+                "Big" => "大",
+                _ => sources::region(g).unwrap_or(g),
+            };
+            let levels = range(num(row, lo), num(row, hi));
+            let probability = percent(100. * num(row, "Weight") / total);
+            out.entry(low(pal)).or_default().push(line(
+                format!("{kind}（{location}）"),
+                format!("Lv.{levels}　{probability}"),
             ));
         }
     }
-    for (_, r) in cx.rows("DT_PalFishPondLotteryDataTable") {
-        if text(r, "CharacterId").is_some_and(|p| p.eq_ignore_ascii_case(id)) {
-            let g = text(r, "LotteryName").unwrap_or_default();
-            let p = share(
-                "DT_PalFishPondLotteryDataTable",
-                "LotteryName",
-                "CharacterId",
-                id,
-            )
-            .into_iter()
-            .find(|x| x.0 == g)
-            .map_or(0., |x| x.1);
-            out.push(line(
-                format!("生け簀（{g}）"),
-                format!(
-                    "Lv.{}　{}%",
-                    levels(r, "CharacterLevelMin", "CharacterLevelMax"),
-                    fmt_num((p * 10.).round() / 10.)
-                ),
-            ));
-        }
-    }
-    for (_, r) in cx.rows("DT_PalFishingSpotPalSpawnerDataTable") {
-        if field(r, "PalName")
-            .get("Key")
-            .and_then(Value::text)
-            .is_some_and(|p| p.eq_ignore_ascii_case(id))
-        {
-            out.push(line(
+    for (_, row) in cx.rows("DT_PalFishingSpotPalSpawnerDataTable") {
+        if let Some(id) = field(row, "PalName").get("Key").and_then(Value::text) {
+            out.entry(low(id)).or_default().push(line(
                 "釣り場",
-                format!("Lv.{}", levels(r, "LevelMin", "LevelMax")),
+                format!("Lv.{}", range(num(row, "LevelMin"), num(row, "LevelMax"))),
             ));
         }
     }
-    out.dedup_by(|a, b| a.label == b.label && a.value == b.value);
     out
 }
 
@@ -1095,6 +1238,39 @@ struct Texts {
     /// (e.g. ACTION_SKILL_*), so they are kept apart.
     text: HashMap<String, String>,
     descs: HashMap<String, String>,
+    item_names: HashMap<String, String>,
+}
+
+// The same display string can include nested names, descriptions or
+// partner skill additions. Bound both the depth and the total expanded input.
+#[derive(Default)]
+struct References {
+    stack: Vec<String>,
+    bytes: usize,
+    count: usize,
+}
+
+impl References {
+    fn expand(
+        &mut self,
+        key: String,
+        raw: &str,
+        render: impl FnOnce(&mut Self) -> String,
+    ) -> String {
+        if self.stack.len() >= 16
+            || self.stack.contains(&key)
+            || self.count >= 256
+            || raw.len() > 65536 - self.bytes
+        {
+            return format!("［{key}］");
+        }
+        self.count += 1;
+        self.bytes += raw.len();
+        self.stack.push(key);
+        let result = render(self);
+        self.stack.pop();
+        result
+    }
 }
 
 impl Texts {
@@ -1119,7 +1295,11 @@ impl Texts {
         self.get(&format!("PAL_NAME_{id}")).map(|s| self.rich(s))
     }
     fn item(&self, id: &str) -> Option<String> {
-        self.get(&format!("ITEM_NAME_{id}")).map(|s| self.rich(s))
+        self.item_names
+            .get(&low(id))
+            .and_then(|k| self.get(k))
+            .or_else(|| self.get(&format!("ITEM_NAME_{id}")))
+            .map(|s| self.rich(s))
     }
     fn element(&self, e: &str) -> String {
         self.get(&format!("COMMON_ELEMENT_NAME_{e}"))
@@ -1163,6 +1343,9 @@ impl Texts {
     /// figures that help (blue), figures that hurt (red) and keywords.
     /// Element pictures and money read as words.
     fn inked(&self, s: &str) -> (String, Vec<(Range<usize>, Ink)>) {
+        self.inked_inner(s, &mut References::default())
+    }
+    fn inked_inner(&self, s: &str, refs: &mut References) -> (String, Vec<(Range<usize>, Ink)>) {
         let mut out = String::with_capacity(s.len());
         let mut inks = vec![];
         // Open style tags: the ink and where its text began.
@@ -1206,30 +1389,36 @@ impl Texts {
                 continue;
             }
             let id = field("id");
-            let resolved = match kind.to_ascii_lowercase().as_str() {
+            let kind = kind.to_ascii_lowercase();
+            let raw = match kind.as_str() {
                 "charactername" => self
-                    .pal(id)
-                    .or_else(|| self.get(&format!("NAME_{id}")).map(str::to_owned))
-                    .or_else(|| Some(id.to_owned())),
-                "itemname" => self.item(id).or_else(|| Some(id.to_owned())),
-                "uicommon" => self
-                    .get(id)
-                    .map(str::to_owned)
-                    .or_else(|| Some(id.to_owned())),
-                "mapobjectname" => self.map_object(id).or_else(|| Some(id.to_owned())),
+                    .get(&format!("PAL_NAME_{id}"))
+                    .or_else(|| self.get(&format!("NAME_{id}"))),
+                "itemname" => self
+                    .item_names
+                    .get(&low(id))
+                    .and_then(|k| self.get(k))
+                    .or_else(|| self.get(&format!("ITEM_NAME_{id}"))),
+                "uicommon" => self.get(id),
+                "mapobjectname" => self.get(&format!("MAPOBJECT_NAME_{id}")),
                 "skillname" => self
-                    .skill(id)
-                    .or_else(|| self.passive(id))
-                    .or_else(|| Some(id.to_owned())),
-                "activeskillname" => self.skill(id).or_else(|| Some(id.to_owned())),
-                "itemdescription" => self.desc(&format!("ITEM_DESC_{id}")).map(|d| self.rich(d)),
-                // The element pictures always stand beside the element's
-                // name, so only money reads as a word.
-                "img" => (id == "Money").then(|| "金貨".to_owned()),
-                "keyguideicon" => Some("［キー］".to_owned()),
-                _ => None,
+                    .name(&format!("ACTION_SKILL_{id}"))
+                    .or_else(|| self.name(&format!("PASSIVE_{id}"))),
+                "activeskillname" => self.name(&format!("ACTION_SKILL_{id}")),
+                "itemdescription" => self.desc(&format!("ITEM_DESC_{id}")),
+                "img" if id == "Money" => Some("金貨"),
+                "keyguideicon" => Some("［キー］"),
+                _ => continue,
             };
-            let Some(r) = resolved else { continue };
+            let r = match raw {
+                Some(raw) if raw.contains('<') => {
+                    refs.expand(format!("{kind}/{}", low(id)), raw, |refs| {
+                        self.inked_inner(raw, refs).0
+                    })
+                }
+                Some(raw) => raw.to_owned(),
+                None => id.to_owned(),
+            };
             let from = out.len();
             out.push_str(&r);
             let style = field("style");
@@ -1275,6 +1464,10 @@ impl Texts {
 struct Ctx<'a> {
     t: &'a BTreeMap<String, DataTable>,
     x: Texts,
+    names: HashMap<String, String>,
+    numbers: HashMap<String, (u32, String)>,
+    lottery: HashMap<String, Vec<sources::Source>>,
+    items: HashMap<String, String>,
     /// Breeding pairs by child, so each Pal page finds its own at once.
     born: HashMap<&'a str, Vec<&'a Pairing>>,
 }
@@ -1316,32 +1509,52 @@ impl Ctx<'_> {
     fn build_name(&self, id: &str) -> String {
         self.x.map_object(id).unwrap_or_else(|| id.to_owned())
     }
-    /// Name plus the internal id when it is a boss or other variant, so
-    /// lists that mix forms stay distinguishable.
+    fn pal_order(&self, id: &str) -> (u32, String, String) {
+        let (n, suffix) = self
+            .numbers
+            .get(&low(id))
+            .or_else(|| self.numbers.get(&low(strip_variant(id))))
+            .cloned()
+            .unwrap_or((u32::MAX, String::new()));
+        (n, suffix, low(id))
+    }
     fn pal_label(&self, id: &str) -> String {
         let name = self.pal_name(id);
-        if (strip_variant(id) != id || self.x.pal(id).is_none()) && !name.contains(id) {
-            format!("{name}（{id}）")
-        } else {
-            name
-        }
+        let kind = match id.split_once('_').map(|(p, _)| p) {
+            Some("BOSS" | "Boss" | "boss") => "アルファパル",
+            Some("GYM") => "塔のボス",
+            Some("RAID") => "レイド",
+            Some("SUMMON") => "召喚",
+            Some("PREDATOR") => "捕食者",
+            _ => return name,
+        };
+        format!("{name}（{kind}）")
     }
     fn pal_name(&self, id: &str) -> String {
         let base = strip_variant(id);
-        self.x
-            .pal(id)
-            .or_else(|| self.x.pal(base))
-            .or_else(|| {
-                // A colour variant with no name of its own (ChickenPal_Gold)
-                // shows its species' name and its ID.
-                let (species, _) = base.rsplit_once('_')?;
-                self.x.pal(species).map(|n| format!("{n}（{base}）"))
+        let named = |k: &str| {
+            self.names
+                .get(&low(k))
+                .cloned()
+                .or_else(|| self.x.pal(k))
+                .or_else(|| self.x.get(&format!("NAME_{k}")).map(|s| self.x.rich(s)))
+        };
+        named(id)
+            .or_else(|| named(base))
+            .or_else(|| named(base.rsplit_once('_')?.0))
+            .unwrap_or_else(|| {
+                match base {
+                    "QuestMan" => "依頼人",
+                    "VisitingMerchant" => "訪問商人",
+                    "WeaponsDealer" => "武器商人",
+                    "ArenaShop" => "闘技場の商人",
+                    _ => id,
+                }
+                .to_owned()
             })
-            .unwrap_or_else(|| id.to_owned())
     }
 }
 
-/// `BOSS_Anubis` → `Anubis`. Other prefixes keep their form name.
 /// Where a mount carries its rider.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ride {
@@ -1374,6 +1587,13 @@ pub fn base_species(id: &str) -> &str {
     strip_variant(id)
 }
 
+pub(crate) fn partner_species<'a>(id: &'a str, row: &'a Value) -> &'a str {
+    text(row, "Tribe")
+        .map(bare)
+        .filter(|t| !t.is_empty() && *t != "None")
+        .unwrap_or_else(|| strip_variant(id))
+}
+
 fn strip_variant(id: &str) -> &str {
     for p in [
         "BOSS_",
@@ -1396,6 +1616,7 @@ impl Dex {
     pub fn build(game: &Game) -> Result<Self> {
         let assets = &game.assets;
         // The guide is the last to need the decoded tables at a start.
+        let item_order = crate::save::item_order(game)?;
         let kept = assets.take_tables();
         let (tables, failures) = (&kept.tables, kept.failures.clone());
         anyhow::ensure!(
@@ -1422,12 +1643,13 @@ impl Dex {
             tables,
             measured: measured.as_ref(),
         });
-        let mut dex = Self::from_tables(
+        let mut dex = Self::ordered_tables(
             assets.version().to_owned(),
             tables,
             failures,
             pairs,
             &settings,
+            Some(&item_order),
         );
         dex.mutation
             .set_rules(reference::MutationRules::from_settings(&settings));
@@ -1437,6 +1659,19 @@ impl Dex {
         dex.add_hatch_sections();
         dex.name_shops(&assets.shop_sellers());
         dex.mark_default_techs(&game.settings.default_techs);
+        if let Some(topic) = dex
+            .entries
+            .get_mut(&Cat::Topic)
+            .and_then(|entries| entries.iter_mut().find(|e| e.id == "expedition"))
+            && let Some(stages) = tables
+                .get("dt_characterteammissiondatatable_common")
+                .or_else(|| tables.get("dt_characterteammissiondatatable"))
+        {
+            let banners = crate::save::expedition::stage_art(game);
+            for (section, (id, _)) in topic.sections.iter_mut().zip(&stages.rows) {
+                section.banner = banners.get(id).copied();
+            }
+        }
         Ok(dex)
     }
 
@@ -1462,7 +1697,9 @@ impl Dex {
                         continue;
                     }
                     let (table, rest) = l.value.split_once('　').unwrap_or((&l.value, ""));
-                    if let Some(names) = sellers.get(&low(table)) {
+                    if table.starts_with("Vagrant_Trader") && !sellers.contains_key(&low(table)) {
+                        l.value = format!("放浪商人　{rest}").trim().to_owned();
+                    } else if let Some(names) = sellers.get(&low(table)) {
                         let names = names.join("・");
                         l.value = if rest.is_empty() {
                             names
@@ -1482,6 +1719,17 @@ impl Dex {
         pairs: Vec<Pairing>,
         settings: &crate::assets::GameSettings,
     ) -> Self {
+        Self::ordered_tables(version, tables, failures, pairs, settings, None)
+    }
+
+    fn ordered_tables(
+        version: String,
+        tables: &BTreeMap<String, DataTable>,
+        failures: Vec<(String, String)>,
+        pairs: Vec<Pairing>,
+        settings: &crate::assets::GameSettings,
+        order: Option<&BTreeMap<String, (u8, u8, i32)>>,
+    ) -> Self {
         let mut text = HashMap::new();
         let mut descs = HashMap::new();
         // `_Common` tables first: in another language they are the
@@ -1497,27 +1745,106 @@ impl Dex {
             } else {
                 &mut text
             };
+            // A translation may outlive the game entry it named. Only
+            // use it when the original composite still has a real name.
+            let source = t
+                .stem
+                .to_ascii_lowercase()
+                .strip_suffix("_common")
+                .and_then(|base| tables.get(base))
+                .filter(|base| base.row_struct == "PalLocalizedTextData")
+                .map(|base| {
+                    base.rows
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let text = text_of(v)?;
+                            (!matches!(text.trim(), "" | "-") && !crate::assets::placeholder(text))
+                                .then(|| low(k))
+                        })
+                        .collect::<std::collections::HashSet<_>>()
+                });
             for (k, v) in &t.rows {
                 if let Some(s) = text_of(v)
+                    && source.as_ref().is_none_or(|keys| keys.contains(&low(k)))
                     && !matches!(s.trim(), "" | "-")
+                    && !crate::assets::placeholder(s)
                 {
                     target.entry(low(k)).or_insert_with(|| s.to_owned());
                 }
             }
         }
-        let cx = Ctx {
+        let mut cx = Ctx {
+            names: HashMap::new(),
+            numbers: HashMap::new(),
+            lottery: HashMap::new(),
+            items: HashMap::new(),
             t: tables,
-            x: Texts { text, descs },
+            x: Texts {
+                text,
+                descs,
+                item_names: tables
+                    .get("dt_itemdatatable_common")
+                    .or_else(|| tables.get("dt_itemdatatable"))
+                    .into_iter()
+                    .flat_map(|t| &t.rows)
+                    .filter_map(|(id, row)| {
+                        Some((low(id), self::text(row, "OverrideName")?.to_owned()))
+                    })
+                    .collect(),
+            },
             born: pairs.iter().fold(HashMap::new(), |mut m, p| {
                 m.entry(p.child.as_str()).or_insert_with(Vec::new).push(p);
                 m
             }),
         };
         let mut entries = BTreeMap::new();
+        cx.names = ["DT_PalHumanParameter", "DT_PalMonsterParameter"]
+            .into_iter()
+            .flat_map(|table| cx.rows(table))
+            .filter_map(|(id, r)| {
+                let key = self::text(r, "OverrideNameTextID")?;
+                Some((low(id), cx.x.rich(cx.x.get(key)?)))
+            })
+            .collect();
+        cx.numbers = cx
+            .rows("DT_PalMonsterParameter")
+            .iter()
+            .filter_map(|(id, row)| {
+                let n = num(row, "ZukanIndex") as u32;
+                (n > 0).then(|| {
+                    (
+                        low(id),
+                        (
+                            n,
+                            self::text(row, "ZukanIndexSuffix").unwrap_or("").to_owned(),
+                        ),
+                    )
+                })
+            })
+            .collect();
+        cx.lottery = sources::lottery_sources(&cx);
+        cx.items = cx
+            .rows("DT_ItemDataTable")
+            .iter()
+            .map(|(k, _)| (low(k), k.clone()))
+            .collect();
         let (pals, others) = pals(&cx);
         entries.insert(Cat::Pal, pals);
         entries.insert(Cat::Other, others);
-        entries.insert(Cat::Item, items(&cx));
+        let mut items = items(&cx);
+        if let Some(order) = order {
+            items.sort_by_cached_key(|e| {
+                (
+                    order
+                        .get(&low(&e.id))
+                        .copied()
+                        .unwrap_or((u8::MAX, u8::MAX, i32::MAX)),
+                    e.name.clone(),
+                    e.id.clone(),
+                )
+            });
+        }
+        entries.insert(Cat::Item, items);
         entries.insert(Cat::Active, actives(&cx));
         entries.insert(Cat::Passive, passives(&cx));
         entries.insert(Cat::Tech, techs(&cx));
@@ -1702,7 +2029,7 @@ impl Dex {
                         lines.push(line(
                             "タマゴから",
                             format!(
-                                "この形態はタマゴから生まれません。タマゴから生まれるのはボス個体（{}）だけです",
+                                "この形態はタマゴから生まれません。タマゴから生まれるのはアルファパル（{}）だけです",
                                 name(self, &alpha)
                             ),
                         ));
@@ -1786,6 +2113,47 @@ fn habitats(cx: &Ctx) -> HashMap<String, (Vec<[f32; 2]>, Vec<[f32; 2]>)> {
         .collect()
 }
 
+struct DropSlot<'a> {
+    item: &'a str,
+    area: &'a str,
+    qty: String,
+    rate: f64,
+}
+
+fn drop_owner(row: &Value) -> Option<&str> {
+    text(row, "CharacterID").filter(|id| !low(strip_variant(id)).starts_with("test"))
+}
+
+fn drop_slots(row: &Value) -> impl Iterator<Item = DropSlot<'_>> {
+    ["", "Area"].into_iter().flat_map(move |prefix| {
+        (1..=10).filter_map(move |n| {
+            let item = text(row, &format!("{prefix}ItemId{n}"))?;
+            let rate = num(row, &format!("{prefix}Rate{n}"));
+            if rate <= 0. || !rate.is_finite() {
+                return None;
+            }
+            let (area, min) = if prefix.is_empty() {
+                ("", "min")
+            } else {
+                let area = match text(row, "AreaType")? {
+                    "WorldTree" => "世界樹",
+                    s => s,
+                };
+                (area, "AreaMin")
+            };
+            Some(DropSlot {
+                item,
+                area,
+                rate,
+                qty: range(
+                    num(row, &format!("{min}{n}")),
+                    num(row, &format!("{prefix}Max{n}")),
+                ),
+            })
+        })
+    })
+}
+
 fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
     let x = &cx.x;
     let mut habitats = habitats(cx);
@@ -1807,15 +2175,22 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
     }
     let mut drops: HashMap<String, Vec<&Value>> = HashMap::new();
     for (_, r) in cx.rows("DT_PalDropItem") {
-        if let Some(c) = text(r, "CharacterID") {
+        if let Some(c) = drop_owner(r) {
             drops.entry(low(c)).or_default().push(r);
         }
     }
     // Spawner text with its level range and time of day.
     let mut spawns: HashMap<String, Vec<(String, f64, f64, u8)>> = HashMap::new();
     for (_, r) in cx.rows("DT_PalWildSpawner") {
-        let name = text(r, "SpawnerName").unwrap_or("");
-        let kind = text(r, "SpawnerType").unwrap_or("");
+        let name = text(r, "SpawnerName")
+            .and_then(sources::region)
+            .unwrap_or("");
+        let kind = match text(r, "SpawnerType") {
+            Some("RandomDungeonBoss") => "ダンジョンのボス",
+            Some("FieldBoss") => "フィールドボス",
+            Some("ImprisonmentBoss") => "檻",
+            _ => "",
+        };
         let (when, time) = match text(r, "OnlyTime").map(bare) {
             Some("Day") => ("　昼のみ", 1),
             Some("Night") => ("　夜のみ", 2),
@@ -1838,17 +2213,28 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
             }
         }
     }
-    let mut unique: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    type Parents = (String, String, Option<bool>);
+    let mut unique: HashMap<String, Vec<Parents>> = HashMap::new();
     for (_, r) in cx.rows("DT_PalCombiUnique") {
         if let (Some(a), Some(b), Some(c)) = (
             text(r, "ParentTribeA"),
             text(r, "ParentTribeB"),
             text(r, "ChildCharacterID"),
         ) {
-            unique
-                .entry(low(c))
-                .or_default()
-                .push((a.to_owned(), b.to_owned()));
+            let male = match (text(r, "ParentGenderA"), text(r, "ParentGenderB")) {
+                (Some("Male"), _) | (_, Some("Female")) => Some(true),
+                (Some("Female"), _) | (_, Some("Male")) => Some(false),
+                _ => None,
+            };
+            let previous = unique.entry(low(c)).or_default();
+            if !previous.iter().any(|(x, y, m)| {
+                (x.eq_ignore_ascii_case(a) && y.eq_ignore_ascii_case(b) && *m == male)
+                    || (x.eq_ignore_ascii_case(b)
+                        && y.eq_ignore_ascii_case(a)
+                        && m.map(|v| !v) == male)
+            }) {
+                previous.push((a.to_owned(), b.to_owned(), male));
+            }
         }
     }
     let waza: HashMap<String, &Value> = cx
@@ -1906,7 +2292,7 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
     let source_desc = cx.t.get("dt_palfirstactivatedinfotext");
     let ride = |id: &str, r: &Value| -> Option<Ride> {
         let table = source_desc?;
-        let base = strip_variant(id);
+        let base = partner_species(id, r);
         let first = [
             text(r, "OverridePartnerSkillDescTextID").map(str::to_owned),
             Some(format!("PAL_FIRST_SPAWN_DESC_{id}")),
@@ -1954,6 +2340,7 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
         .map(|(k, r)| (low(k), num(r, "ZukanIndex") as i64))
         .filter(|(_, n)| *n > 0)
         .collect();
+    let mut catches = caught(cx);
     let mut main = vec![];
     let mut other = vec![];
     for (id, r) in cx.rows("DT_PalMonsterParameter") {
@@ -1989,10 +2376,11 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
         let mut basic = vec![
             line("図鑑番号", no.clone()),
             line("属性", elements.join("・")).with(Visual::Elements(element_marks)),
-            line("サイズ", text(r, "Size").unwrap_or("—")),
+            line("サイズ", text(r, "Size").unwrap_or("不明")),
             bar(r, "Rarity", "レア度"),
-            line("系統", genus(text(r, "GenusCategory").unwrap_or("—"))),
-            line("食事量", fmt_num(num(r, "FoodAmount"))),
+            line("系統", genus(text(r, "GenusCategory").unwrap_or("不明"))),
+            line("食事量", fmt_num(num(r, "FoodAmount")))
+                .with(Visual::Food(num(r, "FoodAmount") as u32)),
             line("最大満腹度", fmt_num(num(r, "MaxFullStomach"))),
             line(
                 "売値（金貨）",
@@ -2008,17 +2396,22 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
             ),
             line("捕獲率補正", fmt_num(num(r, "CaptureRateCorrect"))),
             line("配合ランク", fmt_num(num(r, "CombiRank"))),
+            // A genderless species reads -1: neither sex, 0% each.
             line(
                 "オスの確率",
-                format!("{}%（メス {}%）", fmt_num(male), fmt_num(100. - male)),
+                if male < 0. {
+                    "0%（メス 0%）　性別なし".to_owned()
+                } else {
+                    format!("{}%（メス {}%）", fmt_num(male), fmt_num(100. - male))
+                },
             )
             .with(Visual::Sex(male)),
             line("内部 ID", id.clone()),
         ];
         for (flag, label) in [
             ("Nocturnal", "夜行性"),
-            ("IgnoreCombi", "配合不可"),
-            ("IsBoss", "ボス"),
+            ("IgnoreCombi", "ランク配合の抽選対象外"),
+            ("IsBoss", "アルファパル"),
             ("IsTowerBoss", "塔のボス"),
             ("IsRaidBoss", "襲撃ボス"),
             ("IsUncapturable", "捕獲不可"),
@@ -2033,13 +2426,17 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
 
         // Partner skill: name, description with rank values.
         let mut ps = vec![];
-        let base = strip_variant(id);
+        let base = partner_species(id, r);
         let ps_name = text(r, "OverridePartnerSkillNameTextID")
             .and_then(|k| x.get(k).map(|s| x.rich(s)))
             .or_else(|| x.get(&format!("PARTNERSKILL_{id}")).map(|s| x.rich(s)))
             .or_else(|| x.get(&format!("PARTNERSKILL_{base}")).map(|s| x.rich(s)));
-        if let Some(n) = ps_name {
-            ps.push(line("名称", n).with(Visual::Partner(id.clone())));
+        if let Some(n) = ps_name.filter(|s| !s.eq_ignore_ascii_case("None")) {
+            ps.push(
+                line("名称", n)
+                    .role(LineRole::PartnerName)
+                    .with(Visual::Partner(id.clone())),
+            );
         }
         // A variant's own row may carry no rank values (predators), and
         // some Pals keep theirs under another row (`BOSS_<id>_otomo`): each
@@ -2081,7 +2478,7 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
                     .and_then(|r| text(r, "TextData"))
                     .map(|s| x.rich(s))
             };
-            ps.push(line("効果", fill(&d, None, &append)));
+            ps.push(line("効果", fill(&d, None, &append)).role(LineRole::PartnerEffect));
             partner_ranks = (1..=5).map(|rank| fill(&d, Some(rank), &append)).collect();
         }
         // The marks the status screen shows, what the skill needs and whom
@@ -2130,6 +2527,7 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
                         .collect::<Vec<_>>()
                         .join("・"),
                 )
+                .role(LineRole::PartnerRequirement)
                 .with(Visual::Set(
                     needs
                         .iter()
@@ -2226,35 +2624,18 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
         let (hp, atk, def) = (num(r, "HP"), num(r, "ShotAttack"), num(r, "Defense"));
         let n = crate::assets::baseline;
         let top = n("CharacterMaxLevel");
-        let talent = |iv: f64| 1. + iv * n("StatusCalculate_Talent_PerAdd");
-        // The game's level-scaled values at the top level, cut to whole
-        // points, without stars, trust or passives.
-        let hp_at = |iv: f64| {
-            ((hp * talent(iv) + n("StatusCalculate_TribePlus_HP"))
-                * n("StatusCalculate_LevelMultiply_HP")
-                * top
-                + n("StatusCalculate_ConstPlus_HP"))
-            .trunc()
+        let scaled = |index, species: f64, iv: f64| {
+            f64::from(crate::gate::scaled_stat(
+                index,
+                species as f32,
+                iv as u8,
+                top as u8,
+                |k| n(k) as f32,
+            ))
         };
-        let other_at = |v: f64, scale: &str, add: &str, iv: f64| {
-            (v * talent(iv) * n(scale) * top + n(add)).trunc()
-        };
-        let atk_at = |iv| {
-            other_at(
-                atk,
-                "StatusCalculate_LevelMultiply_Attack",
-                "StatusCalculate_ConstPlus_Attack",
-                iv,
-            )
-        };
-        let def_at = |iv| {
-            other_at(
-                def,
-                "StatusCalculate_LevelMultiply_Defense",
-                "StatusCalculate_ConstPlus_Defense",
-                iv,
-            )
-        };
+        let hp_at = |iv| scaled(0, hp, iv);
+        let atk_at = |iv| scaled(1, atk, iv);
+        let def_at = |iv| scaled(2, def, iv);
         // Work speed as the status screen shows it, from no star to four.
         let craft = (num(r, "CraftSpeed") * n("StatusCalculate_TribeMultiply_CraftSpeed")).trunc();
         let craft_top = (craft
@@ -2282,7 +2663,12 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
             ),
             line(
                 "ステータス画面の作業速度",
-                format!("{}〜{}（★0〜★4）", fmt_num(craft), fmt_num(craft_top)),
+                format!(
+                    "{}〜{}（★0〜★{}）",
+                    fmt_num(craft),
+                    fmt_num(craft_top),
+                    fmt_num(n("CharacterMaxRank") - 1.)
+                ),
             ),
             line(
                 "歩行／走行速度",
@@ -2312,7 +2698,7 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
             stats.insert(at, l);
         }
         sections.extend(section(
-            "ステータス（Lv.80 は個体値 0〜100、強化・パッシブなし）",
+            format!("ステータス（Lv.{top} は個体値 0〜100、強化・パッシブなし）"),
             stats,
         ));
 
@@ -2366,11 +2752,13 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
         }
         sections.extend(section("レベルで覚えるスキル", lm));
         // The base species shows its lucky form's row.
+        let mut seen = BTreeSet::new();
         let egg: Vec<Line> = eggs
             .get(&low(id))
             .or_else(|| eggs.get(&format!("boss_{}", low(id))))
             .into_iter()
             .flatten()
+            .filter(|w| seen.insert(low(bare(w))))
             .map(|w| {
                 let w = bare(w);
                 link(
@@ -2393,71 +2781,54 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
         // Drops by source and level, so each grid shares one condition.
         let mut dl: Vec<(String, Vec<Line>)> = vec![];
         let mut drop_to = |title: String, l: Line| match dl.iter_mut().find(|(t, _)| *t == title) {
-            Some((_, v)) => v.push(l),
+            Some((_, v)) => {
+                if !v.iter().any(|o| o.label == l.label && o.value == l.value) {
+                    v.push(l)
+                }
+            }
             None => dl.push((title, vec![l])),
         };
         for (label, key) in [
             ("通常", low(id)),
-            ("ボス個体", low(&format!("BOSS_{base}"))),
+            ("アルファパル", low(&format!("BOSS_{base}"))),
         ] {
             if label != "通常" && low(id) == key {
                 continue;
             }
             for d in drops.get(&key).into_iter().flatten() {
-                for n in 1..=10 {
-                    if let Some(item) = text(d, &format!("ItemId{n}")) {
-                        let rate = num(d, &format!("Rate{n}"));
-                        if rate <= 0. {
-                            continue;
-                        }
-                        let (a, b) = (num(d, &format!("min{n}")), num(d, &format!("Max{n}")));
-                        let qty = range(a, b);
-                        let lv = num(d, "Level");
-                        let lv = if lv > 0. {
-                            format!("　Lv.{} 以上", fmt_num(lv))
-                        } else {
-                            String::new()
-                        };
-                        let head = if label == "通常" { "" } else { label };
-                        let mut t = tile(Cat::Item, item, cx.item_name(item), Some(qty.clone()));
-                        t.rate = Some(rate);
-                        drop_to(
-                            format!(
-                                "ドロップ{}{head}{lv}",
-                                if head.is_empty() { "" } else { "　" }
-                            ),
-                            tile_line(
-                                format!("{label}　{}", cx.item_name(item)),
-                                format!("{qty} 個　{}%{lv}", fmt_num(rate)),
-                                t,
-                            ),
-                        );
-                    }
-                }
-                if let Some(area) = text(d, "AreaType") {
-                    for n in 1..=10 {
-                        if let Some(item) = text(d, &format!("AreaItemId{n}")) {
-                            let rate = num(d, &format!("AreaRate{n}"));
-                            if rate <= 0. {
-                                continue;
-                            }
-                            let (a, b) = (
-                                num(d, &format!("AreaMin{n}")),
-                                num(d, &format!("AreaMax{n}")),
-                            );
-                            let mut t =
-                                tile(Cat::Item, item, cx.item_name(item), Some(range(a, b)));
-                            t.rate = Some(rate);
-                            drop_to(
-                                format!("ドロップ　{label}・{area}"),
-                                tile_line(
-                                    format!("{label}（{area}）　{}", cx.item_name(item)),
-                                    format!("{} 個　{}%", range(a, b), fmt_num(rate)),
-                                    t,
-                                ),
-                            );
-                        }
-                    }
+                let lv = num(d, "Level");
+                let lv = if lv > 0. {
+                    format!("　Lv.{} 以上", fmt_num(lv))
+                } else {
+                    String::new()
+                };
+                for DropSlot {
+                    item,
+                    area,
+                    qty,
+                    rate,
+                } in drop_slots(d)
+                {
+                    let label = if area.is_empty() {
+                        label.to_owned()
+                    } else {
+                        format!("{label}・{area}")
+                    };
+                    let mut t = tile(Cat::Item, item, cx.item_name(item), Some(qty.clone()));
+                    t.rate = Some(rate);
+                    let head = if label == "通常" {
+                        String::new()
+                    } else {
+                        format!("　{label}")
+                    };
+                    drop_to(
+                        format!("ドロップ{head}{lv}"),
+                        tile_line(
+                            format!("{label}　{}", cx.item_name(item)),
+                            format!("{qty} 個　{}%{lv}", fmt_num(rate)),
+                            t,
+                        ),
+                    );
                 }
             }
         }
@@ -2467,21 +2838,28 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
 
         let mut sp: Vec<Line> = vec![];
         for k in [low(id), low(&format!("BOSS_{base}"))] {
-            let alpha = k != low(id);
+            let alpha = k.starts_with("boss_");
             for (s, a, b, time) in spawns.get(&k).into_iter().flatten() {
-                let l =
-                    line(if alpha { "ボス個体" } else { "野生" }, s.clone()).with(Visual::Spawn {
-                        min: *a,
-                        max: *b,
-                        time: *time,
-                        alpha,
-                    });
+                let l = line(
+                    if alpha {
+                        "アルファパル"
+                    } else {
+                        "野生"
+                    },
+                    s.clone(),
+                )
+                .with(Visual::Spawn {
+                    min: *a,
+                    max: *b,
+                    time: *time,
+                    alpha,
+                });
                 if !sp.iter().any(|o| o.value == l.value && o.label == l.label) {
                     sp.push(l);
                 }
             }
         }
-        sp.truncate(60);
+
         if let Some((day, night)) = habitats.remove(&low(id)) {
             let says = match (day.len(), night.len()) {
                 (d, _) if day == night => format!("昼と夜で同じ {d} 地点"),
@@ -2495,21 +2873,29 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
             ));
         }
         sections.extend(section("出現（スポナー）", sp));
-        sections.extend(section("檻・釣り", caught(cx, id)));
+        sections.extend(section(
+            "檻・釣り",
+            catches.remove(&low(id)).unwrap_or_default(),
+        ));
 
         let uq: Vec<Line> = unique
             .get(&low(id))
             .into_iter()
             .flatten()
-            .map(|(a, b)| {
+            .map(|(a, b, male)| {
+                let (ga, gb) = match male {
+                    Some(true) => ("（オス）", "（メス）"),
+                    Some(false) => ("（メス）", "（オス）"),
+                    None => ("", ""),
+                };
                 line(
                     "特殊配合",
-                    format!("{} と {}", cx.pal_name(a), cx.pal_name(b)),
+                    format!("{}{ga} と {}{gb}", cx.pal_name(a), cx.pal_name(b)),
                 )
                 .with(Visual::Pair {
                     a: low(bare(a)),
                     b: low(bare(b)),
-                    a_male: None,
+                    a_male: *male,
                     child: low(id),
                     special: true,
                 })
@@ -2561,6 +2947,7 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
             if let Some(short) = x
                 .desc(&format!("PAL_SHORT_DESC_{id}"))
                 .or_else(|| x.desc(&format!("PAL_SHORT_DESC_{base}")))
+                .filter(|s| !crate::i18n::untranslated_description(s))
             {
                 lines.push(x.ink_line("ひとこと", short));
             }
@@ -2604,6 +2991,13 @@ fn pals(cx: &Ctx) -> (Vec<Entry>, Vec<Entry>) {
     )
 }
 
+fn rank_range(values: &[Option<f64>], rank: Option<usize>) -> Option<String> {
+    if let Some(rank) = rank {
+        return Some(fmt_num((*values.get(rank.checked_sub(1)?)?)?));
+    }
+    Some(range((*values.first()?)?, (*values.last()?)?))
+}
+
 /// `{ReferencePassive1_EffectValue1}` → the rank 1–5 values of that passive.
 fn reference_values(
     desc: &str,
@@ -2622,24 +3016,18 @@ fn reference_values(
             if !out.contains(&tag) {
                 continue;
             }
-            let values: Vec<f64> = ranks
+            let values: Vec<_> = ranks
                 .iter()
-                .filter_map(|set| {
+                .map(|set| {
                     let id = field(set, "PassiveSkillIds")
                         .list()
                         .get(k - 1)
                         .and_then(key)?;
-                    Some(num(passives.get(&low(id))?, &format!("EffectValue{v}")))
+                    field(passives.get(&low(id))?, &format!("EffectValue{v}")).number()
                 })
                 .collect();
-            let values = match rank {
-                Some(r) => values.get(r - 1).copied().into_iter().collect(),
-                None => values,
-            };
-            let shown = match (values.first(), values.last()) {
-                (Some(a), Some(b)) if a != b => format!("{}〜{}", fmt_num(*a), fmt_num(*b)),
-                (Some(a), _) => fmt_num(*a),
-                _ => continue,
+            let Some(shown) = rank_range(&values, rank) else {
+                continue;
             };
             out = out.replace(&tag, &shown);
         }
@@ -2652,6 +3040,43 @@ fn reference_values(
 /// and `{ReferenceMsgId_X}` from the appended texts. With `rank`, that
 /// level's values; without, the range over levels 1–5 and the appended
 /// text of level 5. Lines left empty are dropped.
+fn partner_additions(
+    mut rest: &str,
+    rank: Option<usize>,
+    append: &dyn Fn(&str, usize) -> Option<String>,
+    refs: &mut References,
+) -> String {
+    let mut out = String::new();
+    while let Some(i) = rest.find("{ReferenceMsgId_") {
+        let Some(end) = rest[i..].find('}') else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        let key = &rest[i + "{ReferenceMsgId_".len()..i + end];
+        if let Some(raw) = append(key, rank.unwrap_or(5)) {
+            let added = refs.expand(key.to_owned(), &raw, |refs| {
+                partner_additions(&raw, rank, append, refs)
+            });
+            if rank.is_none() && !added.is_empty() && refs.stack.is_empty() {
+                let inner = added
+                    .trim()
+                    .trim_start_matches(['（', '('])
+                    .trim_end_matches(['）', ')']);
+                if crate::i18n::active() {
+                    out.push_str(&format!(" (Lv.5 · {inner})"));
+                } else {
+                    out.push_str(&format!("（Lv.5 で{inner}）"));
+                }
+            } else {
+                out.push_str(&added);
+            }
+        }
+        rest = &rest[i + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn rank_values(
     desc: &str,
     param: Option<&Value>,
@@ -2660,18 +3085,6 @@ fn rank_values(
     append: &dyn Fn(&str, usize) -> Option<String>,
 ) -> String {
     let mut out = desc.to_owned();
-    let shown = |values: Vec<f64>| -> Option<String> {
-        let values: Vec<f64> = match rank {
-            Some(r) => values.get(r - 1).copied().into_iter().collect(),
-            None => values,
-        };
-        let (lo, hi) = (values.first()?, values.last()?);
-        Some(if lo == hi {
-            fmt_num(*lo)
-        } else {
-            format!("{}〜{}", fmt_num(*lo), fmt_num(*hi))
-        })
-    };
     if let Some(p) = param {
         let ranks = field(p, "PassiveSkills").list();
         for k in 1..=4 {
@@ -2680,18 +3093,18 @@ fn rank_values(
                 if !out.contains(&tag) {
                     continue;
                 }
-                let values = ranks
+                let values: Vec<_> = ranks
                     .iter()
-                    .filter_map(|set| {
+                    .map(|set| {
                         let id = field(set, "SkillAndParametersArray")
                             .list()
                             .get(k - 1)
                             .map(|s| field(s, "SkillName"))
                             .and_then(key)?;
-                        Some(num(passives.get(&low(id))?, &format!("EffectValue{v}")))
+                        field(passives.get(&low(id))?, &format!("EffectValue{v}")).number()
                     })
                     .collect();
-                if let Some(text) = shown(values) {
+                if let Some(text) = rank_range(&values, rank) {
                     out = out.replace(&tag, &text);
                 }
             }
@@ -2708,34 +3121,19 @@ fn rank_values(
             ),
         ] {
             if out.contains(tag) {
-                let values = field(active, name)
+                let values: Vec<_> = field(active, name)
                     .list()
                     .iter()
-                    .filter_map(Value::number)
+                    .map(Value::number)
                     .collect();
-                if let Some(text) = shown(values) {
+                if let Some(text) = rank_range(&values, rank) {
                     out = out.replace(tag, &text);
                 }
             }
         }
     }
-    while let Some(i) = out.find("{ReferenceMsgId_") {
-        let Some(end) = out[i..].find('}') else { break };
-        let key = &out[i + "{ReferenceMsgId_".len()..i + end];
-        let text = append(key, rank.unwrap_or(5))
-            .map(|t| match rank {
-                // Level 5's extra, said as such: （Lv.5 でダメージ増加：特大）.
-                None if !t.is_empty() => {
-                    let inner = t
-                        .trim()
-                        .trim_start_matches(['（', '('])
-                        .trim_end_matches(['）', ')']);
-                    format!("（Lv.5 で{inner}）")
-                }
-                _ => t,
-            })
-            .unwrap_or_default();
-        out.replace_range(i..i + end + 1, &text);
+    if param.is_none() {
+        out = partner_additions(&out, rank, append, &mut References::default());
     }
     // The game breaks some sentences mid-way (after 「、」) to fit its
     // panel: those join again; a sentence ends a line.
@@ -2749,7 +3147,69 @@ fn rank_values(
     lines.join("\n")
 }
 
+fn lower_better(t: &str) -> bool {
+    matches!(
+        t,
+        "FullStomach_Decrease"
+            | "FullStomachDecreaseRate"
+            | "Sanity_Decrease"
+            | "SanityDecreaseRate"
+            | "FullStomatch_Decrease"
+            | "EnemySightDetectionRate"
+            | "FallDamageRate"
+            | "PlayerSP_DecreaseRate"
+            | "EquipmentDurabilityRate"
+            | "ShopBuyPrice_Money_Increase"
+            | "OperatingTableCost_Increase"
+            | "PlayerShield_RecoverStartTimeRate"
+    )
+}
+fn percentage(t: &str) -> bool {
+    t.ends_with("Rate")
+        || t.starts_with("ElementBoost")
+        || t.starts_with("ElementResist")
+        || t.starts_with("AttackRate")
+        || t.starts_with("DamageUpIf")
+        || t.starts_with("DamageDownIf")
+        || matches!(
+            t,
+            "ShotAttack"
+                | "MeleeAttack"
+                | "Defense"
+                | "CraftSpeed"
+                | "MoveSpeed"
+                | "Stamina"
+                | "MaxSP"
+                | "MaxHP"
+                | "FullStomach_Decrease"
+                | "FullStomatch_Decrease"
+                | "Sanity_Decrease"
+                | "Logging"
+                | "Mining"
+                | "CollectItem"
+                | "AttackSpeedUp"
+                | "ActiveSkillCoolTime_Decrease"
+                | "LifeSteal"
+                | "ReloadSpeedUp"
+                | "MeleeAttackSpeedUp"
+                | "MeleeDamageUp"
+                | "BreedSpeed"
+                | "BreedSpeed_InBaseCamp"
+                | "OperatingTableCost_Increase"
+                | "ShopBuyPrice_Money_Increase"
+                | "ShopSellPrice_Money_Increase"
+                | "DamageRateByEquippedWeapon"
+                | "BodyPartsWeakDamage"
+        )
+}
 fn effects(x: &Texts, r: &Value) -> String {
+    effect_lines(x, r)
+        .into_iter()
+        .map(|l| l.value)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+fn effect_lines(x: &Texts, r: &Value) -> Vec<Line> {
     let mut parts = vec![];
     for n in 1..=4 {
         if let Some(t) = text(r, &format!("EffectType{n}")).filter(|t| !t.starts_with("Dummy_")) {
@@ -2766,10 +3226,24 @@ fn effects(x: &Texts, r: &Value) -> String {
                 "ToTrainerAndOtomo" => "（プレイヤーと手持ち）",
                 o => o,
             };
-            parts.push(format!("{}{target}", effect_text(&effect_name(t, x), v)));
+            let value = format!(
+                "{}{target}",
+                effect_text(&effect_name(t, x), v, percentage(t))
+            );
+            let len = value.len();
+            let mut l = line("効果", value);
+            if v != 0. {
+                let ink = if (v > 0.) != lower_better(t) {
+                    Ink::Up
+                } else {
+                    Ink::Down
+                };
+                l = l.with(Visual::Ink(vec![(0..len, ink)]));
+            }
+            parts.push(l);
         }
     }
-    parts.join("、")
+    parts
 }
 
 fn range(a: f64, b: f64) -> String {
@@ -2793,7 +3267,8 @@ fn effect_name(t: &str, x: &Texts) -> String {
         "FullStomach_Decrease" | "FullStomachDecreaseRate" => "満腹度減少",
         "Sanity_Decrease" | "SanityDecreaseRate" => "SAN 減少",
         "CollectItem" => "採集量",
-        "LogSpeed" | "Deforest" => "伐採",
+        "Nocturnal" => "夜行性",
+        "Logging" | "LogSpeed" | "Deforest" => "伐採",
         "MiningSpeed" | "Mining" => "採掘",
         "FullStomatch_Decrease" => "満腹度減少",
         "AttackSpeedUp" => "攻撃速度",
@@ -2829,7 +3304,7 @@ fn effect_name(t: &str, x: &Texts) -> String {
         "DefeatEnemy_DropMoney" => "敵を倒したときのお金",
         "DefeatEnemy_StackBuff" => "敵を倒すごとの強化",
         "Defuser_ExplosiveSpore" => "爆発胞子の解除",
-        "EggAlphaConversion" => "孵化でボス個体になる",
+        "EggAlphaConversion" => "孵化でアルファパルになる",
         "EggObtainExtraEgg" => "タマゴの追加入手",
         "EnemySightDetectionRate" => "敵に見つかりやすさ",
         "EquipmentDurabilityRate" => "装備の耐久の減り",
@@ -2973,6 +3448,9 @@ fn effect_name(t: &str, x: &Texts) -> String {
                 "Leaf" | "Grass" => "Leaf",
                 o => o,
             };
+            if crate::i18n::active() {
+                return format!("{} · {}", x.element(e), crate::i18n::text(suffix));
+            }
             return format!("{}{suffix}", x.element(e).trim_end_matches("属性"));
         }
     }
@@ -2980,11 +3458,15 @@ fn effect_name(t: &str, x: &Texts) -> String {
 }
 
 /// An effect and its value; an on-off effect (value 0) by its name alone.
-fn effect_text(name: &str, v: f64) -> String {
+fn effect_amount(v: f64, percentage: bool) -> String {
+    let suffix = if percentage { "%" } else { "" };
+    format!("{}{suffix}", signed(v))
+}
+fn effect_text(name: &str, v: f64, percentage: bool) -> String {
     if v == 0. {
         name.to_owned()
     } else {
-        format!("{name} {}", signed(v))
+        format!("{name} {}", effect_amount(v, percentage))
     }
 }
 
@@ -3069,6 +3551,11 @@ pub fn pal_sell_price(price: f64, level: f64) -> i64 {
 }
 
 fn items(cx: &Ctx) -> Vec<Entry> {
+    let sort_ids: HashMap<_, _> = cx
+        .rows("DT_ItemDataTable")
+        .iter()
+        .map(|(k, r)| (low(k), num(r, "SortID") as i64))
+        .collect();
     let x = &cx.x;
     let mut produced: HashMap<String, Vec<(String, &Value)>> = HashMap::new();
     for (k, r) in cx.rows("DT_MapObjectItemProductDataTable") {
@@ -3124,17 +3611,18 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             }
         }
     }
-    let mut drops: HashMap<String, Vec<String>> = HashMap::new();
+    let mut drops: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     for (_, r) in cx.rows("DT_PalDropItem") {
-        let Some(c) = text(r, "CharacterID") else {
+        let Some(c) = drop_owner(r).filter(|id| cx.pal_name(id) != *id) else {
             continue;
         };
-        for n in 1..=10 {
-            if let Some(i) = text(r, &format!("ItemId{n}")) {
-                let list = drops.entry(low(i)).or_default();
-                if !list.iter().any(|s| s == c) {
-                    list.push(c.to_owned());
-                }
+        for slot in drop_slots(r) {
+            let list = drops.entry(low(slot.item)).or_default();
+            if !list
+                .iter()
+                .any(|(id, area)| id.eq_ignore_ascii_case(c) && *area == slot.area)
+            {
+                list.push((c, slot.area));
             }
         }
     }
@@ -3161,7 +3649,7 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             }
         }
     }
-    let lottery = sources::lottery_sources(cx);
+    let lottery = &cx.lottery;
     // Fixed pickups on the map: the pickup's ID and how many it gives.
     let mut pickups: HashMap<String, Vec<(String, f64)>> = HashMap::new();
     for (k, r) in cx.rows("DT_ItemPickupDataTable") {
@@ -3177,6 +3665,11 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             }
         }
     }
+    let products: HashMap<_, _> = cx
+        .rows("DT_ItemRecipeDataTable")
+        .iter()
+        .filter_map(|(id, r)| Some((low(id), text(r, "Product_Id")?)))
+        .collect();
     let mut tech: HashMap<String, (String, String)> = HashMap::new();
     for (k, r) in cx.rows("DT_TechnologyRecipeUnlock") {
         let name = text(r, "Name")
@@ -3185,7 +3678,8 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             .unwrap_or_else(|| k.clone());
         for i in field(r, "UnlockItemRecipes").list() {
             if let Some(i) = i.text() {
-                tech.entry(low(i)).or_insert((k.clone(), name.clone()));
+                tech.entry(low(products.get(&low(i)).copied().unwrap_or(i)))
+                    .or_insert((k.clone(), name.clone()));
             }
         }
     }
@@ -3195,9 +3689,7 @@ fn items(cx: &Ctx) -> Vec<Entry> {
         if field(r, "bLegalInGame") != &Value::Bool(true) {
             continue;
         }
-        let name = text(r, "OverrideName")
-            .and_then(|k| x.get(k).map(|s| x.rich(s)))
-            .or_else(|| x.item(id));
+        let name = x.item(id);
         let Some(name) = name else { continue };
         let (ta, tb) = (
             text(r, "TypeA").unwrap_or("—"),
@@ -3211,7 +3703,7 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             // The game names an item's kind but not its sub-kind; that one
             // stays in the search and the raw fields.
             line("種別", ta.to_owned()),
-            line("ランク", fmt_num(num(r, "Rank"))),
+            line("ランク", fmt_num(num(r, "Rank"))).role(LineRole::Rank),
             line("レア度", fmt_num(num(r, "Rarity"))),
             line("重量", fmt_num(num(r, "Weight"))),
             line(
@@ -3327,19 +3819,27 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             };
             get.push(line("ショップ", format!("{shop}{p}")));
         }
-        let dropped = drops.get(&low(id)).map_or(0, Vec::len);
-        for c in drops.get(&low(id)).into_iter().flatten().take(40) {
+        for &(c, area) in drops.get(&low(id)).into_iter().flatten() {
+            let label = if area.is_empty() {
+                "ドロップ".to_owned()
+            } else {
+                format!("ドロップ（{area}）")
+            };
+            let name = cx.pal_label(c);
             get.push(tile_line(
-                "ドロップ",
-                cx.pal_label(c),
-                tile(Cat::Pal, c, cx.pal_name(c), None),
+                label,
+                name.clone(),
+                tile(Cat::Pal, c, name, None),
             ));
         }
-        more(&mut get, dropped, 40);
         for (place, n) in pickups.get(&low(id)).into_iter().flatten() {
             get.push(line(
                 "決まった場所で拾える",
-                format!("{place}　{} 個", fmt_num(*n)),
+                format!(
+                    "{}　{} 個",
+                    sources::region(place).unwrap_or("フィールド"),
+                    fmt_num(*n)
+                ),
             ));
         }
         let sources = lottery.get(&low(id)).map_or(&[][..], Vec::as_slice);
@@ -3351,7 +3851,12 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             };
             get.push(line(
                 s.label.clone(),
-                format!("{}%　{count}　（抽選表 {}）", fmt_num(s.chance), s.field),
+                format!(
+                    "{}　{count}",
+                    s.chance
+                        .map(percent)
+                        .unwrap_or_else(|| "枠の確率は不明".into())
+                ),
             ));
         }
         more(&mut get, sources.len(), 30);
@@ -3422,12 +3927,19 @@ fn items(cx: &Ctx) -> Vec<Entry> {
             })
             .collect();
         sections.extend(section("研究の素材", lab));
-        let used_total = uses.get(&low(id)).map_or(0, |u| u.len());
+        if !sections
+            .iter()
+            .any(|s| matches!(s.title.as_str(), "入手" | "製作" | "生産・栽培"))
+        {
+            sections.extend(section(
+                "入手",
+                vec![line("入手方法", "本体の表からは確認できません")],
+            ));
+        }
         let mut used: Vec<Line> = uses
             .get(&low(id))
             .into_iter()
             .flatten()
-            .take(80)
             .map(|p| match p.strip_prefix("build:") {
                 Some(b) => {
                     let n = x.map_object(b).unwrap_or_else(|| b.to_owned());
@@ -3440,14 +3952,23 @@ fn items(cx: &Ctx) -> Vec<Entry> {
                 ),
             })
             .collect();
-        more(&mut used, used_total, 80);
+        used.sort_by_cached_key(|l| {
+            let (id, kind) = l.link.as_ref().map_or(("", 2), |(cat, id)| {
+                (id.as_str(), usize::from(*cat != Cat::Item))
+            });
+            (
+                kind,
+                sort_ids.get(&low(id)).copied().unwrap_or(i64::MAX),
+                l.value.clone(),
+            )
+        });
         sections.extend(section("素材として使う", used));
         sections.push(raw("DT_ItemDataTable", r));
         order.push((num(r, "SortID") as i64, String::new()));
         out.push(Entry {
             partner_ranks: Vec::new(),
             id: id.clone(),
-            subtitle: ta.to_owned(),
+            subtitle: format!("{ta}　レア度 {}", fmt_num(num(r, "Rarity"))),
             icon: Icon::Item(id.clone()),
             search: low(&format!("{name} {id} {ta} {tb}")),
             name,
@@ -3483,7 +4004,10 @@ fn actives(cx: &Ctx) -> Vec<Entry> {
     let top_power = cx
         .rows("DT_WazaDataTable")
         .iter()
-        .filter(|(_, r)| field(r, "DisabledData").is_default())
+        .filter(|(_, r)| {
+            field(r, "DisabledData").is_default()
+                && text(r, "WazaType").and_then(|id| x.skill(id)).is_some()
+        })
         .map(|(_, r)| num(r, "DisplayPower"))
         .fold(0., f64::max);
     let mut out = vec![];
@@ -3503,7 +4027,14 @@ fn actives(cx: &Ctx) -> Vec<Entry> {
         let power = num(r, "DisplayPower");
         let mut basic = vec![
             line("属性", element.clone()).with(Visual::Elements(marks)),
-            line("分類", text(r, "Category").unwrap_or("—")),
+            line(
+                "分類",
+                match text(r, "Category").unwrap_or("—") {
+                    "Shot" => "射撃",
+                    "Melee" => "近接",
+                    c => c,
+                },
+            ),
             line("威力", fmt_num(power)).with(Visual::Bar {
                 value: power,
                 max: top_power.max(power),
@@ -3526,7 +4057,11 @@ fn actives(cx: &Ctx) -> Vec<Entry> {
             if let Some(e) = text(r, &format!("EffectType{n}")) {
                 basic.push(line(
                     "状態異常",
-                    format!("{e}　{}", fmt_num(num(r, &format!("EffectValue{n}")))),
+                    format!(
+                        "{}　{}",
+                        status_name(e),
+                        fmt_num(num(r, &format!("EffectValue{n}")))
+                    ),
                 ));
             }
         }
@@ -3612,11 +4147,31 @@ fn passives(cx: &Ctx) -> Vec<Entry> {
         };
         let rank = num(r, "Rank");
         let mut basic = vec![
-            line("ランク", fmt_num(rank)),
-            line("効果", effects(x, r)),
+            line("ランク", fmt_num(rank)).role(LineRole::Rank),
             line("抽選の重み", fmt_num(num(r, "LotteryWeight"))),
             line("内部 ID", id.clone()),
         ];
+        basic.extend(effect_lines(x, r));
+        let targets: BTreeSet<_> = (1..=4)
+            .filter_map(|n| text(r, &format!("TargetType{n}")))
+            .filter_map(|t| match t {
+                "ToSelf" => Some("自身"),
+                "ToTrainer" => Some("プレイヤー"),
+                "ToSelfAndTrainer" => Some("自身とプレイヤー"),
+                "ToBuildObject" => Some("建築物"),
+                "ToBaseCampPal" => Some("拠点のパル"),
+                "ToOtomo" => Some("手持ちのパル"),
+                "ToActiveOtomo" => Some("出しているパル"),
+                "ToTrainerAndOtomo" => Some("プレイヤーと手持ち"),
+                _ => None,
+            })
+            .collect();
+        if !targets.is_empty() {
+            basic.push(line(
+                "効果の対象",
+                targets.into_iter().collect::<Vec<_>>().join("・"),
+            ));
+        }
         for (f, label) in [
             ("AddPal", "パルに付く"),
             ("AddRarePal", "レアパルに付く"),
@@ -3643,6 +4198,23 @@ fn passives(cx: &Ctx) -> Vec<Entry> {
                     &fmt_num(num(r, &format!("EffectValue{n}"))),
                 );
             }
+            if d.contains("{Group_")
+                && let Some(group) = text(r, "GroupPassiveId")
+            {
+                for (member, row) in cx.rows("DT_PassiveSkill_Main") {
+                    if text(row, "GroupPassiveId") != Some(group) {
+                        continue;
+                    }
+                    for n in 1..=4 {
+                        if let Some(value) = field(row, &format!("EffectValue{n}")).number() {
+                            d = d.replace(
+                                &format!("{{Group_{member}_EffectValue{n}}}"),
+                                &fmt_num(value),
+                            );
+                        }
+                    }
+                }
+            }
             basic.insert(0, line("説明", d));
         }
         sections.extend(section("基本情報", basic));
@@ -3656,7 +4228,7 @@ fn passives(cx: &Ctx) -> Vec<Entry> {
                 tile_line(
                     "固定で持つ",
                     cx.pal_label(p),
-                    tile(Cat::Pal, p, cx.pal_name(p), None),
+                    tile(Cat::Pal, p, cx.pal_label(p), None),
                 )
             })
             .collect();
@@ -3690,6 +4262,12 @@ fn tower_boss(x: &Texts, key: &str) -> String {
             .filter(|s| !s.starts_with('？'))
             .map(str::to_owned)
     };
+    let key = match key {
+        "VolcanoBoss" => "ElectricBoss",
+        "DarkIslandBoss" => "VikingBoss",
+        "SkyIslandBoss" => "SorajimaBoss",
+        key => key,
+    };
     let tower = named(format!("BOSS_BATTLE_NAME_{key}")).or_else(|| {
         key.strip_suffix("Boss")
             .and_then(|stem| named(format!("BOSS_BATTLE_NAME_{stem}Room")))
@@ -3722,6 +4300,14 @@ fn techs(cx: &Ctx) -> Vec<Entry> {
         let boss = field(r, "IsBossTechnology") == &Value::Bool(true);
         let mut basic = vec![
             line("必要レベル", fmt_num(num(r, "LevelCap"))),
+            line(
+                "技術の分類",
+                if boss {
+                    "古代テクノロジー"
+                } else {
+                    "テクノロジー"
+                },
+            ),
             line(
                 if boss {
                     "古代テクノロジーポイント"
@@ -3762,23 +4348,24 @@ fn techs(cx: &Ctx) -> Vec<Entry> {
         // Each unlock with the materials it needs, so a technology can be
         // planned without opening every recipe.
         let mut un = vec![];
+        let mut unlocked = BTreeSet::new();
         let mut total: BTreeMap<String, f64> = BTreeMap::new();
         for i in field(r, "UnlockItemRecipes")
             .list()
             .iter()
             .filter_map(Value::text)
         {
-            let mats = recipes
-                .get(&low(i))
-                .map(|rc| cx.materials(rc, 5))
-                .unwrap_or_default();
+            let rc = recipes.get(&low(i));
+            let mats = rc.map(|rc| cx.materials(rc, 5)).unwrap_or_default();
+            let i = rc.and_then(|rc| text(rc, "Product_Id")).unwrap_or(i);
+            let count = rc.map_or(1., |rc| num(rc, "Product_Count").max(1.));
             for (m, n) in &mats {
                 *total.entry(m.clone()).or_default() += n;
             }
             un.push(
                 link(cx.item_name(i), cx.material_text(&mats), Cat::Item, i).with(Visual::Make {
                     inputs: cx.material_tiles(&mats),
-                    output: tile(Cat::Item, i, cx.item_name(i), None),
+                    output: tile(Cat::Item, i, cx.item_name(i), Some(fmt_num(count))),
                     note: None,
                 }),
             );
@@ -3788,6 +4375,9 @@ fn techs(cx: &Ctx) -> Vec<Entry> {
             .iter()
             .filter_map(Value::text)
         {
+            if !unlocked.insert(low(b)) {
+                continue;
+            }
             let mats = buildings
                 .get(&low(b))
                 .map(|row| cx.materials(row, 4))
@@ -3803,7 +4393,7 @@ fn techs(cx: &Ctx) -> Vec<Entry> {
                 }),
             );
         }
-        sections.extend(section("解放内容と素材（1 個ずつ）", un));
+        sections.extend(section("解放内容と素材（各 1 回分）", un));
         let sum: Vec<Line> = total
             .iter()
             .map(|(m, n)| {
@@ -3815,7 +4405,7 @@ fn techs(cx: &Ctx) -> Vec<Entry> {
             })
             .collect();
         if sum.len() > 1 {
-            sections.extend(section("素材の合計（すべて 1 個ずつ作る場合）", sum));
+            sections.extend(section("素材の合計（各 1 回分）", sum));
         }
         sections.push(raw("DT_TechnologyRecipeUnlock", r));
         out.push(Entry {
@@ -3834,7 +4424,15 @@ fn techs(cx: &Ctx) -> Vec<Entry> {
                         .list()
                         .iter()
                         .find_map(Value::text)
-                        .map(|i| Icon::Item(i.to_owned()))
+                        .map(|i| {
+                            Icon::Item(
+                                recipes
+                                    .get(&low(i))
+                                    .and_then(|r| text(r, "Product_Id"))
+                                    .unwrap_or(i)
+                                    .to_owned(),
+                            )
+                        })
                 })
                 .unwrap_or(Icon::None),
             search: low(&format!("{name} {id}")),
@@ -3897,7 +4495,7 @@ fn builds(cx: &Ctx) -> Vec<Entry> {
             continue;
         };
         let (ta, tb) = (
-            text(r, "TypeA").unwrap_or("—"),
+            text(r, "TypeA").unwrap_or("Product"),
             text(r, "TypeB").unwrap_or("—"),
         );
         // The build menu's own name of the tab.
@@ -3916,14 +4514,18 @@ fn builds(cx: &Ctx) -> Vec<Entry> {
         };
         let mut basic = vec![
             line("種別", kind.clone()),
-            line("ランク", fmt_num(num(r, "Rank"))),
+            line("ランク", fmt_num(num(r, "Rank"))).role(LineRole::Rank),
             line("建築作業量", fmt_num(num(r, "RequiredBuildWorkAmount"))),
             line("内部 ID", id.clone()),
         ];
         if let Some(e) = text(r, "RequiredEnergyType") {
             basic.push(line(
                 "消費エネルギー",
-                format!("{e}　{}", fmt_num(num(r, "ConsumeEnergySpeed"))),
+                format!(
+                    "{}　{}",
+                    if e == "Electric" { "電力" } else { e },
+                    fmt_num(num(r, "ConsumeEnergySpeed"))
+                ),
             ));
         }
         let n = num(r, "InstallMaxNumInBaseCamp");
@@ -4160,6 +4762,11 @@ fn research(cx: &Ctx) -> Vec<Entry> {
         let work = text(r, "LabCategoryWorkSuitability")
             .map(|w| x.work(w))
             .unwrap_or_default();
+        let band = text(r, "AssignDefineId")
+            .and_then(|id| id.rsplit('_').next())
+            .and_then(|n| n.parse::<u8>().ok())
+            .unwrap_or(1)
+            .max(1);
         let mut field_line = line("分野", work.clone());
         if let Some(index) = text(r, "LabCategoryWorkSuitability").and_then(work_index) {
             field_line = field_line.with(Visual::Work { index, level: 0 });
@@ -4231,7 +4838,7 @@ fn research(cx: &Ctx) -> Vec<Entry> {
         out.push(Entry {
             partner_ranks: Vec::new(),
             id: id.clone(),
-            subtitle: work.clone(),
+            subtitle: format!("{work}　Lv.{band}"),
             icon: text(r, "LabCategoryWorkSuitability")
                 .and_then(work_index)
                 .map_or(Icon::None, Icon::Work),
@@ -4249,12 +4856,80 @@ mod ink_tests {
     use std::collections::HashMap;
 
     #[test]
+    fn probability_edges() {
+        for (p, want) in [
+            (0., "0%"),
+            (0.000005, "<0.01%"),
+            (99.999, ">99.99%"),
+            (100., "100%"),
+        ] {
+            assert_eq!(super::percent(p), want);
+        }
+    }
+    #[test]
+    fn references_have_no_cycles_or_rank_shifts() {
+        let mut t = Texts {
+            text: HashMap::new(),
+            descs: HashMap::new(),
+            item_names: HashMap::new(),
+        };
+        let a = "<ItemName id=|a|/>";
+        let b = "<ItemName id=|b|/>";
+        t.text.insert("item_name_a".into(), a.into());
+        assert_eq!(t.rich(a), "［itemname/a］");
+        t.text.insert("item_name_a".into(), b.into());
+        t.text.insert("item_name_b".into(), a.into());
+        assert_eq!(t.rich(a), "［itemname/a］");
+        t.text.insert("item_name_b".into(), "ok".into());
+        assert_eq!(t.rich(a), "ok");
+        let added = super::partner_additions(
+            "{ReferenceMsgId_X}",
+            Some(2),
+            &|k, _| {
+                Some(
+                    if k == "X" {
+                        "{ReferenceMsgId_Y}"
+                    } else {
+                        "{ReferenceMsgId_X}"
+                    }
+                    .into(),
+                )
+            },
+            &mut super::References::default(),
+        );
+        assert_eq!(added, "［X］");
+        for gap in [1, 2, 5] {
+            let values: Vec<_> = (1..=5).map(|i| (i != gap).then_some(i as f64)).collect();
+            for rank in 1..=5 {
+                assert_eq!(
+                    super::rank_range(&values, Some(rank)),
+                    (rank != gap).then(|| rank.to_string())
+                );
+            }
+        }
+    }
+    #[test]
+    fn item_aliases_are_shared_by_references_and_names() {
+        let x = Texts {
+            text: HashMap::from([
+                ("item_name_base".into(), "Base".into()),
+                ("item_name_tier".into(), "Tier".into()),
+            ]),
+            descs: HashMap::new(),
+            item_names: HashMap::from([("tier".into(), "ITEM_NAME_Base".into())]),
+        };
+        assert_eq!(x.item("Tier").as_deref(), Some("Base"));
+        assert_eq!(x.rich("<itemName id=|Tier|/>"), "Base");
+    }
+
+    #[test]
     fn styles_become_spans() {
         let mut text = HashMap::new();
         text.insert("common_element_name_fire".to_owned(), "炎属性".to_owned());
         let x = Texts {
             text,
             descs: HashMap::new(),
+            item_names: HashMap::new(),
         };
         let (t, inks) = x.inked(
             "\r\n満腹度の減りが<NumBlue_13>10%</>減る<img id=|ElemIcon_Fire|/><uiCommon id=|COMMON_ELEMENT_NAME_Fire| style=|Elem_Fire|/>  ",

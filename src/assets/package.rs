@@ -131,7 +131,7 @@ impl Package {
     pub fn object(&self, index: i32) -> Option<&str> {
         match index {
             0 => None,
-            i if i < 0 => self.imports.get((-i - 1) as usize).map(|m| m.name.as_str()),
+            i if i < 0 => self.imports.get((!i) as usize).map(|m| m.name.as_str()),
             i => self.exports.get((i - 1) as usize).map(|e| e.name.as_str()),
         }
     }
@@ -140,7 +140,7 @@ impl Package {
     pub fn import_package(&self, index: i32) -> Option<&str> {
         let mut at = index;
         for _ in 0..16 {
-            let m = self.imports.get((-at - 1) as usize)?;
+            let m = self.imports.get((!at) as usize)?;
             if m.outer == 0 {
                 return Some(&m.name);
             }
@@ -157,11 +157,18 @@ impl Package {
     pub fn bytes(&self, pak: &Pak, index: i32) -> Result<Vec<u8>> {
         let e = self
             .exports
-            .get((index - 1) as usize)
+            .get(
+                index
+                    .checked_sub(1)
+                    .context("参照先のオブジェクトがありません")? as usize,
+            )
             .context("参照先のオブジェクトがありません")?;
         ensure!(e.size <= 32 << 20, "オブジェクトが大きすぎます");
         if e.offset < self.header_size {
-            let end = (e.offset + e.size) as usize;
+            let end = e
+                .offset
+                .checked_add(e.size)
+                .context("オブジェクトが範囲外です")? as usize;
             return Ok(self
                 .head
                 .get(e.offset as usize..end)
@@ -171,7 +178,10 @@ impl Package {
         let at = e.offset - self.header_size;
         match &self.body {
             Some(b) => Ok(b
-                .get(at as usize..(at + e.size) as usize)
+                .get(
+                    at as usize
+                        ..at.checked_add(e.size).context("オブジェクトが範囲外です")? as usize,
+                )
                 .context("オブジェクトが範囲外です")?
                 .to_vec()),
             None => pak.load_range(&format!("{}.uexp", self.path), at, e.size),
@@ -284,7 +294,7 @@ impl<'a> Layouts<'a> {
         let children = r.u32()? as usize;
         ensure!(children <= 1 << 16, "クラスの子が多すぎます");
         r.take(children * 4)?;
-        let mut fields = self.properties(p, &mut r)?;
+        let mut fields = self.properties(p, &mut r, 0)?;
         let parent = self.class(p, sup, depth + 1)?;
         fields.extend(parent.fields.iter().cloned());
         Ok(Arc::new(StructDef {
@@ -294,12 +304,15 @@ impl<'a> Layouts<'a> {
         }))
     }
 
-    fn properties(&self, p: &Package, r: &mut Reader) -> Result<Vec<Field>> {
+    fn properties(&self, p: &Package, r: &mut Reader, depth: usize) -> Result<Vec<Field>> {
         let n = r.u32()? as usize;
         ensure!(n <= 4096, "プロパティが多すぎます");
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
-            out.push(self.field(p, r, 0)?.context("プロパティの型がありません")?);
+            out.push(
+                self.field(p, r, depth)?
+                    .context("プロパティの型がありません")?,
+            );
         }
         Ok(out)
     }
@@ -361,7 +374,7 @@ impl<'a> Layouts<'a> {
             }
             "Struct" => {
                 let s = r.u32()? as i32;
-                Type::Struct(self.structure(p, s)?)
+                Type::Struct(self.structure(p, s, depth + 1)?)
             }
             "Array" => Type::Array(Box::new(inner(r)?)),
             "Set" => Type::Set(Box::new(inner(r)?)),
@@ -404,7 +417,7 @@ impl<'a> Layouts<'a> {
 
     /// A struct a blueprint property names: native, or a user-defined
     /// struct in its own package.
-    fn structure(&self, p: &Package, index: i32) -> Result<Arc<StructDef>> {
+    fn structure(&self, p: &Package, index: i32, depth: usize) -> Result<Arc<StructDef>> {
         let name = p.object(index).context("構造体がありません")?;
         let package = if index < 0 {
             p.import_package(index).unwrap_or_default().to_owned()
@@ -440,7 +453,7 @@ impl<'a> Layouts<'a> {
         let children = r.u32()? as usize;
         ensure!(children <= 1 << 16, "構造体の子が多すぎます");
         r.take(children * 4)?;
-        let fields = self.properties(&owner, &mut r)?;
+        let fields = self.properties(&owner, &mut r, depth)?;
         let d = Arc::new(StructDef {
             name: name.to_owned(),
             size: 0,
@@ -454,11 +467,20 @@ impl<'a> Layouts<'a> {
     pub fn decode(&self, p: &Package, index: i32) -> Result<Value> {
         let e = p
             .exports
-            .get((index - 1) as usize)
+            .get(
+                index
+                    .checked_sub(1)
+                    .context("参照先のオブジェクトがありません")? as usize,
+            )
             .context("参照先のオブジェクトがありません")?;
         let layout = self.class(p, e.class, 0)?;
         let data = p.bytes(self.pak, index)?;
-        Decoder { names: &p.names }.unversioned(&mut Reader::new(&data), &layout, 0)
+        Decoder { names: &p.names }.decode_fields(
+            &mut Reader::new(&data),
+            &layout,
+            0,
+            e.name == "Default__BP_PalGameSetting_C",
+        )
     }
 
     /// The class defaults of a blueprint class `p` imports, decoded.
@@ -551,67 +573,6 @@ impl super::Assets {
             notifies: list("Notifies", "NotifyName"),
             sections: list("CompositeSections", "SectionName"),
         })
-    }
-
-    /// One export of a package decoded with its class layout, for private
-    /// checks only. `path` is the PAK path without its extension; `export`
-    /// is a name, or `#` and a 1-based index for a name used twice.
-    #[doc(hidden)]
-    pub fn export_for_qa(&self, path: &str, export: &str) -> Result<Value> {
-        let reflection = self.reflection()?;
-        let layouts = Layouts::new(&self.pak, reflection);
-        let p = Package::open(&self.pak, path, ".uasset", true)?;
-        let at = match export.strip_prefix('#') {
-            Some(index) => index
-                .parse::<usize>()?
-                .checked_sub(1)
-                .context("番号は 1 からです")?,
-            None => p
-                .exports
-                .iter()
-                .position(|e| e.name == export)
-                .context("オブジェクトがありません")?,
-        };
-        layouts.decode(&p, at as i32 + 1)
-    }
-
-    /// Every export's name, class and outer index, for private checks only.
-    #[doc(hidden)]
-    pub fn exports_for_qa(&self, path: &str) -> Result<Vec<(String, String, i32)>> {
-        let p = Package::open(&self.pak, path, ".uasset", false)?;
-        Ok(p.exports
-            .iter()
-            .map(|e| (e.name.clone(), p.class_name(e).to_owned(), e.outer))
-            .collect())
-    }
-
-    /// Every import's name and outer index, for private checks only.
-    #[doc(hidden)]
-    pub fn imports_for_qa(&self, path: &str) -> Result<Vec<(String, i32)>> {
-        let p = Package::open(&self.pak, path, ".uasset", false)?;
-        Ok(p.imports
-            .iter()
-            .map(|m| (m.name.clone(), m.outer))
-            .collect())
-    }
-
-    /// One export's serialized bytes and the package's names, for private
-    /// checks only.
-    #[doc(hidden)]
-    pub fn export_bytes_for_qa(&self, path: &str, export: &str) -> Result<(Vec<String>, Vec<u8>)> {
-        let p = Package::open(&self.pak, path, ".uasset", true)?;
-        let at = match export.strip_prefix('#') {
-            Some(index) => index
-                .parse::<usize>()?
-                .checked_sub(1)
-                .context("番号は 1 からです")?,
-            None => p
-                .exports
-                .iter()
-                .position(|e| e.name == export)
-                .context("オブジェクトがありません")?,
-        };
-        Ok((p.names.clone(), p.bytes(&self.pak, at as i32 + 1)?))
     }
 }
 
@@ -808,9 +769,14 @@ fn number_lists(
 /// Code that has the settings reads them with [`GameSettings::number`];
 /// the save model, which has not, uses these.
 pub const BASELINE: &[(&str, f64)] = &[
+    ("WazaAttackerLevelDamage_Power", 0.5),
+    ("FinalDamageRate_Waza", 0.8),
+    ("DamageRandomRate_Min", 0.9),
+    ("DamageRandomRate_Max", 1.1),
+    ("OtomoWazaCoolDownSpeedRate", 1.),
     ("CharacterMaxLevel", 80.),
     ("CharacterMaxRank", 5.),
-    ("OtomoLevelSyncAddMaxLevel", 3.),
+    ("OtomoLevelSyncAddMaxLevel", 0.),
     ("StatusCalculate_LevelMultiply_HP", 0.5),
     ("StatusCalculate_TribePlus_HP", 10.),
     ("StatusCalculate_ConstPlus_HP", 500.),
@@ -826,7 +792,7 @@ pub const BASELINE: &[(&str, f64)] = &[
     ("AddAttackPerAttackRank", 0.03),
     ("AddDefencePerDefenceRank", 0.03),
     ("AddWorkSpeedPerWorkSpeedRank", 0.03),
-    ("FriendshipPoint_Min", -15000.),
+    ("FriendshipPoint_Min", 0.),
     ("FriendshipPoint_Max", 250000.),
     ("NickNameMaxLength", 24.),
     (
@@ -1052,12 +1018,18 @@ impl super::Assets {
         } else {
             vec![]
         };
-        let (bosses, boss_hp) = self.boss_battles().unwrap_or_default();
+        let (bosses, boss_hp) = self
+            .boss_battles()
+            .inspect_err(|e| self.pak.issue(format!("ボス戦: {e:#}")))
+            .unwrap_or_default();
         Ok(GameSettings {
             values,
             weak,
             extra_candidates,
-            breeding_items: self.breeding_items(&layouts).unwrap_or_default(),
+            breeding_items: self
+                .breeding_items(&layouts)
+                .inspect_err(|e| self.pak.issue(format!("配合アイテム: {e:#}")))
+                .unwrap_or_default(),
             default_techs,
             rank_up,
             work: work_ranks(&decoded),
@@ -1183,4 +1155,22 @@ fn work_ranks(d: &serde_json::Value) -> WorkRanks {
     out.transport_range = nums(d.get("TransportItemAbsorbRangeByWorkSuitabilityRank"));
     out.speeds.retain(|_, v| !v.is_empty());
     out
+}
+
+#[cfg(test)]
+#[test]
+fn extreme_package_references_are_missing() {
+    let p = Package {
+        path: String::new(),
+        names: vec![],
+        imports: vec![],
+        exports: vec![],
+        header_size: 0,
+        head: vec![],
+        body: None,
+    };
+    for index in [i32::MIN, -1, 0, 1, i32::MAX] {
+        assert_eq!(p.object(index), None);
+        assert_eq!(p.import_package(index), None);
+    }
 }

@@ -8,9 +8,9 @@
 //! warning. Sets are kept in the editor's data folder (skill-presets.json) and
 //! named, renamed and deleted from the editor settings too.
 use super::*;
+use pal_edit::home::ProfileFile;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 
 const FILE: &str = "skill-presets.json";
 const LIMIT: u64 = 1024 * 1024;
@@ -34,8 +34,9 @@ pub(crate) struct Set {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Stored {
-    Named(Set),
+    // A derived struct also accepts positional arrays. Decode those first.
     Bare(Vec<String>),
+    Named(Set),
 }
 
 fn sets_in<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Set>, D::Error> {
@@ -63,7 +64,7 @@ fn groups_in<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Store {
     #[serde(default, deserialize_with = "sets_in")]
     passives: Vec<Set>,
@@ -84,6 +85,8 @@ pub(crate) struct Store {
     /// name before anything is written over it.
     #[serde(skip)]
     broken: Option<String>,
+    #[serde(skip)]
+    source: Option<ProfileFile>,
 }
 
 /// Which list a set belongs to: the passives, or one species' moves.
@@ -114,9 +117,9 @@ impl PresetKind {
     }
     fn icon(self) -> Icon {
         match self {
-            Self::Passive => Icon::Star,
+            Self::Passive => Icon::Passive,
             Self::Moves => Icon::Skill,
-            Self::Items => Icon::Archive,
+            Self::Items => Icon::Bag,
         }
     }
     fn hint(self) -> &'static str {
@@ -142,45 +145,50 @@ impl Group {
 
 impl Store {
     fn load() -> Store {
-        let read = || -> Result<Store> {
-            let path = Preferences::data_file(FILE)?;
-            if !path.try_exists()? {
-                return Ok(Store::default());
+        let source = Preferences::data_file(FILE).and_then(|path| ProfileFile::read(&path, LIMIT));
+        let mut store = match source {
+            Ok(source) => {
+                let mut store = source.data().map_or_else(Self::default, |data| {
+                    serde_json::from_slice(data).unwrap_or_else(|e| Store {
+                        broken: Some(format!("{e:#}")),
+                        ..Store::default()
+                    })
+                });
+                store.source = Some(source);
+                store
             }
-            let mut text = String::new();
-            std::fs::File::open(path)?
-                .take(LIMIT + 1)
-                .read_to_string(&mut text)?;
-            ensure!(
-                text.len() as u64 <= LIMIT,
-                "プリセットのファイルが大きすぎます"
-            );
-            Ok(serde_json::from_str(&text)?)
+            Err(e) => Self {
+                broken: Some(format!("{e:#}")),
+                ..Self::default()
+            },
         };
-        read().unwrap_or_else(|e| Store {
-            broken: Some(format!("{e:#}")),
-            ..Store::default()
-        })
+        store.shuffle_passives.get_or_insert(store.shuffle);
+        store
     }
     fn save(&mut self) -> Result<()> {
-        let path = Preferences::data_file(FILE)?;
-        if self.broken.is_some() && path.try_exists()? {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            std::fs::rename(
-                &path,
-                path.with_extension(format!("unreadable-{stamp}.json")),
-            )?;
-        }
+        self.save_to(&Preferences::data_file(FILE)?)
+    }
+
+    fn save_to(&mut self, path: &std::path::Path) -> Result<()> {
+        self.shuffle_passives.get_or_insert(self.shuffle);
+        let text = serde_json::to_vec_pretty(self)?;
+        ensure!(
+            text.len() as u64 <= LIMIT,
+            "プリセットのファイルが大きすぎます"
+        );
+        self.source
+            .as_mut()
+            .context("設定ファイルが変更されました。開き直してください")?
+            .replace(path, text, self.broken.is_some())?;
         self.broken = None;
-        let text = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, path)?;
         Ok(())
     }
     /// Whether applying a set puts it in a random order.
+    fn toggle(&mut self, passive: bool) {
+        let other = self.shuffle_passives.get_or_insert(self.shuffle);
+        let flag = if passive { other } else { &mut self.shuffle };
+        *flag = !*flag;
+    }
     fn shuffles(&self, passive: bool) -> bool {
         if passive {
             self.shuffle_passives.unwrap_or(self.shuffle)
@@ -227,15 +235,35 @@ struct Row {
     reason: String,
     /// Moves above the individual's level.
     warn: String,
-    /// The set the individual has now.
-    current: bool,
 }
 
-/// The open list: which section, for which individual.
+fn matches_skills(now: &[String], ids: &[String], shuffle: bool) -> bool {
+    if now.len() != ids.len() {
+        return false;
+    }
+    if !shuffle {
+        return now
+            .iter()
+            .zip(ids)
+            .all(|(v, id)| v.eq_ignore_ascii_case(id));
+    }
+    let sorted = |v: &[String]| {
+        let mut values = v
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        values
+    };
+    sorted(now) == sorted(ids)
+}
+
+/// One dialog bound to the individual and the section that opened it.
 pub(crate) struct View {
-    pub(super) field: Field,
+    pub(crate) field: Field,
     pal: usize,
     rows: Vec<Row>,
+    born: std::time::Instant,
 }
 
 /// The items of every kept item set, so the player page has their icons.
@@ -277,16 +305,42 @@ impl Editor {
         st
     }
 
+    pub(super) fn presets_open(&self, field: Field) -> bool {
+        self.preset_view.as_ref().is_some_and(|v| {
+            v.field == field && self.data.as_ref().and_then(Session::selection) == Some(v.pal)
+        })
+    }
+
     pub(crate) fn toggle_presets(&mut self, field: Field) {
-        if self.preset_view.as_ref().is_some_and(|v| v.field == field) {
+        if self.presets_open(field) {
             self.preset_view = None;
         } else {
+            self.feedback.preset = None;
             self.refresh_presets(field);
         }
     }
 
+    pub(super) fn sync_preset_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(v) = &self.preset_view
+            && (!matches!(self.panel, Panel::Roster)
+                || self.game.is_none()
+                || self.busy
+                || !self.presets_open(v.field))
+        {
+            self.preset_view = None;
+            self.interaction.preset_return.take();
+        }
+        if self.preset_view.is_none()
+            && let Some(button) = self.interaction.preset_return.take()
+            && matches!(self.panel, Panel::Roster)
+            && button.is_rendered(window)
+        {
+            window.focus(&button, cx);
+        }
+    }
+
     /// Checks every set of the section against the selected individual.
-    pub(super) fn refresh_presets(&mut self, field: Field) {
+    pub(crate) fn refresh_presets(&mut self, field: Field) {
         let (Some(s), Some(g)) = (&self.data, &self.game) else {
             return;
         };
@@ -333,13 +387,7 @@ impl Editor {
             } else {
                 format!("{warn}（現在 Lv.{level}）")
             };
-            let now = field.values(s.current());
-            let current = now.len() == ids.len()
-                && ids
-                    .iter()
-                    .all(|id| now.iter().any(|v| v.eq_ignore_ascii_case(id)));
             rows.push(Row {
-                current,
                 name,
                 index,
                 ids,
@@ -352,6 +400,10 @@ impl Editor {
             field,
             pal: s.selected,
             rows,
+            born: self
+                .preset_view
+                .as_ref()
+                .map_or_else(std::time::Instant::now, |v| v.born),
         });
     }
 
@@ -364,21 +416,30 @@ impl Editor {
         let species = s.pal().id.to_ascii_lowercase();
         let saved = {
             let mut store = self.presets();
-            let store = store.as_mut().unwrap();
-            let sets = store.sets_mut(&Group::of(field, &species));
-            if sets.iter().any(|x| x.ids == ids) {
+            let mut draft = store.as_ref().unwrap().clone();
+            let sets = draft.sets_mut(&Group::of(field, &species));
+            if sets.iter().any(|x| matches_skills(&x.ids, &ids, false)) {
                 None
             } else {
                 sets.push(Set {
                     ids,
                     ..Set::default()
                 });
-                Some(store.save())
+                Some(draft.save().map(|()| *store = Some(draft)))
             }
         };
         match saved {
-            None => self.notice = "同じ組み合わせが登録済みです".into(),
-            Some(Err(e)) => return self.warn(format!("プリセットを保存できません　{e:#}")),
+            None => {
+                self.warning = false;
+                self.notice = "同じ組み合わせが登録済みです".into();
+            }
+            Some(Err(e)) => {
+                return {
+                    self.preset_store.get_mut().take();
+                    self.preset_view = None;
+                    self.warn(format!("プリセットを保存できません　{e:#}"))
+                };
+            }
             Some(Ok(())) => {
                 self.warning = false;
                 self.notice = format!("現在の{}をプリセットに登録しました", field.title());
@@ -389,19 +450,28 @@ impl Editor {
 
     /// Edits the stored sets and saves them; the open list is checked
     /// again.
-    pub(crate) fn edit_presets(&mut self, edit: impl FnOnce(&mut Store)) {
+    pub(crate) fn edit_presets(&mut self, edit: impl FnOnce(&mut Store)) -> bool {
         let saved = {
             let mut store = self.presets();
-            let store = store.as_mut().unwrap();
-            edit(store);
-            store.save()
+            let mut draft = store.as_ref().unwrap().clone();
+            edit(&mut draft);
+            draft.save().map(|()| *store = Some(draft))
         };
         if let Err(e) = saved {
-            return self.warn(format!("プリセットを保存できません　{e:#}"));
+            {
+                self.preset_store.get_mut().take();
+                self.preset_view = None;
+                self.warn(format!("プリセットを保存できません　{e:#}"))
+            };
+            return false;
         }
+        self.warning = false;
+        self.notice = "プリセットを保存しました".into();
+        self.feedback.preset = Some(self.notice.clone());
         if let Some(field) = self.preset_view.as_ref().map(|v| v.field) {
             self.refresh_presets(field);
         }
+        true
     }
 
     pub(crate) fn drop_preset(&mut self, group: Group, index: usize) {
@@ -421,6 +491,20 @@ impl Editor {
                 store.moves.remove(species);
             }
         });
+        if !self.warning {
+            if let Some((ref editing, ref mut position)) = self.preset_rename
+                && *editing == group
+            {
+                if *position == index {
+                    self.preset_rename = None;
+                    self.filter.clear();
+                } else if *position > index {
+                    *position -= 1;
+                }
+            }
+            self.notice = "プリセットを削除しました".into();
+            self.feedback.preset = Some(self.notice.clone());
+        }
     }
 
     fn drop_selected_preset(&mut self, field: Field, index: usize) {
@@ -454,29 +538,25 @@ impl Editor {
         if self.filter.composing() {
             return;
         }
-        let Some((group, index)) = self.preset_rename.take() else {
+        let Some((group, index)) = self.preset_rename.clone() else {
             return;
         };
         let name = self.filter.text.trim().chars().take(40).collect::<String>();
-        self.filter.clear();
         self.edit_presets(|store| {
             if let Some(set) = store.sets_mut(&group).get_mut(index) {
                 set.name = name;
             }
         });
         if !self.warning {
+            self.preset_rename = None;
+            self.filter.clear();
             self.notice = "プリセットの名前を変更しました".into();
+            self.feedback.preset = Some(self.notice.clone());
         }
     }
 
     pub(crate) fn toggle_shuffle(&mut self, passive: bool) {
-        self.edit_presets(|store| {
-            if passive {
-                store.shuffle_passives = Some(!store.shuffles(true));
-            } else {
-                store.shuffle = !store.shuffle;
-            }
-        });
+        self.edit_presets(|store| store.toggle(passive));
     }
 
     fn shuffles(&self, field: Field) -> bool {
@@ -487,6 +567,10 @@ impl Editor {
     }
 
     fn use_preset(&mut self, field: Field, index: usize) {
+        if !self.presets_open(field) {
+            return;
+        }
+        self.refresh_presets(field);
         let Some(s) = &self.data else { return };
         let Some(set) = self
             .preset_view
@@ -496,7 +580,7 @@ impl Editor {
             return;
         };
         let shuffle = self.shuffles(field);
-        if !set.ok || (set.current && !shuffle) {
+        if !set.ok || (!shuffle && matches_skills(field.values(s.current()), &set.ids, false)) {
             return;
         }
         let mut ids = set.ids.clone();
@@ -506,38 +590,75 @@ impl Editor {
             // A new order each time, never the one the individual has.
             for _ in 0..8 {
                 ids.shuffle(&mut rng);
-                if ids != before {
+                if !matches_skills(&ids, &before, false) {
                     break;
                 }
             }
+            if matches_skills(&ids, &before, false) {
+                ids.rotate_left(1);
+            }
         }
         let st = self.with_set(s, field, &ids);
-        self.change(st);
-        self.refresh_presets(field);
+        self.change(st.clone());
+        if self.data.as_ref().is_some_and(|s| s.current() == &st) {
+            self.preset_view = None;
+        } else {
+            self.feedback.preset = Some(self.notice.clone());
+        }
     }
 
-    /// The list under a section heading, when open for it.
-    pub(super) fn preset_list(
-        &self,
-        s: &Session,
-        field: Field,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let view = self
-            .preset_view
-            .as_ref()
-            .filter(|v| v.field == field && v.pal == s.selected)?;
+    /// Keep the roster and the details scroll position intact behind the dialog.
+    pub(super) fn preset_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let view = self.preset_view.as_ref()?;
+        let s = self.data.as_ref()?;
+        let field = view.field;
         let t = self.colors;
         let passive = field == Field::Passive;
         let g = self.game.as_ref()?;
         let shuffle = self.shuffles(field);
-        let mut list = col()
-            .gap(px(2.))
-            .p(px(6.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(rgb(t.surface));
+        let title = tr(format!("{}のプリセット", field.title()));
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) - 40.).clamp(1., 536.);
+        let height = (f32::from(viewport.height) - 64.).clamp(1., 600.);
+        let mut handles = Vec::new();
+        let close = t.tool(
+            "preset-close",
+            Icon::Close,
+            "閉じる",
+            t.dim,
+            cx,
+            |e, _| e.preset_view = None,
+        );
+        handles.extend(keys_ui::last_built());
+        let heading = row()
+            .w_full()
+            .flex_none()
+            .gap_2()
+            .child(Icon::Clipboard.view(17., t.dim))
+            .child(
+                verbatim(title.clone(), 15., t.fg)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal(),
+            )
+            .child(t.badge(view.rows.len().to_string(), t.dim))
+            .child(close);
+        keys_ui::begin_dialog();
+        let mut list = col().id("preset-options").min_h_0().gap_1().scroll_y((
+            "preset-options",
+            field as usize,
+            view.pal,
+        ));
+        if view.rows.is_empty() {
+            list = list.child(
+                row()
+                    .flex_none()
+                    .justify_center()
+                    .py_4()
+                    .child(note("登録した組み合わせはありません", t.dim)),
+            );
+        }
         for set in &view.rows {
             let index = set.index;
             let names = set
@@ -546,7 +667,8 @@ impl Editor {
                 .map(|id| g.name(id, passive))
                 .collect::<Vec<_>>();
             let chips = self.preset_chips(&set.ids, passive);
-            let ok = set.ok && (!set.current || shuffle);
+            let current = matches_skills(field.values(s.current()), &set.ids, shuffle);
+            let ok = set.ok && (!current || shuffle);
             // Why a set is held back and what needs care, alike on both
             // sections: one caution mark at the row's top right corner, as
             // a card of the Pal list carries it, the reasons on its hover.
@@ -564,7 +686,7 @@ impl Editor {
             .aria_label(tr(format!(
                 "{}　{}{}",
                 names.join("・"),
-                if set.current {
+                if current {
                     "適用中"
                 } else if ok {
                     "適用"
@@ -583,20 +705,19 @@ impl Editor {
             .flex_col()
             .items_start()
             .gap(px(3.))
-            .px_1()
-            .pt(px(2.))
-            .pb(px(4.))
+            .px_2()
+            .py_2()
             // A set: a head line with the mark of the set in use and its
             // name, then its skills across the whole width. The set in use
             // is shaded, the others on hover.
             .rounded(px(6.))
-            .when(set.current, |d| d.bg(rgb(t.soft)))
+            .when(current, |d| d.bg(rgb(t.soft)))
             .when(ok, |d| d.hover(move |d| d.bg(rgb(t.hover))))
             .when(!set.ok, |d| d.cursor_not_allowed())
             .child(
                 row()
                     .w_full()
-                    .h(px(18.))
+                    .min_h(px(19.))
                     .gap_1()
                     .pr(px(18.))
                     .child(
@@ -604,16 +725,16 @@ impl Editor {
                             .w(px(12.))
                             .flex_none()
                             .justify_center()
-                            .when(set.current, |d| d.child(Icon::Check.view(12., t.success))),
+                            .when(current, |d| d.child(Icon::Check.view(12., t.success))),
                     )
                     .child(
                         txt(
                             set.name.clone(),
-                            11.,
+                            12.,
                             if set.ok { t.dim } else { t.disabled },
                         )
                         .min_w_0()
-                        .truncate(),
+                        .whitespace_normal(),
                     ),
             )
             .child(chips.w_full().when(!set.ok, |d| d.opacity(0.55)))
@@ -632,63 +753,129 @@ impl Editor {
                         .hint(t, why.join("\n")),
                 )
             });
-            list = list.child(row().items_start().gap_1().child(pick).child(t.tool(
+            handles.extend(keys_ui::last_built());
+            let remove = t.tool(
                 ("drop-preset", index),
-                Icon::Close,
-                "このプリセットを削除",
+                Icon::Trash,
+                format!("{}　{}を削除", field.title(), set.name),
                 t.dim,
                 cx,
                 move |e, _| e.drop_selected_preset(field, index),
-            )));
+            );
+            handles.extend(keys_ui::last_built());
+            list = list.child(row().w_full().flex_none().gap_1().child(pick).child(remove));
         }
         if let Some(why) = self.presets().as_ref().and_then(|s| s.broken.clone()) {
             list = list.child(note(
                 format!(
-                    "プリセットのファイルを読めませんでした（{why}）。次に登録すると、元のファイルは別名で残してから保存します。"
+                    "プリセットのファイルを読めませんでした（{why}）。次に保存すると、元のファイルは別名で残します。"
                 ),
                 t.gold,
             ));
         }
-        let empty = view.rows.is_empty();
-        Some(
-            list.child(
-                row()
-                    .gap_2()
-                    .when(empty, |d| {
-                        d.child(
-                            note("登録した組み合わせはありません", t.dim)
-                                .text_size(px(12.))
-                                .flex_1()
-                                .min_w_0(),
-                        )
-                    })
-                    .when(!empty, |d| d.justify_end())
-                    .child(
-                    t.labeled(
-                        ("keep-preset", field as usize),
-                        Icon::Plus,
-                        (
-                            "登録",
-                            format!(
-                                "現在の{}をプリセットに登録（{}安全ゲートを通る組だけ選べます）",
-                                field.title(),
-                                if shuffle {
-                                    "並び順はランダム・"
-                                } else if passive {
-                                    ""
-                                } else {
-                                    "種族ごとに保存・"
-                                }
-                            ),
-                        ),
-                        t.fg,
-                        cx,
-                        move |e, _| e.keep_preset(field),
-                    )
-                    .flex_none()
-                    .h(px(24.)),
+        let switch = self.shuffle_switch(passive, shuffle, cx).min_w_0();
+        handles.extend(keys_ui::last_built());
+        let keep = t.labeled(
+            ("keep-preset", field as usize),
+            Icon::Plus,
+            (
+                "登録",
+                format!(
+                    "現在の{}をプリセットに登録（{}安全ゲートを通る組だけ選べます）",
+                    field.title(),
+                    if shuffle {
+                        "並び順はランダム・"
+                    } else if passive {
+                        ""
+                    } else {
+                        "種族ごとに保存・"
+                    }
                 ),
             ),
+            t.fg,
+            cx,
+            move |e, _| {
+                e.keep_preset(field);
+                e.feedback.preset = Some(e.notice.clone());
+            },
+        );
+        handles.extend(keys_ui::last_built());
+        let controls = row()
+            .flex_none()
+            .w_full()
+            .gap_2()
+            .justify_between()
+            .child(switch)
+            .child(keep);
+        // Rebuild the focus order with the list, including after removal of
+        // the focused row. Never pass tab or editor shortcuts to the roster.
+        if !handles.iter().any(|h| h.is_focused(window))
+            && let Some(first) = handles.first()
+        {
+            window.focus(first, cx);
+        }
+        let dialog = col()
+            .w(px(width))
+            .max_h(px(height))
+            .p_3()
+            .gap_2()
+            .child(heading)
+            .child(div().flex_none().h(px(1.)).bg(rgb(t.line)))
+            .child(list)
+            .child(div().flex_none().h(px(1.)).bg(rgb(t.line)))
+            .when_some(self.feedback.preset.as_ref(), |d, message| {
+                d.child(note(
+                    message.clone(),
+                    if self.warning { t.gold } else { t.dim },
+                ))
+            })
+            .child(controls);
+        let card = glass::card(t, None, view.born, window, dialog)
+            .id("preset-dialog")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .on_key_down(cx.listener(move |e, k: &KeyDownEvent, window, cx| {
+                if k.keystroke.key == "escape" {
+                    e.preset_view = None;
+                } else if let Some(i) = handles.iter().position(|h| h.is_focused(window)) {
+                    let n = handles.len();
+                    let to = match k.keystroke.key.as_str() {
+                        "tab" if k.keystroke.modifiers.shift => (i + n - 1) % n,
+                        "tab" => (i + 1) % n,
+                        "home" => 0,
+                        "end" => n - 1,
+                        "up" | "left" => i.saturating_sub(1),
+                        "down" | "right" => (i + 1).min(n - 1),
+                        _ => i,
+                    };
+                    window.focus(&handles[to], cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .child(
+                    div()
+                        .id("preset-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(hsla(0., 0., 0., 0.36))
+                        .on_click(cx.listener(|e, _, _, cx| {
+                            e.preset_view = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .child(card)
+                .child(keys_ui::scrollbars(t)),
         )
     }
 
@@ -797,7 +984,7 @@ impl Editor {
                             .into_any_element(),
                     })
                     .child(div().absolute().right(px(1.)).bottom(px(0.)).child(mono(
-                        v.count.to_string(),
+                        super::settings_ui::short_count(i64::from(v.count)),
                         9.,
                         t.fg,
                     ))),
@@ -809,6 +996,45 @@ impl Editor {
         chips
     }
 
+    fn shuffle_switch(&self, passive: bool, on: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = self.colors;
+        let what = if passive { "パッシブ" } else { "装備技" };
+        act(
+            if passive {
+                "preset-shuffle-passive"
+            } else {
+                "preset-shuffle-moves"
+            },
+            cx,
+            move |e, _| e.toggle_shuffle(passive),
+        )
+        .checked(Role::Switch, on)
+        .aria_label(tr(format!(
+            "{what}の適用時に順番をランダムにする　{}",
+            if on { "オン" } else { "オフ" }
+        )))
+        .gap_2()
+        .flex_shrink(1.)
+        .min_h(px(32.))
+        .justify_start()
+        .child(
+            txt("適用時に順番をランダムにする", 13., t.fg)
+                .min_w_0()
+                .whitespace_normal(),
+        )
+        .child(
+            row()
+                .w(px(40.))
+                .flex_none()
+                .h(px(23.))
+                .rounded_full()
+                .px(px(3.))
+                .bg(rgb(if on { t.fg } else { t.border_hover }))
+                .when(on, |d| d.justify_end())
+                .child(div().rounded_full().bg(rgb(t.surface)).size(px(17.))),
+        )
+    }
+
     /// The editor-settings card: every set, named, renamed or deleted, and
     /// whether applying one shuffles its order.
     pub(crate) fn preset_settings(
@@ -818,54 +1044,14 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.colors;
-        let (passives, moves, shuffle_moves, shuffle_passives) = {
-            let store = self.presets();
-            let store = store.as_ref().unwrap();
-            (
-                store.passives.clone(),
-                store.moves.clone(),
-                store.shuffles(false),
-                store.shuffles(true),
-            )
-        };
-        // One switch each: the order of the moves and of the passives.
-        let switch = |passive: bool, on: bool, cx: &mut Context<Self>| {
-            let what = if passive { "パッシブ" } else { "装備技" };
-            act(
-                if passive {
-                    "preset-shuffle-passive"
-                } else {
-                    "preset-shuffle-moves"
-                },
-                cx,
-                move |e, _| e.toggle_shuffle(passive),
-            )
-            .checked(Role::Switch, on)
-            .aria_label(tr(format!("{what}の適用時に並び順をランダムにする")))
-            .gap_2()
-            .h(px(32.))
-            .justify_end()
-            .child(txt(what, 13., t.dim))
-            .child(txt(if on { "ランダム" } else { "登録順" }, 13., t.fg).w(px(64.)))
-            .child(
-                row()
-                    .w(px(40.))
-                    .h(px(23.))
-                    .rounded_full()
-                    .px(px(3.))
-                    .bg(rgb(if on { t.fg } else { t.border_hover }))
-                    .when(on, |d| d.justify_end())
-                    .child(div().rounded_full().bg(rgb(t.surface)).size(px(17.))),
-            )
-        };
-        let items = self
-            .presets()
-            .as_ref()
-            .map(|s| s.items.clone())
-            .unwrap_or_default();
+        let store = self.presets();
+        let store = store.as_ref().unwrap();
         // The kinds down the side, with how many sets each holds.
         let mut rail = col()
-            .w(px(176.))
+            .id("skill_preset_ui-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("プリセット"))
+            .w(px(210.))
             .flex_none()
             .gap_1()
             .p_2()
@@ -874,20 +1060,25 @@ impl Editor {
         for (k, each) in PresetKind::ALL.into_iter().enumerate() {
             let on = each == kind;
             let n = match each {
-                PresetKind::Passive => passives.len(),
-                PresetKind::Moves => moves.values().map(Vec::len).sum(),
-                PresetKind::Items => items.len(),
+                PresetKind::Passive => store.passives.len(),
+                PresetKind::Moves => store.moves.values().map(Vec::len).sum(),
+                PresetKind::Items => store.items.len(),
             };
             rail = rail.child(
                 act(("preset-kind", k), cx, move |e, _| {
                     if let Panel::Preferences(p) = &mut e.panel {
+                        if p.preset_kind != each && e.preset_rename.take().is_some() {
+                            e.filter.clear();
+                        }
                         p.preset_kind = each;
                     }
                 })
                 .role(Role::Tab)
                 .aria_label(tr(format!("{}　{n} 件", each.label())))
                 .aria_selected(on)
-                .h(px(34.))
+                .min_h(px(34.))
+                .py_1()
+                .flex_none()
                 .px_2()
                 .gap_2()
                 .rounded(px(6.))
@@ -895,17 +1086,22 @@ impl Editor {
                 .when(on, |d| d.bg(rgb(t.soft)))
                 .when(!on, |d| d.hover(move |d| d.bg(rgb(t.hover))))
                 .child(each.icon().view(15., if on { t.fg } else { t.dim }))
-                .child(bold(each.label(), 13., if on { t.fg } else { t.dim }).flex_1())
+                .child(
+                    bold(each.label(), 13., if on { t.fg } else { t.dim })
+                        .min_w_0()
+                        .whitespace_normal()
+                        .flex_1(),
+                )
                 .child(mono(n.to_string(), 11., t.dim)),
             );
         }
         let switch_row = match kind {
-            PresetKind::Passive => Some(switch(true, shuffle_passives, cx)),
-            PresetKind::Moves => Some(switch(false, shuffle_moves, cx)),
+            PresetKind::Passive => Some(self.shuffle_switch(true, store.shuffles(true), cx)),
+            PresetKind::Moves => Some(self.shuffle_switch(false, store.shuffles(false), cx)),
             PresetKind::Items => None,
         };
         let mut card = col().flex_1().min_w_0().child(
-            row()
+            col()
                 .gap_3()
                 .px_4()
                 .py_3()
@@ -923,30 +1119,32 @@ impl Editor {
                 .when_some(switch_row, |d, s| d.child(s)),
         );
         let g = self.game.as_deref();
-        let mut groups: Vec<(String, Group, Vec<Set>, bool)> = vec![];
+        let mut groups: Vec<(String, Group, &[Set], bool)> = vec![];
         if kind == PresetKind::Passive {
-            groups.push(("パッシブ".into(), Group::Passive, passives, true));
+            groups.push(("パッシブ".into(), Group::Passive, &store.passives, true));
         }
         if kind == PresetKind::Moves {
-            for (species, sets) in moves {
+            for (species, sets) in &store.moves {
                 let name = g
-                    .and_then(|g| g.assets.character(&species, None))
+                    .and_then(|g| g.assets.character(species, None))
                     .unwrap_or_else(|| species.clone());
-                groups.push((name, Group::Moves(species), sets, false));
+                groups.push((name, Group::Moves(species.clone()), sets, false));
             }
         }
         let pictures = g
+            .filter(|_| kind == PresetKind::Items)
             .map(|g| {
                 crate::item_pictures(
                     g,
-                    items
+                    store
+                        .items
                         .iter()
                         .flat_map(|s| s.stacks.iter().map(|v| v.id.as_str())),
                 )
             })
             .unwrap_or_default();
         if kind == PresetKind::Items {
-            groups.push(("所持品".into(), Group::Items, items, false));
+            groups.push(("所持品".into(), Group::Items, &store.items, false));
         }
         let mut any = false;
         for (n, (title, group, sets, passive)) in groups.into_iter().enumerate() {
@@ -969,11 +1167,12 @@ impl Editor {
                                 .view(window, t, true, "名前を入力（Enter で確定）", cx),
                         )
                 } else {
-                    row()
-                        .gap_1()
-                        .w(px(220.))
-                        .flex_none()
-                        .child(bold(label(set, i), 13., t.fg).truncate().flex_1())
+                    row().gap_1().w(px(220.)).flex_none().child(
+                        bold(label(set, i), 13., t.fg)
+                            .whitespace_normal()
+                            .min_w_0()
+                            .flex_1(),
+                    )
                 };
                 block = block.child(
                     row()
@@ -1021,7 +1220,9 @@ impl Editor {
             }
             card = card.child(t.line()).child(block);
         }
-        if !any {
+        if let Some(why) = &store.broken {
+            card=card.child(t.line()).child(note(format!("プリセットのファイルを読めませんでした（{why}）。次に保存すると、元のファイルは別名で残します。"),t.gold).p_3());
+        } else if !any {
             card = card.child(t.line()).child(
                 div()
                     .px_4()
@@ -1031,11 +1232,129 @@ impl Editor {
         }
         row()
             .flex_none()
+            .items_start()
             .rounded_lg()
             .bg(rgb(t.surface))
             .border_1()
             .border_color(rgb(t.line))
             .child(rail)
-            .child(card)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .id(("preset-list", kind as usize))
+                    .max_h(px(
+                        (f32::from(window.viewport_size().height) - 205.).max(260.)
+                    ))
+                    .scroll_y(("preset-list", kind as usize))
+                    .child(card.flex_none()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    use super::Store;
+
+    #[test]
+    fn preset_order_and_legacy_singletons() {
+        use super::{Store, matches_skills};
+        let old: Store = serde_json::from_str(
+            r#"{"passives":[["A"],{"name":"paired","ids":["A","B"]}],"moves":{"species":[["B"]]}}"#,
+        )
+        .unwrap();
+        for data in [
+            &old,
+            &serde_json::from_slice::<Store>(&serde_json::to_vec(&old).unwrap()).unwrap(),
+        ] {
+            assert_eq!(data.passives[0].ids, ["A"]);
+            assert_eq!(data.moves["species"][0].ids, ["B"]);
+            let pair = &data.passives[1].ids;
+            assert!(matches_skills(pair, &["a".into(), "b".into()], false));
+            assert!(!matches_skills(pair, &["b".into(), "a".into()], false));
+            assert!(matches_skills(pair, &["b".into(), "a".into()], true));
+            assert!(!matches_skills(pair, &["b".into(), "b".into()], true));
+        }
+    }
+    #[test]
+    fn byte_limit_applies_to_the_whole_serialized_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::FILE);
+        let mut store = Store {
+            source: Some(super::ProfileFile::read(&path, super::LIMIT).unwrap()),
+            shuffle_passives: Some(true),
+            passives: vec![super::Set {
+                name: "一".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let spare = super::LIMIT as usize - serde_json::to_vec_pretty(&store).unwrap().len();
+        store.passives[0].name.push_str(&"a".repeat(spare));
+        store.save_to(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, super::LIMIT);
+        let read = serde_json::from_slice::<Store>(&bytes).unwrap();
+        assert_eq!(read.passives[0].name, store.passives[0].name);
+        store.passives[0].name.push('a');
+        assert!(store.save_to(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    #[test]
+    fn preset_recovery_only_replaces_after_a_valid_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::FILE);
+        std::fs::write(&path, b"{broken").unwrap();
+        let mut store = Store {
+            source: Some(super::ProfileFile::read(&path, super::LIMIT).unwrap()),
+            broken: Some("json".into()),
+            ..Default::default()
+        };
+        store.passives.push(super::Set {
+            name: "a".repeat(super::LIMIT as usize),
+            ..Default::default()
+        });
+        assert!(store.save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        assert!(store.broken.is_some());
+        store.passives.clear();
+        store.save_to(&path).unwrap();
+        assert!(store.broken.is_none());
+        assert!(serde_json::from_slice::<Store>(&std::fs::read(&path).unwrap()).is_ok());
+        let backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("skill-presets.unreadable-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn legacy_shuffle_is_split_before_either_switch_changes() {
+        for legacy in ["{}", r#"{"shuffle":true}"#, r#"{"shuffle":false}"#] {
+            for moves in [false, true] {
+                for passives in [false, true] {
+                    let mut store: Store = serde_json::from_str(legacy).unwrap();
+                    let previous = store.shuffles(true);
+                    if store.shuffles(false) != moves {
+                        store.toggle(false);
+                    }
+                    assert_eq!(store.shuffles(true), previous);
+                    if previous != passives {
+                        store.toggle(true);
+                    }
+                    let saved = serde_json::to_string(&store).unwrap();
+                    let read: Store = serde_json::from_str(&saved).unwrap();
+                    assert_eq!(
+                        (read.shuffles(false), read.shuffles(true)),
+                        (moves, passives)
+                    );
+                }
+            }
+        }
     }
 }

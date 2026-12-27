@@ -48,28 +48,19 @@ pub struct Couple<'a> {
     pub share: f64,
 }
 
+/// Both routes can yield the same species. Only replaceable outcomes
+/// feed the second draw, whose weights are conditional on replacement.
+fn combined_share(direct: f64, replaced: bool, pool: f64, rate: f64, weight: f64) -> f64 {
+    let retained = if replaced { 1. - rate } else { 1. };
+    direct * retained + pool * rate * weight
+}
+
 impl Mutation {
     /// From the breeding recipes and each species' parameters. Parents are
     /// the Pals in rank breeding; the collaboration group breeds apart and
     /// takes no part.
     pub fn new(pairs: &[Pairing], traits: &HashMap<String, Traits>) -> Self {
         Self::from_pairs(pairs.iter().map(|p| (p.a.as_str(), p.b.as_str())), traits)
-    }
-
-    /// From the species that can breed, every two of them a couple: what
-    /// the save editor's own breeding tables give.
-    pub fn from_parents<'a>(
-        parents: impl Iterator<Item = &'a str>,
-        traits: &HashMap<String, Traits>,
-    ) -> Self {
-        let ids: Vec<&str> = parents.collect();
-        let mut pairs = vec![];
-        for (i, a) in ids.iter().enumerate() {
-            for b in &ids[i..] {
-                pairs.push((*a, *b));
-            }
-        }
-        Self::from_pairs(pairs.into_iter(), traits)
     }
 
     fn from_pairs<'a>(
@@ -121,9 +112,6 @@ impl Mutation {
             near: vec![],
             rules: MutationRules::default(),
         };
-        // No target reaches past the parents' ranks.
-        let top = m.parents.iter().map(|p| p.1).max().unwrap_or(0).max(0) + 2;
-        m.near = (0..=top).map(|t| m.search(t).map(|i| i as u16)).collect();
         m.set_rules(MutationRules::default());
         m
     }
@@ -147,6 +135,27 @@ impl Mutation {
         }
         self.special = special;
         self.rules = rules;
+        // Above the highest species rank the nearest species stays the same.
+        // Saturate all three lookups at this endpoint, including the reverse
+        // lookup when the settings raise the target above both parents.
+        let top = self.ladder.iter().map(|r| r.rank).max().unwrap_or(1).max(1);
+        let limit = self
+            .couples
+            .iter()
+            .map(|&(x, y)| {
+                let (base, span) = reference::mutation_target(
+                    &self.rules,
+                    self.parents[x as usize].1,
+                    self.parents[y as usize].1,
+                );
+                base.saturating_add_unsigned(span - 1)
+            })
+            .max()
+            .unwrap_or(1)
+            .clamp(1, top);
+        self.near = (0..=limit)
+            .map(|t| self.search(t).map(|i| i as u16))
+            .collect();
     }
 
     fn rank_of(&self, id: &str) -> Option<i32> {
@@ -201,8 +210,8 @@ impl Mutation {
             .any(|r| r.id == id && r.rank <= self.rules.special_threshold)
     }
 
-    /// Whether a mutation can ever give `id`.
-    pub fn can_give(&self, id: &str) -> bool {
+    /// Eligibility for the rank draw alone. Use couples_at for reachability.
+    pub fn eligible_for_rank(&self, id: &str) -> bool {
         self.ladder.iter().any(|r| r.id == id)
     }
 
@@ -214,8 +223,8 @@ impl Mutation {
         for &(a, b) in &self.couples {
             let (a, b) = (self.parents[a as usize].1, self.parents[b as usize].1);
             let (base, span) = reference::mutation_target(&self.rules, a, b);
-            let from = usize::try_from(base.max(1)).unwrap_or(0);
-            let to = usize::try_from(base + span as i32).unwrap_or(0);
+            let from = (base.max(1) as usize).min(self.near.len() - 1);
+            let to = (base.saturating_add_unsigned(span).max(2) as usize).min(self.near.len());
             let last = cover.len() - 1;
             if from < last {
                 cover[from] += 1;
@@ -239,6 +248,10 @@ impl Mutation {
 
     /// What a mutation of parents `a` and `b` can give, most likely first.
     pub fn outcomes(&self, a: &str, b: &str) -> Vec<Outcome<'_>> {
+        self.outcomes_at(a, b, false)
+    }
+
+    pub fn outcomes_at(&self, a: &str, b: &str, ancient: bool) -> Vec<Outcome<'_>> {
         let (Some(x), Some(y)) = (self.rank_of(a), self.rank_of(b)) else {
             return vec![];
         };
@@ -255,6 +268,41 @@ impl Mutation {
                 }
             })
             .collect();
+        if ancient && out.iter().any(|o| o.special) {
+            let pool = out.iter().filter(|o| o.special).map(|o| o.share).sum();
+            let weights: HashMap<_, _> = self.special_draw().into_iter().collect();
+            let direct: BTreeSet<_> = out.iter().map(|o| o.id).collect();
+            for r in &self.ladder {
+                if !direct.contains(r.id.as_str()) && weights.contains_key(r.id.as_str()) {
+                    out.push(Outcome {
+                        id: &r.id,
+                        rank: r.rank.into(),
+                        share: 0.,
+                        special: r.rank <= self.rules.special_threshold,
+                    });
+                }
+            }
+            for (id, _) in &self.special {
+                if !self.eligible_for_rank(id) {
+                    out.push(Outcome {
+                        id,
+                        rank: 0.,
+                        share: 0.,
+                        special: false,
+                    });
+                }
+            }
+            for o in &mut out {
+                o.share = combined_share(
+                    o.share,
+                    o.special,
+                    pool,
+                    self.rules.special_rate,
+                    weights.get(o.id).copied().unwrap_or_default(),
+                );
+            }
+            out.retain(|o| o.share > 0.);
+        }
         out.sort_by(|a, b| b.share.total_cmp(&a.share).then(a.rank.total_cmp(&b.rank)));
         out
     }
@@ -262,18 +310,38 @@ impl Mutation {
     /// Every pair of parents whose mutation can give `child`, most likely
     /// first.
     pub fn couples(&self, child: &str) -> Vec<Couple<'_>> {
-        let Some(at) = self.ladder.iter().position(|r| r.id == child) else {
-            return vec![];
+        self.couples_at(child, false)
+    }
+
+    pub fn couples_at(&self, child: &str, ancient: bool) -> Vec<Couple<'_>> {
+        let rate = if ancient { self.rules.special_rate } else { 0. };
+        let weight = if ancient {
+            self.special_draw()
+                .into_iter()
+                .find(|(id, _)| *id == child)
+                .map_or(0., |(_, w)| w)
+        } else {
+            0.
         };
-        // The child owns one run of target ranks; a pair's share is the
-        // part of its random steps that lands there.
-        let owned: Vec<i32> = (0..self.near.len())
-            .filter(|&t| self.near[t] == Some(at as u16))
-            .map(|t| t as i32)
-            .collect();
-        let (Some(&lo), Some(&hi)) = (owned.first(), owned.last()) else {
-            return vec![];
+        // Nearest rank is monotone. The direct draw and the entire
+        // replaceable pool each cover one interval of targets.
+        let interval = |matches: &dyn Fn(&Rung) -> bool| {
+            let mut hits = self
+                .near
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, i)| i.is_some_and(|i| matches(&self.ladder[i as usize])))
+                .map(|(t, _)| t as i32);
+            let lo = hits.next()?;
+            Some((lo, hits.next_back().unwrap_or(lo)))
         };
+        let direct = interval(&|r| r.id == child);
+        let pool = interval(&|r| r.rank <= self.rules.special_threshold);
+        if direct.is_none() && (pool.is_none() || weight == 0.) {
+            return vec![];
+        }
+        let replaced = self.replaceable(child);
         let mut sums: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut out: Vec<Couple> = self
             .couples
@@ -281,11 +349,6 @@ impl Mutation {
             .filter_map(|&(a, b)| {
                 let (a, b) = (&self.parents[a as usize], &self.parents[b as usize]);
                 let (base, span) = reference::mutation_target(&self.rules, a.1, b.1);
-                let from = (lo - base).max(0);
-                let to = (hi - base).min(span as i32 - 1);
-                if from > to {
-                    return None;
-                }
                 let sum = sums.entry(span).or_insert_with(|| {
                     let mut acc = vec![0];
                     for c in reference::mutation_steps(span) {
@@ -293,11 +356,26 @@ impl Mutation {
                     }
                     acc
                 });
-                let hits = sum[to as usize + 1] - sum[from as usize];
-                Some(Couple {
+                let fraction = |range: Option<(i32, i32)>| {
+                    let Some((lo, hi)) = range else { return 0. };
+                    let from = if lo == 1 {
+                        0
+                    } else {
+                        (lo - base).clamp(0, span as i32) as usize
+                    };
+                    let end = if hi as usize + 1 == self.near.len() {
+                        span as usize
+                    } else {
+                        (hi - base + 1).clamp(0, span as i32) as usize
+                    };
+                    f64::from(sum[end] - sum[from]) / 32768.
+                };
+                let share =
+                    combined_share(fraction(direct), replaced, fraction(pool), rate, weight);
+                (share > 0.).then_some(Couple {
                     a: &a.0,
                     b: &b.0,
-                    share: f64::from(hits) / 32768.,
+                    share,
                 })
             })
             .collect();
@@ -372,13 +450,55 @@ mod tests {
         // 1000 and 1000 aim at 501..600: all d.
         assert_eq!(m.outcomes("a", "a")[0].id, "d");
         // f is kept out of rank breeding; g is never a parent but can be born.
-        assert!(!m.can_give("f"));
-        assert!(m.can_give("g"));
+        assert!(!m.eligible_for_rank("f"));
+        assert!(m.eligible_for_rank("g"));
         assert!(m.couples("g").iter().any(|x| (x.a, x.b) == ("a", "b")));
         // A child of rank 140 or less can be replaced by a special mutation.
         assert!(m.outcomes("h", "h").iter().all(|x| x.special));
+        for ancient in [false, true] {
+            for &(i, j) in &m.couples {
+                let (x, y) = (&m.parents[i as usize].0, &m.parents[j as usize].0);
+                let all = m.outcomes_at(x, y, ancient);
+                assert!((all.iter().map(|o| o.share).sum::<f64>() - 1.).abs() < 1e-12);
+                for (id, _) in &m.special {
+                    let forward = all.iter().find(|o| o.id == id).map_or(0., |o| o.share);
+                    let reverse = m
+                        .couples_at(id, ancient)
+                        .into_iter()
+                        .find(|c| c.a == x && c.b == y)
+                        .map_or(0., |c| c.share);
+                    assert!((forward - reverse).abs() < 1e-12, "{x} {y} {id}");
+                }
+            }
+        }
+        let hh = m.outcomes_at("h", "h", true);
+        let share = |id: &str| hh.iter().find(|o| o.id == id).unwrap().share;
+        assert!((share("h") - 0.45).abs() < 1e-12);
+        assert!((share("a") - 0.05).abs() < 1e-12);
+        assert!((share("chickenpal_gold") - 0.25).abs() < 1e-12);
         let draw = m.special_draw();
         assert_eq!(draw.len(), 8);
         assert!((draw.iter().map(|d| d.1).sum::<f64>() - 1.).abs() < 1e-9);
+        let mut m = m;
+        for scale in [0.05, 2.75] {
+            let mut rules = m.rules.clone();
+            rules.rank_coefficient = scale;
+            m.set_rules(rules);
+            let possible = m.reachable();
+            for entry in m.outcomes("a", "b") {
+                assert!(possible.iter().any(|(id, _)| *id == entry.id));
+                let reverse = m
+                    .couples(entry.id)
+                    .into_iter()
+                    .find(|p| p.a == "a" && p.b == "b")
+                    .unwrap();
+                assert!((entry.share - reverse.share).abs() < 1e-12);
+            }
+            assert!(
+                m.outcomes_at("h", "h", true)
+                    .windows(2)
+                    .all(|p| p[0].share >= p[1].share)
+            );
+        }
     }
 }

@@ -68,9 +68,14 @@ pub struct Acquire {
     /// Lowercase IDs that cannot be caught.
     uncatchable: HashSet<String>,
     /// Unique NPC rows (lowercase) that appear in normal play.
-    unique: HashSet<String>,
+    unique: HashMap<String, (String, BTreeSet<Way>)>,
     /// Tables that were missing, for the load report.
     pub missing: Vec<&'static str>,
+}
+
+fn active_spawn(weight: Option<f64>, maximum: Option<f64>) -> bool {
+    weight.is_some_and(|n| n.is_finite() && n > 0.)
+        && maximum.is_some_and(|n| n.is_finite() && n > 0.)
 }
 
 fn text(v: &Value, name: &str) -> Option<String> {
@@ -117,7 +122,14 @@ impl Acquire {
             if text(r, "SpawnerName").is_some_and(|n| n.contains("test")) {
                 continue;
             }
+            let weight = r.get("Weight").and_then(Value::number);
             for n in 1..=3 {
+                if !active_spawn(
+                    weight,
+                    r.get(&format!("NumMax_{n}")).and_then(Value::number),
+                ) {
+                    continue;
+                }
                 for f in [format!("Pal_{n}"), format!("NPC_{n}")] {
                     if let Some(id) = text(r, &f) {
                         a.add(id, Way::Wild);
@@ -176,6 +188,15 @@ impl Acquire {
         } else {
             a.missing.push("DT_PalShopCreateData");
         }
+        let uniques: HashMap<String, String> = tables
+            .get("dt_uniquenpc")
+            .map(|t| {
+                t.rows
+                    .iter()
+                    .filter_map(|(k, r)| Some((k.to_ascii_lowercase(), text(r, "CharacterID")?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         // The many incident tables, by their stem.
         for (stem, t) in tables {
             let way = if stem.starts_with("dt_randomincidentmonster_")
@@ -198,8 +219,10 @@ impl Acquire {
                         a.add(id, way);
                     }
                 }
-                if let Some(u) = text(r, "UniqueNPCId") {
-                    a.unique.insert(u);
+                if let Some(u) = text(r, "UniqueNPCId")
+                    && let Some(id) = uniques.get(&u)
+                {
+                    a.add_unique(u, id, way);
                 }
             }
         }
@@ -208,15 +231,6 @@ impl Acquire {
         let known: HashSet<String> = tables
             .get("dt_palhumanparameter")
             .map(|t| t.rows.iter().map(|r| r.0.to_ascii_lowercase()).collect())
-            .unwrap_or_default();
-        let uniques: HashMap<String, String> = tables
-            .get("dt_uniquenpc")
-            .map(|t| {
-                t.rows
-                    .iter()
-                    .filter_map(|(k, r)| Some((k.to_ascii_lowercase(), text(r, "CharacterID")?)))
-                    .collect()
-            })
             .unwrap_or_default();
         for s in spots {
             let way = match s.layer.as_str() {
@@ -232,8 +246,7 @@ impl Acquire {
             }
             for n in names {
                 if let Some(id) = uniques.get(&n) {
-                    a.unique.insert(n.clone());
-                    a.add(id.clone(), way);
+                    a.add_unique(n.clone(), id, way);
                 } else if known.contains(&n) {
                     a.add(n, way);
                 }
@@ -253,6 +266,22 @@ impl Acquire {
         a
     }
 
+    // Only the companion and NPC explicitly awarded together by a
+    // supported quest. The encounter's own GYM row is not the reward.
+    pub(super) fn add_pair(&mut self, npc: String, companion: String) {
+        self.add_unique(npc.clone(), &npc, Way::Story);
+        self.add(companion, Way::Story);
+    }
+
+    fn add_unique(&mut self, npc: String, id: &str, way: Way) {
+        self.unique
+            .entry(npc)
+            .or_insert_with(|| (id.to_owned(), BTreeSet::new()))
+            .1
+            .insert(way);
+        self.add(id.to_owned(), way);
+    }
+
     fn add(&mut self, id: String, way: Way) {
         self.ways.entry(id).or_default().insert(way);
     }
@@ -261,17 +290,25 @@ impl Acquire {
     /// can be caught. A unique NPC also needs its row to appear in play.
     pub fn ways(&self, id: &str, npc: Option<&str>) -> Vec<Way> {
         let key = id.to_ascii_lowercase();
-        if npc.is_some_and(|n| !self.unique.contains(&n.to_ascii_lowercase())) {
-            return vec![];
-        }
         let catchable = !self.uncatchable.contains(&key);
-        self.ways
-            .get(&key)
+        let routes = match npc {
+            Some(n) => self
+                .unique
+                .get(&n.to_ascii_lowercase())
+                .filter(|(character, _)| *character == key)
+                .map(|(_, routes)| routes),
+            None => self.ways.get(&key),
+        };
+        routes
             .into_iter()
             .flatten()
             .copied()
             .filter(|w| catchable || !w.captured())
             .collect()
+    }
+
+    pub fn available(&self, id: &str, npc: Option<&str>) -> bool {
+        !id.eq_ignore_ascii_case("worldtreedragon") && !self.ways(id, npc).is_empty()
     }
 
     pub fn catchable(&self, id: &str) -> bool {
@@ -285,4 +322,33 @@ impl Acquire {
             .collect::<Vec<_>>()
             .join("・")
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Acquire, Way};
+
+    #[test]
+    fn incident_npc_keeps_its_character_and_routes() {
+        let mut a = Acquire::default();
+        a.add_unique("person".into(), "doctor", Way::Incident);
+        a.add("doctor".into(), Way::Placed);
+        a.add("other".into(), Way::Wild);
+        assert_eq!(a.ways("Doctor", Some("Person")), vec![Way::Incident]);
+        assert!(a.available("Doctor", None));
+        assert!(!a.available("Other", Some("Person")));
+        assert!(!a.available("Doctor", Some("missing")));
+        a.uncatchable.insert("doctor".into());
+        assert!(!a.available("Doctor", Some("Person")));
+    }
+}
+
+#[test]
+fn wild_rows_need_positive_weight_and_count() {
+    for v in [None, Some(0.), Some(-1.), Some(f64::NAN)] {
+        assert!(!active_spawn(v, Some(1.)));
+        assert!(!active_spawn(Some(1.), v));
+    }
+    assert!(active_spawn(Some(f64::MIN_POSITIVE), Some(1.)));
+    assert!(active_spawn(Some(10.), Some(3.)));
 }

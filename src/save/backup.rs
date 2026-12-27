@@ -29,21 +29,22 @@ fn stamp() -> String {
 
 fn component(s: &str) -> bool {
     if s.is_empty()
-        || s.len() > 255
+        || s.encode_utf16().count() > 255
         || s.ends_with([' ', '.'])
-        || !s
-            .chars()
-            .all(|c| c.is_alphanumeric() || " _-().".contains(c))
+        || s.chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
     {
         return false;
     }
     let device = s.split('.').next().unwrap().trim_end().to_ascii_uppercase();
-    !matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !["LPT", "COM"].iter().any(|prefix| {
-            device.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.chars().count() == 1 && "0123456789¹²³".contains(suffix)
-            })
-        })
+    !matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !["LPT", "COM"].iter().any(|prefix| {
+        device
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.chars().count() == 1 && "0123456789¹²³".contains(suffix))
+    })
 }
 
 fn folder(path: &Path, fallback: &str) -> String {
@@ -54,9 +55,47 @@ fn folder(path: &Path, fallback: &str) -> String {
         .to_owned()
 }
 
+pub(super) fn account_name(home: &Path) -> String {
+    if home
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n.eq_ignore_ascii_case("SaveGames"))
+    {
+        folder(home, "Account")
+    } else {
+        "Account".into()
+    }
+}
+
 type Source = (String, PathBuf, Hash);
+const EXTERNAL: &str = "ExternalGlobal";
+
+fn global_member(home: &Path, prefix: &str, path: &Path) -> Result<String> {
+    let parent = path.parent().context("保存先が不明です")?;
+    if parent.canonicalize()? == home.canonicalize()? {
+        Ok(format!("{prefix}/{GLOBAL}"))
+    } else {
+        // Never put another account's data where copying SaveGames back
+        // would silently install it as the world's own Global Palbox.
+        Ok(format!("{EXTERNAL}/{}/{GLOBAL}", account_name(parent)))
+    }
+}
 
 impl World {
+    fn extra_global(&self) -> Option<PathBuf> {
+        if self.index.account.is_some() {
+            return None;
+        }
+        self.files
+            .as_ref()?
+            .global_path()
+            .filter(|path| path.exists())
+    }
+
+    pub fn backup_includes_unreadable_global(&self) -> bool {
+        self.extra_global().is_some()
+    }
+
     fn originals(&self) -> Result<Vec<Source>> {
         let world = self.files.as_ref();
         let account = self.index.account.as_ref();
@@ -64,20 +103,13 @@ impl World {
             .and_then(|s| s.dir.parent())
             .or_else(|| account.and_then(|a| a.path.parent()))
             .context("セーブの保存先が不明です")?;
-        let name = if home
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n.eq_ignore_ascii_case("SaveGames"))
-        {
-            folder(home, "Account")
-        } else {
-            "Account".into()
-        };
+        let name = account_name(home);
         let prefix = format!("SaveGames/{name}");
         let mut rows = Vec::new();
         if let Some(s) = world {
             let dir = folder(&s.dir, "World");
             for (path, expected) in &s.hashes {
+                let path = s.spelling.physical(path);
                 let leaf = path
                     .file_name()
                     .and_then(|v| v.to_str())
@@ -86,11 +118,12 @@ impl World {
                     component(leaf),
                     "バックアップできないファイル名です　{leaf}"
                 );
-                let sub = if path.starts_with(PLAYERS) {
-                    "Players/"
-                } else {
-                    ""
-                };
+                let sub = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|p| p.to_str())
+                    .map(|p| format!("{p}/"))
+                    .unwrap_or_default();
                 rows.push((
                     format!("{prefix}/{dir}/{sub}{leaf}"),
                     s.dir.join(path),
@@ -103,14 +136,18 @@ impl World {
             // A global storage that could not be read is not written by
             // this save; it is still kept in the backup as it is now, so a
             // world save is not held up by it.
-            let global = home.join(GLOBAL);
-            if account.is_none() && global.try_exists()? {
+            if let Some(global) = self.extra_global() {
+                super::check_global_marker(&global)?;
                 let expected = hash(&read(&global)?);
-                rows.push((format!("{prefix}/{GLOBAL}"), global, expected));
+                rows.push((global_member(home, &prefix, &global)?, global, expected));
             }
         }
         if let Some(a) = account {
-            rows.push((format!("{prefix}/{GLOBAL}"), a.path.clone(), a.expected));
+            rows.push((
+                global_member(home, &prefix, &a.path)?,
+                a.path.clone(),
+                a.expected,
+            ));
         }
         Ok(rows)
     }
@@ -119,7 +156,7 @@ impl World {
         self.files
             .as_ref()
             .map_or(0, |s| s.hashes.len() + usize::from(s.has_options()))
-            + usize::from(self.index.account.is_some())
+            + usize::from(self.index.account.is_some() || self.backup_includes_unreadable_global())
     }
     pub fn backup_has_options(&self) -> bool {
         self.files.as_ref().is_some_and(|s| s.has_options())
@@ -148,6 +185,8 @@ impl World {
         self.check_backup_parent(existing)?;
         fs::create_dir_all(parent)?;
         self.check_backup_parent(parent)?;
+        let canonical = parent.canonicalize()?;
+        let parent = canonical.as_path();
         let now = jiff::Zoned::now();
         let date = zip::DateTime::from_date_and_time(
             now.year() as u16,
@@ -196,7 +235,7 @@ impl World {
             ensure!(
                 after.hashes == s.hashes
                     && after.options == s.options
-                    && after.has_players == s.has_players,
+                    && after.spelling == s.spelling,
                 "バックアップ中に元のセーブが変更されました"
             );
         }
@@ -216,8 +255,11 @@ impl World {
 
 #[derive(Clone)]
 pub struct Archive {
+    /// Completed overwrite whose marker could not be removed.
+    pub retained_marker: Option<PathBuf>,
     path: PathBuf,
     fingerprint: Hash,
+    external: Option<PathBuf>,
     entry: PathBuf,
     files: Vec<(String, u64)>,
     pub bytes: u64,
@@ -238,17 +280,56 @@ impl Archive {
     /// Re-read and validate the selected ZIP, then publish a new directory.
     /// The returned path can be opened by the regular save reader.
     pub fn restore(&self, parent: &Path) -> Result<PathBuf> {
+        self.publish(parent, false).map(|(entry, _)| entry)
+    }
+
+    pub fn external_global(&self) -> Option<&Path> {
+        self.external.as_deref()
+    }
+
+    pub fn source_for(&self, entry: &Path) -> Result<super::GlobalSource> {
+        ensure!(entry.ends_with(&self.entry), "復元先が不正です");
+        Ok(match &self.external {
+            Some(path) => {
+                let root = entry
+                    .ancestors()
+                    .nth(self.entry.components().count())
+                    .context("復元先が不正です")?;
+                super::GlobalSource::Specified(root.join(path))
+            }
+            None => super::GlobalSource::Nearby,
+        })
+    }
+
+    /// Recovery keeps the original bytes of unreadable optional stores.
+    /// ZIP, checksum, and primary save checks are identical to restore().
+    pub fn recover(&self, parent: &Path) -> Result<(PathBuf, Option<String>)> {
+        self.publish(parent, true)
+    }
+    fn publish(&self, parent: &Path, recover: bool) -> Result<(PathBuf, Option<String>)> {
         check_kind(parent, true)?;
+        let canonical = parent.canonicalize()?;
+        let parent = canonical.as_path();
         let tmp = tempfile::Builder::new()
             .prefix(".pal-edit-restore-")
             .tempdir_in(parent)?;
-        let checked = process(&self.path, Some(tmp.path()))?;
+        let checked = process(&self.path, Some(tmp.path())).map_err(crate::save::input_error)?;
         ensure!(
             self.fingerprint == checked.fingerprint && self.entry == checked.entry,
             "選択後に ZIP が変更されました。選び直してください"
         );
-        World::open_with_storage(&tmp.path().join(&self.entry))
+        let entry = tmp.path().join(&self.entry);
+        let restored = World::open_with_source(&entry, self.source_for(&entry)?)
             .context("復元したセーブを読み込めません")?;
+        let problems = restored
+            .stores()
+            .iter()
+            .filter_map(|store| store.problem.as_deref())
+            .collect::<Vec<_>>();
+        let warning = (!problems.is_empty()).then(|| problems.join(" / "));
+        if !recover && let Some(problem) = &warning {
+            anyhow::bail!("復元した保管データを読み込めません　{problem}");
+        }
         let dest = parent.join(format!(
             "PalEdit-Restore-{}-{:08x}",
             stamp(),
@@ -257,11 +338,11 @@ impl Archive {
         ensure!(!dest.try_exists()?, "復元先が既に存在します");
         fs::rename(tmp.path(), &dest)?;
         let _ = tmp.keep();
-        Ok(dest.join(&self.entry))
+        Ok((dest.join(&self.entry), warning))
     }
 }
 pub fn inspect(path: &Path) -> Result<Archive> {
-    process(path, None)
+    process(path, None).map_err(crate::save::input_error)
 }
 
 // The writer emits small, single-disk ZIP32 directories with no comment.
@@ -306,6 +387,7 @@ struct Layout {
     world: Option<String>,
     level: Option<PathBuf>,
     global: Option<PathBuf>,
+    external: Option<PathBuf>,
     options: bool,
     names: BTreeSet<String>,
 }
@@ -316,6 +398,14 @@ impl Layout {
             "ZIP 内に同名のファイルがあります"
         );
         let parts: Vec<_> = name.split('/').collect();
+        if let [EXTERNAL, account, GLOBAL] = parts.as_slice() {
+            ensure!(
+                component(account) && self.external.is_none() && self.global.is_none(),
+                "ZIP 内のパスが不正です"
+            );
+            self.external = Some(name.into());
+            return Ok(());
+        }
         ensure!(
             parts.iter().all(|p| component(p)) && parts.first() == Some(&"SaveGames"),
             "ZIP 内のパスが不正です"
@@ -332,8 +422,13 @@ impl Layout {
             "複数のアカウントが含まれています"
         );
         match rest {
-            [GLOBAL] => self.global = Some(name.into()),
-            [world, leaf] | [world, PLAYERS, leaf] => {
+            [GLOBAL] => {
+                ensure!(self.external.is_none(), "複数のアカウントが含まれています");
+                self.global = Some(name.into());
+            }
+            [world, leaf] | [world, _, leaf]
+                if rest.len() == 2 || rest[1].eq_ignore_ascii_case(PLAYERS) =>
+            {
                 ensure!(
                     self.world.get_or_insert_with(|| world.to_string()) == world,
                     "複数のワールドが含まれています"
@@ -344,7 +439,7 @@ impl Layout {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("sav")),
                     "セーブ以外が含まれています"
                 );
-                if rest.len() == 2 && *leaf == LEVEL {
+                if rest.len() == 2 && leaf.eq_ignore_ascii_case(LEVEL) {
                     self.level = Some(name.into());
                 }
             }
@@ -355,7 +450,8 @@ impl Layout {
 
     fn entry(self) -> Result<PathBuf> {
         ensure!(
-            self.level.is_some() || (self.world.is_none() && !self.options),
+            self.level.is_some()
+                || (self.world.is_none() && !self.options && self.external.is_none()),
             "バックアップに Level.sav がありません"
         );
         self.level
@@ -422,11 +518,93 @@ fn process(path: &Path, output: Option<&Path>) -> Result<Archive> {
         files.push((name, len));
     }
     Ok(Archive {
+        retained_marker: None,
         path: path.to_owned(),
         fingerprint: hash(manifest.as_bytes()),
+        external: layout.external.clone(),
         entry: layout.entry()?,
         files,
         bytes,
         compressed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn external_global_is_never_an_account_replacement() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let account = tmp.path().join("SaveGames/A");
+        let other = tmp.path().join("SaveGames/B");
+        fs::create_dir_all(&account)?;
+        fs::create_dir_all(&other)?;
+        let ext = global_member(&account, "SaveGames/A", &other.join(GLOBAL))?;
+        assert_eq!(ext, "ExternalGlobal/B/GlobalPalStorage.sav");
+        assert_eq!(
+            global_member(&account, "SaveGames/A", &account.join(GLOBAL))?,
+            "SaveGames/A/GlobalPalStorage.sav"
+        );
+        let mut layout = Layout::default();
+        layout.accept("SaveGames/A/W/Level.sav")?;
+        layout.accept(&ext)?;
+        assert!(layout.accept("SaveGames/A/GlobalPalStorage.sav").is_err());
+        assert!(
+            layout
+                .accept("ExternalGlobal/C/GlobalPalStorage.sav")
+                .is_err()
+        );
+        assert!(
+            Layout::default()
+                .accept("ExternalGlobal/../GlobalPalStorage.sav")
+                .is_err()
+        );
+        let mut orphan = Layout::default();
+        orphan.accept(&ext)?;
+        assert!(orphan.entry().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_save_copies_without_allowing_windows_paths() {
+        for good in ["Level [old].sav", "Level+1.sav", "セーブ (写し).sav"] {
+            assert!(component(good));
+        }
+        for bad in [
+            "",
+            "..",
+            "CON.sav",
+            "com¹.sav",
+            "foo:stream.sav",
+            "dir/name",
+            "dir\\name",
+            "LPT1.sav",
+            "x. ",
+            "A\nB",
+            "CONOUT$.sav",
+        ] {
+            assert!(!component(bad), "{bad}");
+        }
+        let mut layout = Layout::default();
+        assert!(
+            layout
+                .accept("SaveGames/owner/world/players/one.sav")
+                .is_ok()
+        );
+        assert!(
+            layout
+                .accept("SaveGames/owner/world/Players/ONE.sav")
+                .is_err()
+        );
+        assert!(
+            layout
+                .accept("SaveGames/owner/world/../unsafe.sav")
+                .is_err()
+        );
+        assert!(layout.accept("SaveGames/owner/world/LEVEL.SAV").is_ok());
+        assert_eq!(
+            layout.entry().unwrap(),
+            Path::new("SaveGames/owner/world/LEVEL.SAV")
+        );
+    }
 }

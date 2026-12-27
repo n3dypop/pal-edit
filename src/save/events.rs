@@ -4,6 +4,7 @@
 mod camps;
 #[path = "events/dungeon.rs"]
 mod dungeon;
+pub(super) use dungeon::shift as shift_dungeon_clocks;
 #[path = "events/supply.rs"]
 mod supply;
 use super::{
@@ -68,7 +69,7 @@ pub(super) fn apply(
             .map(|i| format!("dungeon/{i}"));
         ensure!(
             by_key.get(target.as_deref().unwrap_or(key)) == Some(&value.as_str()),
-            "フィールドイベントの再読込が一致しません　{key}"
+            "フィールドイベントの再読み込みが一致しません　{key}"
         );
     }
     w.setting_write(updates, path, &after)
@@ -93,8 +94,7 @@ struct Events<'a> {
 fn parse(d: &[u8], game: &Game, mode: Mode, changes: &Changes) -> Result<ResultSet> {
     let top = gvas::open(d, "/Script/Pal.PalWorldSaveGame")?;
     ensure!(
-        top.integer(d, "Version")? == 100
-            && top.integer(d, "Revision")? == super::SUPPORTED_REVISION,
+        super::editable(top.integer(d, "Version")?, top.integer(d, "Revision")?),
         "未対応のイベント形式です"
     );
     let world = top.get("worldSaveData", "StructProperty:PalWorldSaveData")?;
@@ -142,6 +142,7 @@ impl Events<'_> {
             "野外イベント"
         };
         let setting = Setting {
+            category: None,
             section: section.into(),
             key,
             name: title,
@@ -165,6 +166,7 @@ impl Events<'_> {
             "野外イベント"
         };
         self.out.entries.push(Setting {
+            category: None,
             key,
             section: section.into(),
             name,
@@ -211,18 +213,17 @@ impl Events<'_> {
             let t = f32::from_le_bytes(elapsed.value(d)?);
             let end = f32::from_le_bytes(finish.value(d)?);
             let title = format!("拠点 {i}・襲撃の待機時間");
-            if f.get("bIsInvading", "BoolProperty")?.flag
-                || !t.is_finite()
-                || !end.is_finite()
-                || !(1.0..=86400.).contains(&end)
-                || !(0.0..end).contains(&t)
-            {
-                self.status(
-                    key,
-                    title,
-                    "進行中・待機未設定・対象外の時刻".into(),
-                    "保護".into(),
-                );
+            let protected = if f.get("bIsInvading", "BoolProperty")?.flag {
+                Some("襲撃が進行中です")
+            } else if end == 0. {
+                Some("待機時間が未設定です")
+            } else if !(1.0..=86400.).contains(&end) || !(0.0..end).contains(&t) {
+                Some("襲撃の待機時間が対象範囲外です")
+            } else {
+                None
+            };
+            if let Some(reason) = protected {
+                self.status(key, title, reason.into(), "保護".into());
                 continue;
             }
             if let Some(v) = self.field(

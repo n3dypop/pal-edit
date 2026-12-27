@@ -39,6 +39,8 @@ struct Species {
 pub(crate) struct Parents {
     previous: Option<Box<Create>>,
     prior_search: String,
+    ivs: Vec<[Option<u8>; 3]>,
+    goal: u8,
     only_owned: bool,
     only_plans: bool,
     expanded: Option<usize>,
@@ -55,6 +57,20 @@ pub(crate) struct Parents {
 }
 
 impl Parents {
+    fn matching(&self, query: &str) -> Vec<(usize, &Pair)> {
+        let q = roster_ui::fold(query);
+        self.pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                ((self.picks.is_empty() && self.goal == 0) || p.selected.is_some())
+                    && (!self.only_owned || p.owned().is_some())
+                    && (!self.only_plans || p.steps.len() > 1)
+                    && q.split_whitespace().all(|term| p.query.contains(term))
+            })
+            .collect::<Vec<_>>()
+    }
+
     fn toggle(&mut self, k: usize) {
         let Some(skill) = self.index.skills.get(k) else {
             return;
@@ -81,7 +97,9 @@ impl Parents {
         self.expanded = None;
         self.only_plans = false;
         for pair in &mut self.pairs {
-            pair.matches = self.index.matching(&pair.rule, &self.picks);
+            pair.matches = self
+                .index
+                .matching_iv(&pair.rule, &self.picks, &self.ivs, self.goal);
             pair.selected = pair.matches.as_ref().and_then(|options| options.birth(0));
             pair.current = 0;
         }
@@ -93,6 +111,7 @@ impl Editor {
         let g = self.game.clone().unwrap();
         let s = self.data.as_ref().unwrap();
         let (w, player, edits) = (s.world.clone(), s.player, s.edits.clone());
+        let ivs = (0..w.pals.len()).map(|i| s.stats(i).iv).collect();
         self.run(cx,"配合表と、所持する個体の種族・性別・所属を照合しています…",move||{
             let mut pairs=vec![];
             let mut species=HashMap::new();
@@ -111,7 +130,7 @@ impl Editor {
             let mut index=g.inheritance_index(&id,&w,player,&edits);
             index.skills.sort_by_cached_key(|v|(v.unavailable.is_some(),v.passive,g.skill_order(&v.id,v.passive),g.name(&v.id,v.passive)));
             let title=g.assets.character(&id,None).unwrap_or(id);
-            Ok(Parents{title,species,pairs,index,picks:vec![],picker:None,parent_search:String::new(),only_owned:false,only_plans:false,expanded:None,show_cost:false,minutes:0,extra:0,previous:None,prior_search:String::new()})
+            Ok(Parents{ivs,goal:0,title,species,pairs,index,picks:vec![],picker:None,parent_search:String::new(),only_owned:false,only_plans:false,expanded:None,show_cost:false,minutes:0,extra:0,previous:None,prior_search:String::new()})
         },|e,mut page|{
             if let Panel::Create(p)=std::mem::replace(&mut e.panel,Panel::Roster){
                 page.previous=Some(p);
@@ -146,7 +165,7 @@ impl Editor {
             self.filter.text = view.prior_search;
             if let Some(p) = view.previous {
                 self.panel = Panel::Create(p);
-                self.notice = "保管先・レベル・体数を選び、「検査して生成」を押してください".into();
+                self.notice = "生成先と体数を選んでください。新しい個体IDを発行します".into();
                 return;
             }
         }
@@ -163,14 +182,14 @@ impl Editor {
                 "pick-gene-move",
                 v.picks.len() - passives,
                 "継承技",
-                Icon::LightningBolt,
+                Icon::Skill,
             ),
             (
                 true,
                 "pick-gene-passive",
                 passives,
                 "パッシブ",
-                Icon::ComponentVariant,
+                Icon::Passive,
             ),
         ] {
             let active = v.picker == Some(passive);
@@ -324,17 +343,7 @@ impl Editor {
         if count == 0 {
             options = options.child(note("条件に合う直接の親のスキルがありません", t.dim));
         }
-        let n = v
-            .pairs
-            .iter()
-            .filter(|p| {
-                if v.picks.is_empty() {
-                    p.owned().is_some()
-                } else {
-                    p.selected.is_some()
-                }
-            })
-            .count();
+        let n = v.matching(&v.parent_search).len();
         let action = if v.picks.is_empty() {
             "親候補に戻る".to_owned()
         } else {
@@ -357,18 +366,7 @@ impl Editor {
         if let Some(passive) = v.picker {
             return self.inheritance_picker(v, passive, window, cx);
         }
-        let q = roster_ui::fold(&self.filter.text);
-        let matching = v
-            .pairs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                (v.picks.is_empty() || p.selected.is_some())
-                    && (!v.only_owned || p.owned().is_some())
-                    && (!v.only_plans || p.steps.len() > 1)
-                    && q.split_whitespace().all(|term| p.query.contains(term))
-            })
-            .collect::<Vec<_>>();
+        let matching = v.matching(&self.filter.text);
         let count = v.pairs.iter().filter(|p| p.owned().is_some()).count();
         let mut rows = col()
             .flex_1()
@@ -381,7 +379,20 @@ impl Editor {
             .gap_2();
         for (n, pair) in &matching {
             let owned = pair.owned();
+            let mut names = format!(
+                "{} ＋ {} → {}",
+                v.species[&pair.rule.a].name, v.species[&pair.rule.b].name, v.title
+            );
+            if let Some((a, b)) = owned {
+                for i in [a, b] {
+                    let p = &s.world.pals[i];
+                    names.push_str(&format!("　{} {} 番", place(p.location), p.slot));
+                }
+            }
             let mut line = row()
+                .id(("parent-pair", *n))
+                .role(Role::Group)
+                .aria_label(tr(names.clone()))
                 .flex_none()
                 .gap_4()
                 .bg(rgb(t.surface))
@@ -412,9 +423,9 @@ impl Editor {
                         s.stats(i).level.unwrap_or(1)
                     )
                 } else if pair.rule.gender == 0 {
-                    format!("性別の指定なし　/　{key}")
+                    "性別の指定なし".to_owned()
                 } else {
-                    format!("{gender}　/　{key}")
+                    gender.to_owned()
                 };
                 let art = row()
                     .flex_none()
@@ -424,6 +435,9 @@ impl Editor {
                     .bg(rgb(t.avatar))
                     .border_1()
                     .border_color(rgb(t.ring))
+                    .when(entry.icon.is_none(), |d| {
+                        d.when_some(self.unknown_pic(30.), |d, pic| d.child(pic))
+                    })
                     .when_some(entry.icon.as_ref(), |d, im| {
                         d.child(img(self.fitted(im, 44.)).size(px(44.)).rounded_full())
                     });
@@ -472,7 +486,18 @@ impl Editor {
                         .child(symbol(NEXT, 14., t.dim)),
                     )
                 } else {
-                    line.child(item)
+                    let target = key.clone();
+                    line.child(
+                        act(("missing-parent", 2 * n + side), cx, move |e, cx| {
+                            e.open_dex_at(Some((pal_edit::dex::Cat::Pal, target.clone())), cx)
+                        })
+                        .min_w_0()
+                        .flex_1()
+                        .aria_label(tr(entry.name.clone()))
+                        .hover(move |d| d.bg(rgb(t.hover)))
+                        .child(item)
+                        .child(Icon::Paldex.view(14., t.dim)),
+                    )
                 };
             }
             let index = *n;
@@ -561,11 +586,15 @@ impl Editor {
                                 } else {
                                     Icon::ListTree
                                 },
-                                if expanded {
-                                    "手順を閉じる".into()
-                                } else {
-                                    format!("配合手順を表示　{} 手順", pair.steps.len())
-                                },
+                                format!(
+                                    "{}　{names}　{} 手順",
+                                    if expanded {
+                                        "手順を閉じる"
+                                    } else {
+                                        "配合手順を表示"
+                                    },
+                                    pair.steps.len()
+                                ),
                                 t.fg,
                                 cx,
                                 move |e, _| {
@@ -598,38 +627,40 @@ impl Editor {
                     }
                 },
             )
-            .when(v.only_owned, |d| d.bg(rgb(t.fg)));
+            .when(v.only_owned, |d| d.bg(rgb(t.fg)))
+            .aria_selected(v.only_owned);
         let plans = v.pairs.iter().filter(|p| p.steps.len() > 1).count();
-        let route = t
-            .tool(
-                "only-parent-plans",
-                Icon::ListTree,
-                format!("多世代の配合手順のみ　{plans} 組"),
-                if v.only_plans { t.surface } else { t.fg },
-                cx,
-                |e, _| {
-                    if let Panel::Parents(p) = &mut e.panel {
-                        p.only_plans = !p.only_plans;
-                        p.only_owned = false;
-                        p.expanded = if p.only_plans {
-                            let q = roster_ui::fold(&e.filter.text);
-                            p.pairs.iter().position(|r| {
-                                r.steps.len() > 1
-                                    && q.split_whitespace().all(|term| r.query.contains(term))
-                            })
-                        } else {
-                            None
-                        };
-                    }
-                },
-            )
-            .when(v.only_plans, |d| d.bg(rgb(t.fg)));
+        let route = t.toggle_tool(
+            "only-parent-plans",
+            Icon::ListTree,
+            format!("多世代の配合手順のみ　{plans} 組"),
+            v.only_plans,
+            cx,
+            |e, _| {
+                if let Panel::Parents(p) = &mut e.panel {
+                    p.only_plans = !p.only_plans;
+                    p.only_owned = false;
+                    p.expanded = if p.only_plans {
+                        let q = roster_ui::fold(&e.filter.text);
+                        p.pairs.iter().position(|r| {
+                            r.steps.len() > 1
+                                && q.split_whitespace().all(|term| r.query.contains(term))
+                        })
+                    } else {
+                        None
+                    };
+                }
+            },
+        );
         col().flex_1().min_h_0().p_5().gap_3()
             .child(row().flex_none().gap_3().child(bold(format!("{} の親候補",v.title),19.,t.fg)).child(t.badge(format!("{} 組",matching.len()),t.dim)).child(gap())
                 .child(self.inheritance_controls(v,cx))
-                .when(v.picks.is_empty(),|d|d.child(toggle).child(route)))
+                .when(v.picks.is_empty()&&v.goal==0,|d|d.child(toggle).child(route)))
             .when(!v.picks.is_empty(),|d|d.child(self.inheritance_selection(v,cx)))
-            .child(self.filter_row(window,cx))
+            .child(row().flex_none().gap_2().child(div().flex_1().min_w_0().child(self.filter_row(window,cx)))
+            .child(t.button("iv-goal",if v.goal==0{String::from("IV —")}else{format!("IV ≥ {}",v.goal)},t.fg,cx,|e,_|{
+             if let Panel::Parents(v)=&mut e.panel{v.goal=match v.goal{0=>90,90=>100,_=>0};v.refresh()}
+            }).hint(t,"両親の個体値")))
             .child(t.help("parent-hint","所持判定について","「所持」は現在のオスとメスの組です。希望の技・パッシブを選ぶと、要確認項目のない直接の親 2 体で全条件を満たす組に絞ります。未装備の技は配合前に装備してください。継承は抽選です。右の手順から時計で試算できます。施設・遠征の状態は判定しません。",cx))
             .child(rows)
     }
@@ -671,7 +702,7 @@ impl Editor {
                         if v.show_cost {
                             Icon::ChevronUp
                         } else {
-                            Icon::Recent
+                            Icon::Calculate
                         },
                         if v.show_cost {
                             "試算を閉じる"
@@ -771,10 +802,21 @@ impl Editor {
                 .child(result)
                 .child(t.help("budget-hint", "試算の条件", assumption, cx));
         }
+        let route = self.breeding_key(s, steps);
         for (n, step) in steps.iter().enumerate() {
+            let key = format!("{route}-{n}");
+            let marked = self.breeding_checked(&key);
             let mut line = row()
                 .gap_3()
                 .flex_none()
+                .child(t.mini(
+                    ("birth-done", n),
+                    if marked { Icon::Check } else { Icon::Square },
+                    "進捗",
+                    t.fg,
+                    cx,
+                    move |e, _| e.mark_birth(&key),
+                ))
                 .child(t.badge(format!("{}", n + 1), t.dim));
             for (side, origin) in [step.father, step.mother].into_iter().enumerate() {
                 let sex = if side == 0 { "オス" } else { "メス" };
@@ -874,14 +916,8 @@ impl Editor {
                 }
                 (p, a)
             });
-        let weights = |field: &str| -> Vec<f64> {
-            let l = game.settings.list(field);
-            if l.is_empty() {
-                vec![4., 3., 2., 1.]
-            } else {
-                l.iter().map(|e| e.1).collect()
-            }
-        };
+        let weights =
+            |field: &str| -> Vec<f64> { game.settings.list(field).iter().map(|e| e.1).collect() };
         let (x, y) = (s.stats(a), s.stats(b));
         let o = pal_edit::gate::odds::odds(
             [&x.passives, &y.passives],
@@ -892,6 +928,11 @@ impl Editor {
             &weights("Combi_PassiveInheritNum"),
             &weights("Combi_PassiveRandomAddNum"),
         );
+        if (!pa.is_empty() && (o.passives.is_none() || o.exact.is_none()))
+            || (!sa.is_empty() && o.active.is_none())
+        {
+            return Some(("算出不能".into(), "配合の抽選設定を確認できません".into()));
+        }
         let pct = |p: f64| format!("{}%", pal_edit::dex::fmt_num((p * 1000.).round() / 10.));
         let mut parts = vec![];
         let mut total = 1.;
@@ -908,11 +949,18 @@ impl Editor {
             parts.push(if sa.len() > 1 {
                 "通常のケーキで受け継ぐ技は 1 つだけです".to_owned()
             } else {
-                format!("技を受け継ぐ {}（装備中の受け継げる技から 1 つ）", pct(act))
+                format!(
+                    "技を受け継ぐ確率 {}（装備中の受け継げる技から 1 つ）",
+                    pct(act)
+                )
             });
         }
         Some((
-            format!("1 個あたり {}", pct(total)),
+            if total > 0. {
+                format!("{} · E ≈ {:.1}", pct(total), 1. / total)
+            } else {
+                format!("1 個あたり {}", pct(total))
+            },
             format!(
                 "通常のケーキのタマゴ 1 個で、選んだ条件がそろう確率 {}。{}",
                 pct(total),

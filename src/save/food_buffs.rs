@@ -79,8 +79,8 @@ pub(super) fn foods(g: &Game) -> Result<Vec<Food>> {
 
 /// What an effect does, in the game's words where it has them.
 pub(super) fn describe(e: Effect) -> String {
-    let v = e.value;
-    let signed = |v: i32| {
+    let v = i64::from(e.value);
+    let signed = |v: i64| {
         if v >= 0 {
             format!("+{v}")
         } else {
@@ -91,7 +91,7 @@ pub(super) fn describe(e: Effect) -> String {
         1 => format!("攻撃力 {}%", signed(v)),
         2 => format!("防御力 {}%", signed(v)),
         3 => format!("満腹度の減少 {}%", signed(-v)),
-        4 => format!("SAN の減少 {}%", signed(-v)),
+        4 => format!("SANの減少 {}%", signed(-v)),
         5 => format!("作業速度 {}%", signed(v)),
         6 => format!("HP 継続回復 {v}"),
         7 => format!("最大 SP {}", signed(v)),
@@ -178,10 +178,27 @@ pub(super) fn current(d: &[u8], f: &Fields) -> Result<(String, i64)> {
         None => 0,
     };
     let food = match f.optional(NAME, NAME_TY)? {
-        Some(t) if seconds > 0 => t.text(d)?,
+        Some(t) if seconds > 0 => {
+            let id = t.text(d)?;
+            if id.is_empty() || id.eq_ignore_ascii_case("None") {
+                NONE.into()
+            } else {
+                id
+            }
+        }
         _ => NONE.into(),
     };
     Ok((food, seconds.max(0)))
+}
+
+/// An orphan timer is opaque save data. Only a change to the effect or
+/// its duration may alter it. A positive duration always requires a dish.
+pub(super) fn time_without_food(chosen: &str, request: Option<&String>) -> Result<()> {
+    ensure!(
+        chosen != NONE || request.is_none_or(|v| v.parse::<i64>() == Ok(0)),
+        "先に料理を選んでください"
+    );
+    Ok(())
 }
 
 /// Writes a character's effect. Ending one leaves its food and sets no time
@@ -206,4 +223,24 @@ pub(super) fn write(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duration_requires_a_food_and_minimum_effect_is_safe() {
+        let seconds = "100".to_owned();
+        assert!(time_without_food(NONE, None).is_ok());
+        assert!(time_without_food(NONE, Some(&seconds)).is_err());
+        assert!(time_without_food("Meal", Some(&seconds)).is_ok());
+        assert!(time_without_food(NONE, Some(&"0".into())).is_ok());
+        assert!(
+            describe(Effect {
+                kind: 3,
+                value: i32::MIN
+            })
+            .contains("+2147483648")
+        );
+    }
 }

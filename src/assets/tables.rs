@@ -73,7 +73,7 @@ pub(super) fn labels(pak: &Pak, stem: &str) -> Result<Labels> {
     let t = Table::load(pak, stem)?;
     t.require_type("PalLocalizedTextData")?;
     let (count, r) = t.rows()?;
-    let mut result = text_rows(&t, stem, count, r)?;
+    let mut result = text_rows(&t, stem, count, r, false)?;
     // In another language the game swaps in its translated `_Common`
     // table; a text it does not translate keeps the original.
     let namespace = format!("{stem}_Common");
@@ -85,11 +85,15 @@ pub(super) fn labels(pak: &Pak, stem: &str) -> Result<Labels> {
         if r.expect(TEXT_HEADER).is_ok()
             && let Ok(count) = r.u32()
             && count <= 10_000
-            && let Ok(translated) = text_rows(&t, stem, count, r)
         {
             // A text the game has not translated yet reads `zh-Hans Text`
             // and the like: the original stays in its place.
-            result.extend(translated.into_iter().filter(|(_, v)| !placeholder(v)));
+            match text_rows(&t, stem, count, r, true) {
+                Ok(translated) => {
+                    result.extend(translated.into_iter().filter(|(_, v)| !placeholder(v)))
+                }
+                Err(e) => eprintln!("{stem}: invalid translated text table: {e}"),
+            }
         }
     }
     Ok(result)
@@ -97,25 +101,64 @@ pub(super) fn labels(pak: &Pak, stem: &str) -> Result<Labels> {
 
 /// The stand-in the game's translated tables keep for a text no one has
 /// translated: a culture code and `Text`.
-fn placeholder(v: &str) -> bool {
-    v.trim().strip_suffix(" Text").is_some_and(|code| {
-        !code.is_empty() && code.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
-    })
+pub(crate) fn placeholder(v: &str) -> bool {
+    let Some((code, word)) = v.trim().rsplit_once([' ', '_']) else {
+        return false;
+    };
+    if !word.eq_ignore_ascii_case("text") {
+        return false;
+    }
+    // Besides shipped cultures, two labels occur in the source text.
+    let code = code.replace('_', "-");
+    ["ex", "en-hant"]
+        .into_iter()
+        .chain(super::LANGUAGES.iter().map(|(c, _)| *c))
+        .any(|c| c.eq_ignore_ascii_case(&code))
 }
 
-fn text_rows(t: &Table, stem: &str, count: u32, mut r: Reader<'_>) -> Result<Labels> {
+fn text_rows(
+    t: &Table,
+    stem: &str,
+    count: u32,
+    mut r: Reader<'_>,
+    localized: bool,
+) -> Result<Labels> {
     let namespace = format!("{stem}_Common");
     let mut result = Labels::new();
     for _ in 0..count {
         let key = r.name(&t.names)?;
-        r.expect(&[0, 3, 0, 0, 0, 0, 0])?;
-        ensure!(
-            r.string()? == namespace
-                && r.string()?.eq_ignore_ascii_case(&format!("{key}_TextData")),
-            "{stem} のテキスト参照が一致しません"
-        );
+        r.expect(&[0, 3, 0, 0, 0, 0])?;
+        match r.take(1)?[0] {
+            0 => (),
+            // History None encodes no namespace or key. The following
+            // boolean says whether a culture-invariant string is present.
+            255 if localized => {
+                if r.u32()? != 0 {
+                    r.string()?;
+                }
+                eprintln!("{stem}: no localized text for {key}");
+                continue;
+            }
+            _ => anyhow::bail!("{stem} のテキスト参照が一致しません"),
+        }
+        let ns = r.string()?;
+        let id = r.string()?;
         let value = r.string()?;
-        ensure!(value.len() <= 4096, "{stem} の表示名が長すぎます");
+        if ns != namespace
+            || !id.eq_ignore_ascii_case(&format!("{key}_TextData"))
+            || value.len() > 4096
+        {
+            ensure!(localized, "{stem} のテキスト参照が一致しません");
+            eprintln!(
+                "{stem}: skipped localized row {key} (namespace={ns}, id={id}, bytes={})",
+                value.len()
+            );
+            continue;
+        }
+        if localized && result.contains_key(&key.to_ascii_lowercase()) {
+            eprintln!("{stem}: skipped duplicate localized row {key}");
+            continue;
+        }
         if !matches!(value.trim(), "" | "-") {
             ensure!(
                 result.insert(key.to_ascii_lowercase(), value).is_none(),
@@ -391,6 +434,140 @@ impl Names {
     }
 
     pub fn item(&self, id: &str) -> Option<String> {
-        self.items.get(&id.to_ascii_lowercase()).cloned()
+        let key = id.to_ascii_lowercase();
+        let name = self.items.get(&key)?;
+        if crate::i18n::active()
+            && let Some(label) = incomplete_item_label(&key, name)
+        {
+            return Some(crate::i18n::text(label));
+        }
+        Some(resolve_name(name, |kind, key| match kind {
+            "characterName" => self.character(key, None),
+            "itemName" => self.items.get(&key.to_ascii_lowercase()).cloned(),
+            _ => None,
+        }))
+    }
+}
+
+// Some legacy equipment rows contain a language stub inside a name,
+// an untranslated Japanese label or an English noun in markup. Do not
+// replace valid translated rows, even for the same item in a newer build.
+pub(crate) fn incomplete_item_label(id: &str, name: &str) -> Option<&'static str> {
+    let label = match id {
+        "skillunlock_blackfurdragon" => "シャドーラのショットガン",
+        "skillunlock_darkmutant" => "ダクネシスのパワーコンバータ",
+        "skillunlock_eleclion" => "リオサージのサドル",
+        _ => return None,
+    };
+    (name == label
+        || name.contains("_text")
+        || name.contains("_Text")
+        || name.contains("{ショットガン}")
+        || name.contains("<Power Converter>")
+        || name.contains("shot弹枪"))
+    .then_some(label)
+}
+
+#[test]
+fn incomplete_equipment_names_are_scoped_to_specific_game_rows() {
+    assert!(incomplete_item_label("skillunlock_darkmutant", "en_text's Power Converter").is_some());
+    assert!(
+        incomplete_item_label(
+            "skillunlock_blackfurdragon",
+            "シャドーラ的<>{ショットガン}<>"
+        )
+        .is_some()
+    );
+    assert!(
+        incomplete_item_label("skillunlock_darkmutant", "Convertisseur de puissance").is_none()
+    );
+    assert!(incomplete_item_label("other", "en_text's Power Converter").is_none());
+}
+
+pub(crate) fn resolve_name(text: &str, lookup: impl Fn(&str, &str) -> Option<String>) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some((before, tail)) = rest.split_once('<') {
+        let Some((tag, after)) = tail.split_once('>') else {
+            break;
+        };
+        result.push_str(before);
+        if let Some((kind, id)) = tag.split_once(" id=|") {
+            let id = id.split('|').next().unwrap_or_default();
+            let name = lookup(kind, id);
+            result.push_str(name.as_deref().filter(|s| !s.contains('<')).unwrap_or(id));
+        }
+        rest = after;
+    }
+    result.push_str(rest);
+    result
+}
+
+#[cfg(test)]
+mod localized_tests {
+    #[test]
+    fn item_titles_resolve_character_tags_without_recursing() {
+        assert_eq!(
+            super::resolve_name("<characterName id=|Bird|/> feather", |_, _| Some(
+                "Blue".into()
+            )),
+            "Blue feather"
+        );
+        assert_eq!(
+            super::resolve_name("<itemName id=|Loop|/>", |_, _| Some(
+                "<itemName id=|Loop|/>".into()
+            )),
+            "Loop"
+        );
+    }
+    #[test]
+    fn empty_localized_history_does_not_hide_later_names() {
+        use super::*;
+        let mut data = vec![0; 8];
+        data.extend([0, 3, 0, 0, 0, 0, 255, 0, 0, 0, 0]);
+        data.extend(1u32.to_le_bytes());
+        data.extend([0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0]);
+        for s in ["Names_Common", "second_TextData", "oven"] {
+            data.extend(((s.len() + 1) as i32).to_le_bytes());
+            data.extend(s.as_bytes());
+            data.push(0);
+        }
+        data.extend(PACKAGE_TAG);
+        let t = Table {
+            names: vec!["first".into(), "second".into()],
+            data,
+        };
+        let rows = text_rows(&t, "Names", 2, Reader::new(&t.data), true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["second"], "oven");
+        assert!(text_rows(&t, "Names", 2, Reader::new(&t.data), false).is_err());
+    }
+
+    #[test]
+    fn recognises_game_translation_stubs_only() {
+        for s in [
+            " zh-hans text",
+            "en-hant text",
+            "de_Text",
+            "pt-BR_Text",
+            "ex Text",
+            "ko TEXT",
+        ] {
+            assert!(super::placeholder(s), "{s}");
+        }
+        for s in [
+            "",
+            "Text",
+            "Quest Text",
+            "Ancient Text",
+            "Go Text",
+            "Change Text",
+            "Skill Text",
+            "Map_Text",
+            "ex Texture",
+            "zh--hans Text",
+        ] {
+            assert!(!super::placeholder(s), "{s}");
+        }
     }
 }

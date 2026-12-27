@@ -8,11 +8,9 @@ impl Console {
     fn place_name(&self, layer: usize, name: &str) -> String {
         let kind = LAYERS[layer].1;
         if LAYERS[layer].0 == "alpha" {
-            return match self
-                .view
-                .keys
-                .get(&format!("exploration/record/NormalBossDefeatFlag/{name}"))
-            {
+            return match self.view.flag_keys.get(
+                &format!("exploration/record/NormalBossDefeatFlag/{name}").to_ascii_lowercase(),
+            ) {
                 Some(&i) => format!("{kind}　{}", self.fields[i].name),
                 None => kind.to_owned(),
             };
@@ -26,7 +24,6 @@ impl Console {
 }
 
 impl Editor {
-    /// Chips that show or hide each layer, with how many places it has.
     /// How many places of each layer the sheet holds.
     fn layer_counts(c: &Console, tree: bool) -> Vec<usize> {
         let mut counts = vec![0usize; LAYERS.len()];
@@ -68,6 +65,7 @@ impl Editor {
         rows
     }
 
+    /// Chips that show or hide each layer, with how many places it has.
     pub(super) fn layer_chips(&self, c: &Console, tree: bool, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let counts = Self::layer_counts(c, tree);
@@ -102,7 +100,13 @@ impl Editor {
                 .bg(rgb(if on { t.soft } else { t.base }))
                 .hover(move |d| d.bg(rgb(t.hover)))
                 .map(|d| match face {
-                    Some(face) => d.child(img(face).size(px(16.)).flex_none()),
+                    Some(face) => d.child(
+                        div()
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(rgb(0x142330))
+                            .child(img(face).size(px(16.)).flex_none()),
+                    ),
                     None => d.child(dot(color)),
                 })
                 .child(txt(name, 12., if on { t.fg } else { t.dim }))
@@ -156,7 +160,7 @@ impl Editor {
         if c.view.layers.is_empty() {
             return map;
         }
-        let mut seen = BTreeSet::new();
+        let mut groups = BTreeMap::new();
         let clear = c.view.art.icons.get("layer:clear").cloned();
         for (n, p) in c.view.art.data.places.iter().enumerate() {
             if !c.view.layers.contains(&p.layer) || LAYERS[p.layer].0 == "skycloud" {
@@ -170,10 +174,17 @@ impl Editor {
                 continue;
             }
             let (x, y) = (u as f32 * side, v as f32 * side);
-            // Marks closer than a few pixels draw once.
-            if !seen.insert((p.layer, (x / 5.) as i32, (y / 5.) as i32)) {
-                continue;
-            }
+            let cell = if cam.zoom <= 2. {
+                ((x / 20.) as usize, (y / 20.) as usize)
+            } else {
+                (n, 0)
+            };
+            let group = groups
+                .entry((p.layer, cell))
+                .or_insert((n, p, x, y, 0usize));
+            group.4 += 1;
+        }
+        for (n, p, x, y, count) in groups.into_values() {
             let (key, _, color) = LAYERS[p.layer];
             let face = p
                 .icon
@@ -183,17 +194,17 @@ impl Editor {
                 .cloned();
             let d = if face.is_some() { 20. } else { 10. };
             // Taken or reached by this player: faint, and said so.
-            let state = (!p.flags.is_empty()).then(|| {
-                p.flags.iter().any(|k| {
-                    c.view
-                        .keys
-                        .get(k)
-                        .is_some_and(|&i| c.fields[i].value == "1")
-                })
-            });
+            let state = flag_state(p.flags.iter().filter_map(|k| {
+                c.view
+                    .flag_keys
+                    .get(&k.to_ascii_lowercase())
+                    .map(|&i| c.value(i))
+            }));
+            let state = state.filter(|_| count == 1);
             let label = match state {
                 Some(true) => format!("{}　取得済み", c.place_name(p.layer, &p.name)),
                 Some(false) => format!("{}　未取得", c.place_name(p.layer, &p.name)),
+                None if !p.flags.is_empty() => format!("{}　不明", c.place_name(p.layer, &p.name)),
                 None => c.place_name(p.layer, &p.name),
             };
             map = map.child(
@@ -202,7 +213,14 @@ impl Editor {
                     .id(("place", n))
                     .press(("place", n), cx)
                     .role(Role::Image)
-                    .hint(t, label)
+                    .hint(
+                        t,
+                        if count > 1 {
+                            format!("{}　{count} 件　拡大して確認", LAYERS[p.layer].1)
+                        } else {
+                            label
+                        },
+                    )
                     .when(state == Some(true), |d| d.opacity(0.4))
                     .absolute()
                     .left(px(x - d / 2.))
@@ -220,6 +238,18 @@ impl Editor {
                             .child(img(face).size(px(d - 4.))),
                         None => el.bg(rgb(color)).border_1().border_color(rgb(0x142330)),
                     })
+                    .when(count > 1, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(-7.))
+                                .right(px(-8.))
+                                .rounded_full()
+                                .bg(rgb(t.fg))
+                                .px_1()
+                                .child(mono(count.to_string(), 10., t.surface)),
+                        )
+                    })
                     // Taken: the game's clear check on the mark's corner.
                     .when_some(
                         clear.clone().filter(|_| state == Some(true)),
@@ -236,5 +266,28 @@ impl Editor {
             );
         }
         map
+    }
+}
+
+fn flag_state<'a>(values: impl Iterator<Item = &'a str>) -> Option<bool> {
+    let mut result = None;
+    for value in values {
+        match value {
+            "1" => return Some(true),
+            "0" => result = Some(false),
+            _ => {}
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::flag_state;
+    #[test]
+    fn missing_is_distinct_from_false_and_any_true_wins() {
+        assert_eq!(flag_state([].into_iter()), None);
+        assert_eq!(flag_state(["0"].into_iter()), Some(false));
+        assert_eq!(flag_state(["0", "1"].into_iter()), Some(true));
     }
 }

@@ -44,7 +44,7 @@ impl Events<'_> {
         let (n, mut r) = tag.map(d)?;
         let mut available = Vec::new();
         let mut seen = HashSet::new();
-        for _ in 0..n {
+        for ordinal in 1..=n {
             let key = r.string()?;
             ensure!(seen.insert(key.to_lowercase()), "野営地IDが重複しています");
             let f = r.fields()?;
@@ -99,7 +99,7 @@ impl Events<'_> {
             if let Some(v) = self.field(
                 format!("camp/{key}"),
                 format!(
-                    "野営地・{} のレベル",
+                    "野営地 {ordinal}・{} のレベル",
                     label.as_deref().unwrap_or("救出対象なし")
                 ),
                 desc,
@@ -126,12 +126,13 @@ impl Events<'_> {
         let delta = self.out.patch.delta;
         for a in rows {
             let field = Setting {
+                category: None,
                 section: "野外イベント".into(),
                 key: a.setting(),
                 name: format!("野営地 {}・救出パルの交換", a.camp),
                 value: a.choice_at(&a.camp),
                 detail: concat!(
-                    "Extended mode 専用。選んだ野営地と種族・レベルを入れ替えます。",
+                    "Extended mode 専用。選んだ野営地どうしで、救出するパルの種族とレベルを入れ替えます。",
                     "相手側の指定は不要です。進行・宝箱は維持。"
                 )
                 .into(),

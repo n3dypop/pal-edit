@@ -4,7 +4,7 @@
 //! Effects and the make-up of each value are shown on hover, and read by
 //! screen readers as the element's name.
 use super::*;
-use create_ui::ELEMENT_NAMES;
+use create_ui::element_label;
 use pal_edit::gate::{StatSheet, Tone};
 use skill_ui::{effect_lines, effect_speech, wash, with_alpha};
 use slider_ui::SliderSet;
@@ -16,6 +16,8 @@ use std::rc::Rc;
 pub(super) struct InfoTip {
     theme: Palette,
     title: String,
+    /// The picture before the title, such as the partner skill's badge.
+    pic: Option<Arc<RenderImage>>,
     figure: Option<String>,
     lines: Vec<(String, String, Tone)>,
     effect: Vec<Vec<(String, Tone)>>,
@@ -33,6 +35,7 @@ impl InfoTip {
         Self {
             theme,
             title: title.into(),
+            pic: None,
             figure: None,
             lines: vec![],
             effect: vec![],
@@ -41,6 +44,10 @@ impl InfoTip {
             note: None,
             born: std::time::Instant::now(),
         }
+    }
+    fn pic(mut self, pic: Option<Arc<RenderImage>>) -> Self {
+        self.pic = pic;
+        self
     }
     fn figure(mut self, f: impl Into<String>) -> Self {
         self.figure = Some(f.into());
@@ -70,12 +77,19 @@ impl InfoTip {
     fn speech(&self) -> String {
         let mut out = vec![self.title.clone()];
         out.extend(self.figure.clone());
-        out.extend(self.lines.iter().map(|(l, v, _)| format!("{l} {v}")));
         out.extend(
-            self.facts
-                .iter()
-                .map(|f| format!("{}{}{}", f.lead, f.strong, f.tail)),
+            self.lines.iter().map(|(l, v, _)| {
+                format!("{} {}", pal_edit::i18n::text(l), pal_edit::i18n::text(v))
+            }),
         );
+        out.extend(self.facts.iter().map(|f| {
+            [&f.lead, &f.strong, &f.tail]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| pal_edit::i18n::text(s))
+                .collect::<Vec<_>>()
+                .join(if pal_edit::i18n::active() { " " } else { "" })
+        }));
         let effect = effect_speech(&self.effect);
         if !effect.is_empty() {
             out.push(effect);
@@ -91,7 +105,16 @@ impl Render for InfoTip {
         let dim = glass::dim(t);
         let mut head = row()
             .gap_2()
-            .child(bold(self.title.clone(), 13., t.fg).flex_1().min_w_0());
+            .items_center()
+            .when_some(self.pic.clone(), |d, pic| {
+                d.child(img(pic).size(px(24.)).flex_none())
+            })
+            .child(
+                bold(self.title.clone(), 13., t.fg)
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal(),
+            );
         if let Some(f) = &self.figure {
             head = head.child(mono(f.clone(), 12.5, t.fg).flex_none());
         }
@@ -117,7 +140,12 @@ impl Render for InfoTip {
                 list = list.child(
                     row()
                         .gap_2()
-                        .child(txt(label.clone(), 12., t.fg).flex_1().min_w_0())
+                        .child(
+                            txt(label.clone(), 12., t.fg)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        )
                         .child(
                             mono(value.clone(), 12., ink)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -173,11 +201,19 @@ impl Render for InfoTip {
                                 .flex_wrap()
                                 .gap_x_1()
                                 .when(!f.lead.is_empty(), |d| {
-                                    d.child(txt(f.lead.clone(), 12., dim))
+                                    d.child(
+                                        txt(f.lead.clone(), 12., dim).min_w_0().whitespace_normal(),
+                                    )
                                 })
-                                .child(bold(f.strong.clone(), 12., t.fg))
+                                .child(
+                                    bold(f.strong.clone(), 12., t.fg)
+                                        .min_w_0()
+                                        .whitespace_normal(),
+                                )
                                 .when(!f.tail.is_empty(), |d| {
-                                    d.child(txt(f.tail.clone(), 12., dim))
+                                    d.child(
+                                        txt(f.tail.clone(), 12., dim).min_w_0().whitespace_normal(),
+                                    )
                                 }),
                         ),
                 );
@@ -185,10 +221,23 @@ impl Render for InfoTip {
             body = body.child(list);
         }
         if let Some(n) = &self.note {
-            body = body.child(note(n.clone(), dim).text_size(px(11.)));
+            body = body.child(note(n.clone(), dim).text_size(font_px(11.)));
         }
         glass::card(t, None, self.born, window, body)
     }
+}
+
+/// Make the same details available on keyboard focus and hover.
+#[track_caller]
+fn explain(row: Stateful<Div>, id: impl std::hash::Hash, tip: InfoTip, cx: &mut App) -> Div {
+    let mark = keys_ui::focus_mark();
+    let row = keys_ui::focusable(row, std::panic::Location::caller(), &id, cx).role(Role::Group);
+    let card = keys_ui::keyboard_focus_since(mark).map(|born| {
+        let mut copy = tip.clone();
+        copy.born = born;
+        cx.new(|_| copy).into()
+    });
+    focus_card(row.info_hint(tip), card)
 }
 
 pub(super) trait InfoHint {
@@ -320,11 +369,12 @@ fn marked_figures(t: Palette, text: &str, size: f32) -> Div {
         ..Default::default()
     };
     div()
-        .text_size(px(size))
+        .text_size(font_px(size))
         .line_height(px(size * 1.5))
         .text_color(rgb(t.fg))
         .child(
-            StyledText::new(text.to_owned()).with_highlights(marks.into_iter().map(|r| (r, style))),
+            crate::typography::Label::new(text.to_owned())
+                .with_highlights(marks.into_iter().map(|r| (r, style))),
         )
 }
 
@@ -332,13 +382,14 @@ fn marked_figures(t: Palette, text: &str, size: f32) -> Div {
 fn tip_chip(t: Palette, text: &str, ink: u32) -> Div {
     row()
         .flex_none()
-        .h(px(18.))
+        .min_h(px(18.))
+        .max_w(px(128.))
         .px(px(6.))
         .rounded(px(9.))
         .border_1()
         .border_color(rgb(t.line))
         .bg(rgb(t.surface))
-        .child(txt(text.to_owned(), 11., ink))
+        .child(txt(text.to_owned(), 11., ink).min_w_0().whitespace_normal())
 }
 
 impl Render for PartyTip {
@@ -354,6 +405,9 @@ impl Render for PartyTip {
         // full party stays within the window.
         let columns = self.groups.len().clamp(1, 3);
         const COLUMN: f32 = 300.;
+        let height = f32::from(window.viewport_size().height);
+        let compact = height < 720.;
+        let gap = if compact { 3. } else { 6. };
         let mut body = col()
             .font(sans())
             .w(px(COLUMN * columns as f32
@@ -386,8 +440,8 @@ impl Render for PartyTip {
                     .sum::<f32>();
             let mut block = col()
                 .w(px(COLUMN))
-                .gap(px(6.))
-                .py(px(8.))
+                .gap(px(gap))
+                .py(px(if compact { 4. } else { 8. }))
                 .border_t_1()
                 .border_color(rgb(t.line));
             // The pal: its face and name.
@@ -409,7 +463,7 @@ impl Render for PartyTip {
                     )
                     .child(bold(g.name.clone(), 13., t.fg).truncate()),
             );
-            let mut items = col().gap(px(6.)).pl(px(34.));
+            let mut items = col().gap(px(gap)).pl(px(34.));
             if let Some(p) = &g.partner {
                 let ink = if p.sealed { dim } else { t.fg };
                 let mut part = col().gap(px(2.)).child(
@@ -445,7 +499,11 @@ impl Render for PartyTip {
                             .gap_1()
                             .pt(px(2.))
                             .child(Icon::Account.view(12., dim))
-                            .child(txt("条件に合う手持ち".to_owned(), 11.5, dim))
+                            .child(
+                                txt("条件に合う手持ち".to_owned(), 11.5, dim)
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                            )
                             .child(
                                 mono(format!("{n} 体"), 11.5, if n > 0 { t.up } else { dim })
                                     .font_weight(FontWeight::SEMIBOLD),
@@ -468,7 +526,12 @@ impl Render for PartyTip {
                                 .truncate(),
                         )
                         .child(Icon::Recent.view(11., dim))
-                        .child(txt(x.rule.when.join("・"), 11., dim).flex_none()),
+                        .child(
+                            txt(x.rule.when.join("・"), 12., dim)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        ),
                 );
                 for e in &x.rule.effects {
                     let amount = e.amount();
@@ -477,7 +540,12 @@ impl Render for PartyTip {
                         row()
                             .gap(px(6.))
                             .child(tip_chip(t, &e.who, dim))
-                            .child(txt(e.what.clone(), 12., t.fg).flex_1().min_w_0())
+                            .child(
+                                txt(e.what.clone(), 12., t.fg)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                            )
                             .when(!amount.is_empty(), |d| {
                                 d.child(
                                     mono(amount, 12., ink)
@@ -507,8 +575,12 @@ impl Render for PartyTip {
                 dim,
             )
             .pt_1()
-            .text_size(px(11.)),
+            .text_size(font_px(11.)),
         );
+        // Some parties need more space even in three columns. Keep the
+        // rim inside the viewport and scroll the contents, including the
+        // explanatory footer, rather than losing the last effects.
+        let body = glass::scrollable(body, window);
         glass::card(t, None, self.born, window, body)
     }
 }
@@ -531,15 +603,6 @@ fn tone(n: f64) -> Tone {
 }
 
 /// The section title the game draws over each block.
-fn heading(t: Palette, title: &str) -> Div {
-    row()
-        .flex_none()
-        .pt_2()
-        .gap_2()
-        .child(bold(title.to_owned(), 13., t.fg).flex_none())
-        .child(div().flex_1().h(px(1.)).bg(rgb(t.line)))
-}
-
 /// A bar in the game's colour: `k` from 0 to 1.
 fn bar(t: Palette, k: f32, color: u32) -> Div {
     div()
@@ -557,6 +620,12 @@ fn bar(t: Palette, k: f32, color: u32) -> Div {
 }
 
 impl Editor {
+    pub(super) fn has_dex_link(&self, game: &Game, id: &str) -> bool {
+        self.ready_dex().map_or_else(
+            || !game.learn.is_human(id),
+            |d| d.resolve(pal_edit::dex::Cat::Pal, id).is_some(),
+        )
+    }
     /// Rank stars, Pal Souls, level, name, sex, the experience to the next
     /// level and the elements, beside the portrait.
     pub(super) fn sheet_header(&self, s: &Session, editable: bool, cx: &mut Context<Self>) -> Div {
@@ -615,58 +684,83 @@ impl Editor {
             .flex_none()
             .child(stars.id("sheet-rank").hint(t, format!("濃縮　★{rank}")))
             .child(
-                row()
-                    .id("sheet-souls")
-                    .gap_1()
-                    .when_some(self.pal_glyph(PalIcon::Soul, 16.), |d, g| d.child(g))
-                    .child(bold(soul_text, 13., t.fg))
-                    .hint(t, soul_speech),
+                explain(
+                    row()
+                        .id("sheet-souls")
+                        .gap_1()
+                        .when_some(self.pal_glyph(PalIcon::Soul, 16.), |d, g| d.child(g))
+                        .child(bold(soul_text, 13., t.fg)),
+                    "sheet-souls",
+                    InfoTip::new(t, soul_speech),
+                    cx,
+                )
+                .w_auto()
+                .flex_none(),
             );
         // LEVEL box, name and sex.
-        let level = st.level.unwrap_or(1);
+        let preview = self.slider_preview("level-slider");
+        let level = preview.map_or_else(|| st.level.unwrap_or(1), |v| v as u8);
+        let cap = g.map_or(pal_edit::gate::PAL_LEVEL_LIMIT, |game| {
+            game.pal_level_limit()
+        });
         let level_box = col()
             .flex_none()
             .w(px(50.))
             .items_center()
-            .child(txt("LEVEL", 9., t.dim))
-            .child(bold(level.to_string(), 24., t.fg).line_height(px(26.)));
+            .child(txt("レベル", 9., t.dim))
+            .child(self.lit_value(
+                bold(level.to_string(), 24., t.fg).line_height(px(26.)),
+                Cue::Level,
+            ));
         let gender = match a.gender.as_str() {
             MALE => Some(PalIcon::Male),
             FEMALE => Some(PalIcon::Female),
             _ => None,
         };
         let gender_label = gender_name(&a.gender);
+        let gender_hint = g
+            .and_then(|game| game.gender_percentages(&p.id))
+            .map_or_else(
+                || gender_label.to_owned(),
+                |(male, female)| format!("{gender_label}　オス {male}%　メス {female}%"),
+            );
         let sex = gender
             .and_then(|key| self.pal_glyph(key, 16.))
             .unwrap_or_else(|| txt(gender_label, 12., t.dim));
         // Beside the portrait, in about its height: rank and souls with the
         // sex; the level with the name and species; elements with NEXT.
         // Expedition and gene copy are the portrait's corner marks.
-        let top = top
-            .child(gap())
-            .child(sex.id("sheet-gender").hint(t, gender_label));
+        let top = top.child(gap()).child(
+            explain(
+                sex.id("sheet-gender"),
+                "sheet-gender",
+                InfoTip::new(t, gender_hint),
+                cx,
+            )
+            .w_auto()
+            .flex_none(),
+        );
         // The conditions, as the game's tags: a line of their own under
         // the portrait, wrapping, so long names never run past the pane.
         let tags = self.state_tags(&s.current().training);
-        let mut species = row()
-            .gap_1()
-            .min_w_0()
-            .child(mono(p.id.clone(), 10.5, t.dim).min_w_0().truncate());
+        let mut species = row().gap_1().min_w_0();
         // What the species is, as links: the guide, the pairs that breed
         // it, and a merchant's stock. Read about it, not change this pal.
         if let Some(game) = g {
             let id = p.id.clone();
-            species = species.child(
-                t.mini(
-                    "pal-dex",
-                    Icon::Paldex,
-                    "種族を図鑑で見る（作業適性・配合・ドロップ）",
-                    t.dim,
-                    cx,
-                    move |e, cx| e.open_dex_at(Some((pal_edit::dex::Cat::Pal, id.clone())), cx),
-                )
-                .size(px(20.)),
-            );
+            if self.has_dex_link(game, &id) {
+                species = species.child(
+                    t.mini(
+                        "pal-dex",
+                        Icon::Paldex,
+                        "種族を図鑑で見る（作業適性・配合・ドロップ）",
+                        t.dim,
+                        cx,
+                        move |e, cx| e.open_dex_at(Some((pal_edit::dex::Cat::Pal, id.clone())), cx),
+                    )
+                    .size(px(20.)),
+                );
+            }
             if game.has_parents(p) {
                 let id = p.id.clone();
                 species = species.child(
@@ -696,33 +790,46 @@ impl Editor {
                 );
             }
         }
-        // A nickname follows the species name on its line, as the game's
-        // status screen puts them together.
-        let mut title = row().gap_2().min_w_0().items_baseline().child(
-            bold(s.labels[s.selected].clone(), 19., t.fg)
+        // Long species names and nicknames can wrap independently.
+        let mut title = col().min_w_0().child(
+            verbatim(s.labels[s.selected].clone(), 19., t.fg)
+                .font_weight(FontWeight::SEMIBOLD)
                 .line_height(px(23.))
-                .min_w_0()
-                .truncate(),
+                .whitespace_normal()
+                .id("species-name")
+                .hint(t, format!("{}　{}", s.labels[s.selected], p.id)),
         );
-        if !a.nickname.is_empty() {
-            title = title.child(txt(a.nickname.clone(), 13., t.fg).min_w_0().truncate());
+        if !a.nickname.is_empty() && a.nickname != s.labels[s.selected] {
+            title = title.child(verbatim(a.nickname.clone(), 13., t.fg).whitespace_normal());
         }
         let mut names = col().flex_1().min_w_0().child(title);
         names = names.child(species);
         let name_row = row().gap_2().flex_none().child(level_box).child(names);
         // Experience to the next level, as the game's NEXT.
-        let exp = st.exp.unwrap_or(0);
+        let exp = preview
+            .and_then(|_| g?.learn.exp.get(&level).copied())
+            .or(st.exp)
+            .unwrap_or(0);
         let next = g
-            .and_then(|g| g.learn.exp.get(&(level + 1)).copied())
-            .filter(|_| level < 80);
-        let next_text =
-            next.map_or_else(|| "最大レベル".to_owned(), |n| (n - exp).max(0).to_string());
+            .and_then(|g| g.learn.exp.get(&level.checked_add(1)?).copied())
+            .filter(|_| level < cap);
+        let next_text = if level == cap && g.is_some() {
+            "最大レベル".to_owned()
+        } else {
+            next.map_or_else(
+                || "不明".to_owned(),
+                |n| n.saturating_sub(exp).max(0).to_string(),
+            )
+        };
         let next_row = row()
             .id("sheet-next")
             .gap_1()
             .flex_none()
-            .child(txt("NEXT", 10.5, t.dim))
+            .child(txt("次のLv.", 10.5, t.dim))
             .child(mono(next_text.clone(), 12., t.fg))
+            .when(preview.is_some(), |d| {
+                d.child(mono(format!(" · EXP {exp}"), 11., t.dim))
+            })
             .hint(t, format!("次のレベルまで {next_text}　累積経験値 {exp}"));
         // Elements, in the game's order and colours, then NEXT.
         let mut elements = row().gap_1().flex_wrap().min_w_0();
@@ -740,7 +847,7 @@ impl Editor {
                         .rounded(px(5.))
                         .bg(rgb(wash(t.surface, accent)))
                         .when_some(self.element_pic(e, ELEMENT_INLINE), |d, g| d.child(g))
-                        .child(bold(ELEMENT_NAMES[usize::from(e)], 12., t.fg)),
+                        .child(bold(element_label(e), 12., t.fg)),
                 );
             }
         }
@@ -788,9 +895,9 @@ impl Editor {
                             "level-slider",
                             format!("レベル　現在 {level}"),
                             i32::from(level),
-                            1..=80,
+                            1..=i32::from(cap),
                             t.fg,
-                            true,
+                            (1..=cap).contains(&level),
                             cx,
                             set,
                         )
@@ -799,16 +906,20 @@ impl Editor {
                     .child(self.step_pair(
                         "level",
                         level.into(),
-                        1..=80,
+                        1..=i32::from(cap),
                         "レベル",
                         cx,
                         |e, v| e.set_level(v as u8),
                     )),
             );
         }
-        // A partner above its trainer's level + 3 fights at that level
+        // A partner above the trainer's sync cap fights at the cap
         // (CalcCorrectedLevel 0x142F032D0); the game warns in red.
-        let sync = pal_edit::assets::baseline_int("OtomoLevelSyncAddMaxLevel") as u8;
+        let field = "OtomoLevelSyncAddMaxLevel";
+        let sync = self.game.as_ref().map_or_else(
+            || pal_edit::assets::baseline(field),
+            |g| g.settings.number(field),
+        ) as u8;
         if let Some(pl) = s
             .pal()
             .player
@@ -825,7 +936,11 @@ impl Editor {
                     .child(Icon::Warning.view(13., t.down))
                     .child(
                         txt(
-                            format!("連れ歩くと Lv.{cap} として戦います（プレイヤー Lv.{pl} + {sync}）"),
+                            if sync == 0 {
+                                format!("連れ歩くとプレイヤーと同じ Lv.{cap} として戦います")
+                            } else {
+                                format!("連れ歩くと Lv.{cap} として戦います（プレイヤー Lv.{pl} + {sync}）")
+                            },
                             12.,
                             t.down,
                         )
@@ -855,23 +970,46 @@ impl Editor {
             .into_iter()
             .enumerate()
         {
-            let next = (value + delta).clamp(*range.start(), *range.end());
+            let next = value.saturating_add(delta);
+            let valid = range.contains(&next) && range.contains(&value);
+            let name = format!("{name}を{word}　現在 {value}");
+            let button = if valid {
+                act((key, j), cx, move |e, _| set(e, next))
+                    .aria_label(tr(name))
+                    .hover(move |d| d.bg(rgb(t.soft)))
+            } else {
+                row()
+                    .id((key, j))
+                    .role(Role::Button)
+                    .cursor_not_allowed()
+                    .opacity(0.4)
+                    .hint(t, format!("{name}（範囲外）"))
+            };
             out = out.child(
-                act((key, j), cx, move |e, _| {
-                    if next != value {
-                        set(e, next)
-                    }
-                })
-                .aria_label(tr(format!("{name}を{word}　現在 {value}")))
-                .size(px(24.))
-                .border_1()
-                .border_color(rgb(t.line))
-                .hover(move |d| d.bg(rgb(t.soft)))
-                .when(next == value, |d| d.opacity(0.4))
-                .child(txt(label, 14., t.fg)),
+                button
+                    .size(px(24.))
+                    .justify_center()
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .child(txt(label, 14., t.fg)),
             );
         }
-        out.child(mono(value.to_string(), 12.5, t.fg).w(px(26.)).text_right())
+        if !range.contains(&value) {
+            let target = value.clamp(*range.start(), *range.end());
+            out = out.child(t.button(
+                (key, 2usize),
+                format!("{target} に戻す"),
+                t.gold,
+                cx,
+                move |e, _| set(e, target),
+            ));
+        }
+        out.child(
+            mono(value.to_string(), 12.5, t.fg)
+                .min_w(px(26.))
+                .flex_none()
+                .text_right(),
+        )
     }
 
     /// Set the level, its experience, and the moves learnt on the way up.
@@ -884,7 +1022,7 @@ impl Editor {
         };
         let mut st = s.current().clone();
         let from = st.level.unwrap_or(1);
-        let next = next.clamp(1, 80);
+        let next = next.clamp(1, g.pal_level_limit());
         if st.level == Some(next) {
             return;
         }
@@ -908,7 +1046,7 @@ impl Editor {
     }
 
     /// The partner skill's name and level; its effect on hover.
-    pub(super) fn partner_skill(&self, s: &Session) -> Option<Div> {
+    pub(super) fn partner_skill(&self, s: &Session, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.colors;
         let p = s.pal();
         let Some(dex) = self.dex.as_ref() else {
@@ -919,7 +1057,7 @@ impl Editor {
                 col()
                     .gap_1()
                     .flex_none()
-                    .child(heading(t, "パートナースキル"))
+                    .child(heading_line(t, "パートナースキル"))
                     .child(
                         row()
                             .h(px(30.))
@@ -932,27 +1070,27 @@ impl Editor {
         };
         let (cat, i) = dex.resolve(pal_edit::dex::Cat::Pal, &p.id)?;
         let entry = dex.entries.get(&cat)?.get(i)?;
-        let section = entry
-            .sections
-            .iter()
-            .find(|x| x.title == "パートナースキル")?;
-        let value = |label: &str| {
+        use pal_edit::dex::LineRole;
+        let section = entry.partner_section()?;
+        let value = |role| {
             section
                 .lines
                 .iter()
-                .find(|l| l.label == label)
+                .find(|l| l.role == role)
                 .map(|l| l.value.clone())
         };
-        let name = value("名称")?;
+        let name = value(LineRole::PartnerName)?;
         let level = s.current().training.rank.clamp(1, 5);
-        let mut tip = InfoTip::new(t, name.clone()).figure(format!("Lv.{level}"));
+        let mut tip = InfoTip::new(t, name.clone())
+            .pic(self.partner_badge(&p.id))
+            .figure(format!("Lv.{level}"));
         let at_level = entry
             .partner_ranks
             .get(usize::from(level) - 1)
             .filter(|s| !s.is_empty())
             .cloned();
         let lines: Vec<Vec<(String, Tone)>> = at_level
-            .or_else(|| value("効果"))
+            .or_else(|| value(LineRole::PartnerEffect))
             .map(|e| {
                 e.lines()
                     .map(|l| vec![(l.to_owned(), Tone::Plain)])
@@ -976,7 +1114,9 @@ impl Editor {
                         });
                     }
                 }
-                Some(pal_edit::dex::Visual::Set(items)) if l.label == "必要なもの" => {
+                Some(pal_edit::dex::Visual::Set(items))
+                    if l.role == LineRole::PartnerRequirement =>
+                {
                     for i in items {
                         tip = tip.fact(Fact {
                             mark: self
@@ -1014,8 +1154,8 @@ impl Editor {
             col()
                 .gap_1()
                 .flex_none()
-                .child(heading(t, "パートナースキル"))
-                .child(
+                .child(heading_line(t, "パートナースキル"))
+                .child(explain(
                     row()
                         .id("partner-skill")
                         .gap_2()
@@ -1043,15 +1183,23 @@ impl Editor {
                             )
                         })
                         .child(txt(format!("Lv.{level}"), 12.5, t.fg))
-                        .info_hint(tip),
-                ),
+                        .w_full(),
+                    "partner-skill",
+                    tip,
+                    cx,
+                )),
         )
     }
 
     /// One line for the party pane: how many effects the party gives the
     /// player and itself, each listed on hover with the Pal it comes from
     /// and when it applies, then the partner skills and what raises them.
-    pub(super) fn party_effects(&self, s: &Session, party: &[usize]) -> Option<Stateful<Div>> {
+    pub(super) fn party_effects(
+        &self,
+        s: &Session,
+        party: &[usize],
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let t = self.colors;
         let dex = self.dex.as_ref()?;
         let kind = |id: &str| dex.kinds.get(&id.to_ascii_lowercase());
@@ -1075,12 +1223,10 @@ impl Editor {
                 .and_then(|(cat, at)| dex.entries.get(&cat)?.get(at));
             let partner = entry.and_then(|entry| {
                 let name = entry
-                    .sections
-                    .iter()
-                    .find(|x| x.title == "パートナースキル")?
+                    .partner_section()?
                     .lines
                     .iter()
-                    .find(|l| l.label == "名称")?
+                    .find(|l| l.role == pal_edit::dex::LineRole::PartnerName)?
                     .value
                     .clone();
                 let rank = st.training.rank.clamp(1, 5);
@@ -1141,36 +1287,56 @@ impl Editor {
             groups,
             born: std::time::Instant::now(),
         };
-        Some(
-            row()
-                .id("party-effects")
-                .gap_2()
-                .h(px(30.))
-                .px_2()
+        let mark = keys_ui::focus_mark();
+        let row = keys_ui::focusable(
+            row().id("party-effects"),
+            std::panic::Location::caller(),
+            &"party-effects",
+            cx,
+        );
+        let card = keys_ui::keyboard_focus_since(mark).map(|born| {
+            let mut copy = tip.clone();
+            copy.born = born;
+            cx.new(|_| copy).into()
+        });
+        Some(focus_card(
+            row.w_full()
+                .role(Role::Group)
+                .gap_1()
+                .min_h(px(30.))
+                .flex_none()
+                .py_1()
+                .px_1p5()
                 .rounded(px(5.))
                 .border_1()
                 .border_color(rgb(t.border))
                 .hover(move |d| d.bg(rgb(t.hover)).border_color(rgb(t.border_hover)))
-                .child(Icon::InfoCircle.view(14., t.dim))
                 .child(
                     txt("手持ちの効果", 12.5, t.fg)
                         .flex_1()
                         .min_w_0()
-                        .truncate(),
+                        .whitespace_normal(),
                 )
-                .child(mono(format!("{count} 件"), 12., t.dim))
+                // A translated result-count phrase can take up the whole button.
+                .child(mono(count.to_string(), 12., t.dim).flex_none())
                 .aria_label(tr(tip.speech()))
-                .tooltip(move |_, cx| {
+                .hoverable_tooltip(move |_, cx| {
                     let mut tip = tip.clone();
                     tip.born = std::time::Instant::now();
                     cx.new(|_| tip).into()
                 })
                 .tooltip_show_delay(std::time::Duration::from_millis(310)),
-        )
+            card,
+        ))
     }
 
     /// Trust, HP, fullness and sanity, as the game's bars.
-    pub(super) fn vitals(&self, s: &Session, sheet: Option<&[StatSheet; 4]>) -> Div {
+    pub(super) fn vitals(
+        &self,
+        s: &Session,
+        sheet: Option<&[StatSheet; 4]>,
+        window: &Window,
+    ) -> Div {
         let t = self.colors;
         let p = s.pal();
         let st = s.current();
@@ -1181,6 +1347,23 @@ impl Editor {
             return col();
         };
         let (rank, k) = g.trust_progress(st.training.friendship);
+        // Keep a single alignment across meters. Some translations need
+        // more than the compact label width, e.g. "Grado de confianza".
+        let label_width = ["信頼度", "HP", "満腹度", "SAN"]
+            .into_iter()
+            .map(|key| {
+                let label = tr(key);
+                let mut run = window.text_style().to_run(label.len());
+                run.font = sans();
+                let runs = crate::typography::runs(&label, run);
+                let width = window
+                    .text_system()
+                    .layout_line(label, font_px(12.), &runs, None)
+                    .width;
+                px(23.) + width.ceil()
+            })
+            .fold(px(64.), Pixels::max)
+            .min(px(153.));
         let line = |id: &'static str,
                     icon: Option<AnyElement>,
                     label: &str,
@@ -1194,7 +1377,7 @@ impl Editor {
                 .h(px(20.))
                 .child(
                     row()
-                        .w(px(84.))
+                        .w(label_width)
                         .gap_1()
                         .flex_none()
                         .overflow_hidden()
@@ -1202,8 +1385,18 @@ impl Editor {
                         .child(txt(label.to_owned(), 12., t.fg).min_w_0().truncate()),
                 )
                 .child(bar(t, k, color))
-                .child(mono(value, 12., t.fg).w(px(92.)).text_right())
+                // Keep five-digit HP pairs, including the estimate sign,
+                // clear of the meter. Longer values borrow space from the bar.
+                .child(
+                    mono(value, 12., t.fg)
+                        .flex_none()
+                        .min_w(px(112.))
+                        .text_right(),
+                )
                 .role(Role::Meter)
+                .aria_numeric_value(f64::from(k.clamp(0., 1.)))
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(1.)
                 .aria_label(tr(speech))
         };
         rows.push(line(
@@ -1236,8 +1429,16 @@ impl Editor {
                 "HP",
                 now as f32 / max.max(1) as f32,
                 pick(0x2e9e57, 0x4fd27e),
-                format!("{now} / {max}"),
-                format!("HP {now} / {max}（保存時点）"),
+                if now > max {
+                    format!("{now} / ≈{max}")
+                } else {
+                    format!("{now} / {max}")
+                },
+                if now > max {
+                    format!("保存時の HP {now} が推定最大 HP {max} を超えています")
+                } else {
+                    format!("HP {now} / {max}（保存時点）")
+                },
             ));
         }
         let (food_max, _) = g.food(p);
@@ -1255,6 +1456,24 @@ impl Editor {
                 format!("{now} / {max}"),
                 format!("満腹度 {now} / {max}（保存時点）"),
             ));
+        }
+        if p.vitals.stomach.is_none() || food_max.is_none() {
+            let text = match p.vitals.stomach {
+                Some(v) => format!("{v} / —"),
+                None => "記録なし".to_owned(),
+            };
+            rows.push(
+                row()
+                    .id("vital-food")
+                    .role(Role::Group)
+                    .aria_label(tr(format!("満腹度　{text}")))
+                    .gap_2()
+                    .h(px(20.))
+                    .child(Icon::StatFood.view(16., t.dim))
+                    .child(txt("満腹度", 12., t.fg))
+                    .child(gap())
+                    .child(txt(text, 12., t.dim)),
+            );
         }
         if let Some(san) = p.vitals.sanity {
             rows.push(line(
@@ -1285,7 +1504,10 @@ impl Editor {
     ) -> Div {
         let t = self.colors;
         let st = s.current();
-        let mut out = col().gap_1().flex_none().child(heading(t, "ステータス"));
+        let mut out = col()
+            .gap_1()
+            .flex_none()
+            .child(heading_line(t, "ステータス"));
         let Some(sheet) = sheet else {
             return out.child(note("本体のデータからステータスを計算できません", t.dim));
         };
@@ -1324,36 +1546,44 @@ impl Editor {
                 );
             }
             tip = tip.note("食事の効果は一時的でセーブにないため含みません。");
-            let r = row()
-                .id(("stat", i))
-                .gap_2()
-                .h(px(26.))
-                .px_2()
-                .rounded(px(5.))
-                .bg(rgb(wash(t.surface, t.fg)))
-                .child(
-                    [
-                        Icon::StatHp,
-                        Icon::StatAttack,
-                        Icon::StatDefense,
-                        Icon::StatWork,
-                    ][i]
-                        .view(16., t.dim),
-                )
-                .child(txt(x.name, 13., t.fg).flex_1())
-                .child(bold(x.total.to_string(), 15., t.fg))
-                .child(
-                    div()
-                        .w(px(12.))
-                        .when(up, |d| d.child(Icon::ArrowUp.view(12., t.up)))
-                        .when(x.total < x.base, |d| {
-                            d.child(Icon::ArrowDown.view(12., t.down))
-                        }),
-                )
-                .info_hint(tip);
+            let r = explain(
+                row()
+                    .id(("stat", i))
+                    .gap_2()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(px(5.))
+                    .bg(rgb(wash(t.surface, t.fg)))
+                    .child(
+                        [
+                            Icon::StatHp,
+                            Icon::StatAttack,
+                            Icon::StatDefense,
+                            Icon::StatWork,
+                        ][i]
+                            .view(16., t.dim),
+                    )
+                    .child(txt(x.name, 13., t.fg).flex_1())
+                    .child(bold(x.total.to_string(), 15., t.fg))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .when(up, |d| d.child(Icon::ArrowUp.view(12., t.up)))
+                            .when(x.total < x.base, |d| {
+                                d.child(Icon::ArrowDown.view(12., t.down))
+                            }),
+                    )
+                    .w_full(),
+                ("stat", i),
+                tip,
+                cx,
+            );
             let mut block = col().gap(px(2.)).flex_none().child(r);
             if i < 3 {
-                let iv = st.iv[i];
+                let iv = self
+                    .slider_preview(("talent-slider", i))
+                    .map(|v| v as u8)
+                    .or(st.iv[i]);
                 let talent = ["HP", "攻撃", "防御"][i];
                 if editable {
                     let set: SliderSet = match i {
@@ -1370,7 +1600,7 @@ impl Editor {
                         row()
                             .gap_2()
                             .pl_2()
-                            .child(txt("個体値", 11.5, t.dim).w(px(40.)))
+                            .child(txt("個体値", 11.5, t.dim).min_w(px(40.)).flex_none())
                             .child(
                                 self.slider(
                                     ("talent-slider", i),
@@ -1382,7 +1612,7 @@ impl Editor {
                                     i32::from(iv.unwrap_or(0)),
                                     0..=100,
                                     t.dim,
-                                    true,
+                                    iv.unwrap_or(0) <= 100,
                                     cx,
                                     set,
                                 )
@@ -1396,17 +1626,22 @@ impl Editor {
                                 cx,
                                 step,
                             ))
-                            .child(grade_cell(t, iv)),
+                            .child(self.lit_value(grade_cell(t, iv), Cue::Talent(i))),
                     );
                 } else {
                     block = block.child(
                         row()
                             .pl_2()
                             .gap_2()
-                            .child(txt("個体値", 11.5, t.dim).w(px(40.)))
+                            .child(txt("個体値", 11.5, t.dim).min_w(px(40.)).flex_none())
                             .child(bar(t, f32::from(iv.unwrap_or(0)) / 100., t.dim))
-                            .child(mono(value(iv), 11.5, t.dim).w(px(26.)).text_right())
-                            .child(grade_cell(t, iv)),
+                            .child(
+                                mono(value(iv), 11.5, t.dim)
+                                    .min_w(px(26.))
+                                    .flex_none()
+                                    .text_right(),
+                            )
+                            .child(self.lit_value(grade_cell(t, iv), Cue::Talent(i))),
                     );
                 }
             }
@@ -1430,8 +1665,8 @@ impl Editor {
         let ranks = &g.settings.work;
         let mut grid = div().flex().flex_wrap().gap_y(px(2.)).w_full();
         for (i, label) in WORK_LABELS.iter().enumerate() {
-            let own = (i32::from(floor[i]) + a.work[i]).clamp(0, top);
-            let level = (own + added[i]).clamp(0, top);
+            let own = i32::from(floor[i]).saturating_add(a.work[i]).clamp(0, top);
+            let level = own.saturating_add(added[i]).clamp(0, top);
             let up = level - own;
             let on = level > 0;
             // The game marks a rank its passives raise with a blue arrow
@@ -1450,51 +1685,61 @@ impl Editor {
                     d.child(div().w(px(24.)).h(px(2.)).bg(rgb(RANK_UP_LINE)))
                 });
             grid = grid.child(
-                row()
-                    .id(("work-cell", i))
-                    .w(relative(0.5))
-                    .h(px(24.))
-                    .gap_1()
-                    .px_1()
-                    .when(!on, |d| d.opacity(0.4))
-                    .when_some(self.pal_glyph(PalIcon::Work(i), 16.), |d, g| d.child(g))
-                    .child(txt(*label, 12., t.fg).flex_1().min_w_0().truncate())
-                    .when(on, |d| d.child(lv))
-                    .info_hint(work_tip(t, label, i, level, up, rate, ranks)),
+                explain(
+                    row()
+                        .id(("work-cell", i))
+                        .w_full()
+                        .h(px(24.))
+                        .gap_1()
+                        .px_1()
+                        .when(!on, |d| d.opacity(0.4))
+                        .when_some(self.pal_glyph(PalIcon::Work(i), 16.), |d, g| d.child(g))
+                        .child(txt(*label, 12., t.fg).flex_1().min_w_0().truncate())
+                        .when(on, |d| d.child(lv)),
+                    ("work-cell", i),
+                    work_tip(t, label, i, level, up, rate, ranks),
+                    cx,
+                )
+                .w(relative(0.5)),
             );
         }
         Some(
             col()
                 .gap_1()
                 .flex_none()
-                .child(heading(t, "作業適性").when(!g.learn.is_human(&p.id), |d| {
-                    d.child(
-                        t.labeled(
-                            "work-levels",
-                            Icon::Tools,
-                            ("編集", "作業適性を編集"),
-                            t.fg,
-                            cx,
-                            |e, _| {
-                                e.filter.clear();
-                                e.panel = Panel::Training(Page::Work);
-                            },
+                .child(
+                    heading_line(t, "作業適性").when(!g.learn.is_human(&p.id), |d| {
+                        d.child(
+                            t.labeled(
+                                "work-levels",
+                                Icon::StatWork,
+                                ("編集", "作業適性を編集"),
+                                t.fg,
+                                cx,
+                                |e, _| {
+                                    e.filter.clear();
+                                    e.panel = Panel::Training(Page::Work);
+                                },
+                            )
+                            .h(px(26.)),
                         )
-                        .h(px(26.)),
-                    )
-                }))
+                    }),
+                )
                 .child(grid),
         )
     }
 
-    /// The food icons the status screen fills, out of ten.
-    pub(super) fn food_row(&self, s: &Session) -> Option<Div> {
+    pub(crate) fn food_pips(&self, amount: u32) -> Div {
         let t = self.colors;
-        let (_, amount) = self.game.as_ref()?.food(s.pal());
-        let amount = amount?.min(10);
-        let light = t.surface > 0x808080;
         let on = self.game_ui("Main_Menu/T_Icon_foodamount_on");
         let off = self.game_ui("Main_Menu/T_Icon_foodamount_off");
+        if on.is_none() || off.is_none() {
+            return row()
+                .gap_1()
+                .when_some(self.unknown_pic(15.), |d, pic| d.child(pic))
+                .child(txt(format!("{amount} / 10"), 12., t.dim))
+                .child(txt("画像なし", 12., t.dim));
+        }
         let mut pips = row().gap(px(1.)).flex_none();
         for n in 0..10 {
             let art = if n < amount { on.clone() } else { off.clone() };
@@ -1506,18 +1751,18 @@ impl Editor {
                         .object_fit(ObjectFit::Contain)
                         .when(n >= amount, |i| i.opacity(0.45)),
                 ),
-                None => div()
-                    .w(px(9.))
-                    .h(px(13.))
-                    .mx(px(1.))
-                    .rounded(px(4.))
-                    .bg(rgb(if n < amount {
-                        if light { 0xc8641a } else { 0xf29a4a }
-                    } else {
-                        t.line
-                    })),
+                None => div(),
             });
         }
+        pips
+    }
+
+    /// The food icons the status screen fills, out of ten.
+    pub(super) fn food_row(&self, s: &Session) -> Option<Div> {
+        let t = self.colors;
+        let (_, amount) = self.game.as_ref()?.food(s.pal());
+        let amount = amount?.min(10);
+        let pips = self.food_pips(amount);
         Some(
             div().flex_none().child(
                 row()
@@ -1528,9 +1773,41 @@ impl Editor {
                     .child(txt("食事量", 12., t.fg).flex_1())
                     .child(pips)
                     .role(Role::Meter)
+                    .aria_numeric_value(f64::from(amount))
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(10.)
                     .aria_label(tr(format!("食事量 {amount} / 10"))),
             ),
         )
+    }
+}
+
+/// The game's status screen colours a condition by its urgency
+/// (UPalUIUtility::GetPalConditionUrgency, WBP_MainMenu_Pal_State's
+/// Anm_State_0..2, linear colour turned to sRGB): red for a severe injury,
+/// dying and starvation, purple for an illness, orange for the rest.
+const URGENT_RED: u32 = 0xc70000;
+const URGENT_PURPLE: u32 = 0x8a48e5;
+const URGENT_ORANGE: u32 = 0xe57200;
+/// One pulse of the glow on the conditions the game blinks (dying and
+/// starvation, its ShouldBlink); the game's flare speed is a material's,
+/// so this is close, not read.
+const BLINK_MS: u64 = 1200;
+
+/// A colour a third of the way to white.
+fn lift(c: u32) -> u32 {
+    let ch = |s: u32| {
+        let v = (c >> s) & 0xff;
+        (v + (255 - v) / 3) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+fn condition_edge(key: &str) -> u32 {
+    match key {
+        "Severe" | "Dying" | "Starvation" => URGENT_RED,
+        "Unhappy" | "MinorInjury" | "Hunger" => URGENT_ORANGE,
+        _ => URGENT_PURPLE,
     }
 }
 
@@ -1672,11 +1949,22 @@ impl Editor {
                     .ui_text(&format!("COMMON_CONDITION_DESC_{key}"))
                     .unwrap_or("")
                     .replace(['\r', '\n'], "");
-                let (ink, mark, fill, edge) = if grave {
-                    (t.gold, t.gold, t.warn_bg, t.warn_border)
+                let (ink, mark, fill) = if grave {
+                    (t.gold, t.gold, t.warn_bg)
                 } else {
-                    (t.fg, t.dim, t.surface, t.line)
+                    (t.fg, t.dim, t.surface)
                 };
+                // The edge in the game's colour for the condition's
+                // urgency; the conditions the game blinks also glow and
+                // pulse, held at a steady glow while effects are still.
+                let edge = condition_edge(key);
+                let glow = grave.then(|| match self.effect_ms() {
+                    Some(ms) => {
+                        let p = (ms % BLINK_MS) as f32 / BLINK_MS as f32;
+                        0.2 + 0.8 * (0.5 - 0.5 * (p * std::f32::consts::TAU).cos())
+                    }
+                    None => 0.7,
+                });
                 row()
                     .id(("sheet-state", n))
                     .flex_none()
@@ -1686,6 +1974,17 @@ impl Editor {
                     .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(edge))
+                    .when_some(glow, |d, a| {
+                        // The game's flare is light laid over the edge's
+                        // colour: the glow is that colour, lifted.
+                        d.shadow(vec![gpui::BoxShadow {
+                            color: with_alpha(lift(edge), a).into(),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(8.),
+                            spread_radius: px(1.5),
+                            inset: false,
+                        }])
+                    })
                     .bg(rgb(fill))
                     .child(icon.view(12., mark))
                     .child(txt(name.clone(), 12., ink))

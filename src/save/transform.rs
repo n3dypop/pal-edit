@@ -74,8 +74,7 @@ pub(super) fn cache_refresh(
                 let fields = cache.fields(d)?;
                 let old_id = fields.get("CharacterID", "NameProperty")?.text(d)?;
                 ensure!(
-                    uid[..12] == [0; 12]
-                        && uid[12..] == 1u32.to_le_bytes()
+                    world.is_host(player)
                         && pal.player == Some(player)
                         && matches!(pal.location, Location::Party | Location::Box)
                         && fields.guid(d, "OwnerPlayerUId")? == uid
@@ -483,7 +482,7 @@ impl World {
                 self.index
                     .account
                     .as_ref()
-                    .context("グローバル保管がありません")?
+                    .context("グローバルパルボックスがありません")?
                     .read()?
             };
             let d = codec::decode(&packed)?;
@@ -570,7 +569,7 @@ impl World {
                     .iter()
                     .enumerate()
                     .all(|(i, p)| &result.pals[i] == if i == index { &expected } else { p }),
-            "再読込後の個体・保管枠・所属が一致しません"
+            "再読み込み後の個体・保管枠・所属が一致しません"
         );
         Ok((result, index))
     }

@@ -48,23 +48,24 @@ fn validate_list(old: &[String], new: &[String], limit: usize, active: bool) -> 
 }
 
 fn validate(old: &Stats, new: &Stats) -> Result<()> {
+    use crate::gate::limits;
     for (before, after) in old.iv.iter().zip(new.iv) {
         ensure!(
-            *before == after || after.is_some_and(|v| v <= 100),
+            *before == after || after.is_some_and(|v| v <= limits::IV),
             "個体値は 0〜100 の範囲で指定してください"
         );
     }
     ensure!(
-        new.level == old.level || matches!(new.level, Some(1..=80)),
+        new.level == old.level || matches!(new.level, Some(1..=limits::LEVEL)),
         "レベルは 1〜80 の範囲で指定してください"
     );
     ensure!(
         new.exp == old.exp || matches!(new.exp, Some(0..)),
         "経験値が不正です"
     );
-    validate_list(&old.passives, &new.passives, 4, false)?;
-    validate_list(&old.learned, &new.learned, 4096, true)?;
-    validate_list(&old.equipped, &new.equipped, 3, true)?;
+    validate_list(&old.passives, &new.passives, limits::PASSIVES, false)?;
+    validate_list(&old.learned, &new.learned, limits::LEARNED, true)?;
+    validate_list(&old.equipped, &new.equipped, limits::EQUIPPED, true)?;
     for id in &new.equipped {
         ensure!(
             contains(&new.learned, id)

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Learn, bytes, dword, enumeration,
+    Learn, bytes, dword,
     tables::{Table, fname, present},
     word,
 };
@@ -83,7 +83,7 @@ impl Learn {
 
 pub(super) fn load(assets: &Assets, rules: &Learn) -> Result<BTreeMap<String, Human>> {
     let roles = use_action_roles(assets)?;
-    let tribes = enumeration(assets.path(), "EPalTribeID::")?;
+    let tribes = assets.enumeration("EPalTribeID::")?;
     let table = Table::open(assets, "DT_PalHumanParameter")?;
     let mut result = BTreeMap::new();
     table.masked_rows(91, |key, row| {
@@ -135,7 +135,7 @@ pub(super) fn load(assets: &Assets, rules: &Learn) -> Result<BTreeMap<String, Hu
 /// the companion map can supply the generic action. The melee category
 /// uses punch or its explicit character-specific combo instead.
 fn use_action_roles(assets: &Assets) -> Result<BTreeSet<u8>> {
-    let roles = enumeration(assets.path(), "EPalWeaponType::")?;
+    let roles = assets.enumeration("EPalWeaponType::")?;
     let (names, data) = assets.table("BP_NPCWeaponGenerator")?;
     let marker = b"BPTYPE_Normal\0\0\x07\0\x01";
     let start = data

@@ -11,9 +11,81 @@ mod item_set_ui;
 mod player_ui;
 pub(crate) use atlas_ui::Artwork;
 use atlas_ui::Viewer;
+pub(super) use player_ui::short_count;
 const CHUNK: usize = 50;
 
+/// Preserve navigation across an apply or overwrite, never the old field
+/// indices or the editable values. Both can change on a world rebuild.
+pub(crate) struct PlayerView {
+    art: Arc<Artwork>,
+    section: String,
+    key: Option<String>,
+    query: String,
+    page: usize,
+    folded: std::collections::BTreeSet<&'static str>,
+    key_filter: u8,
+    buff_group: usize,
+}
+
+impl PlayerView {
+    pub(crate) fn reload(
+        self,
+        next: &Session,
+        game: &Game,
+        player: usize,
+        mode: Mode,
+    ) -> Result<(Box<Console>, String)> {
+        let fields = next.world.settings(player, game, mode)?;
+        Ok(self.rebuild(next.world.clone(), game, player, fields))
+    }
+
+    fn rebuild(
+        self,
+        source: Arc<World>,
+        g: &Game,
+        player: usize,
+        fields: Vec<Setting>,
+    ) -> (Box<Console>, String) {
+        let mut c = Console::new(source, fields, self.art, g, player);
+        let target = self
+            .key
+            .and_then(|key| c.fields.iter().position(|f| f.key == key));
+        let section = c
+            .tabs
+            .iter()
+            .position(|(name, _)| *name == self.section && name != "変更予定");
+        let tab = section
+            .or_else(|| target.and_then(|i| c.tabs.iter().position(|(_, rows)| rows.contains(&i))));
+        c.folded = self.folded;
+        c.key_filter = self.key_filter;
+        c.buff_group = self.buff_group;
+        let mut query = String::new();
+        if let Some(t) = tab {
+            c.select_tab(t);
+            if section.is_some() {
+                c.page = self.page;
+                query = self.query;
+            }
+            if let Some(i) = target.filter(|i| c.tabs[t].1.contains(i)) {
+                c.active = Some(i);
+                if c.list_on()
+                    && let Some(row) = c
+                        .matching_rows(&query.to_lowercase())
+                        .iter()
+                        .position(|&j| i == j)
+                {
+                    c.page = row / CHUNK;
+                }
+            }
+            c.sync_list(&query);
+        }
+        (Box::new(c), query)
+    }
+}
+
 pub(crate) struct Console {
+    limits: pal_edit::save::ItemLimits,
+    slot_defaults: Values,
     item_preview: Option<item_set_ui::Preview>,
     view: Viewer,
     source: Arc<World>,
@@ -23,6 +95,9 @@ pub(crate) struct Console {
     active: Option<usize>,
     page: usize,
     picking: bool,
+    input_field: Option<usize>,
+    return_to_input: std::cell::Cell<Option<usize>>,
+    rail_counts: Vec<usize>,
     saved_query: String,
     saved_page: usize,
     pub(crate) changes: Values,
@@ -31,10 +106,14 @@ pub(crate) struct Console {
     /// slots by item ID.
     player_keys: HashMap<String, usize>,
     items: HashMap<String, Arc<RenderImage>>,
+    wanted_items: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    requested_items: std::collections::BTreeSet<String>,
     /// The tile waiting for the other of a keyboard or click 入れ替え.
     swap_from: Option<player_ui::At>,
     /// Which key items show: all, carried or not carried.
     key_filter: u8,
+    key_catalog: std::cell::OnceCell<Vec<(String, String)>>,
+    acceptance: std::cell::RefCell<Option<Arc<player_ui::Accept>>>,
     /// The rows of バフ: each character's food and time fields.
     buffs: Vec<buff_ui::Row>,
     /// The group of バフ shown: all, party, camps or the rest.
@@ -52,8 +131,8 @@ pub(crate) struct Console {
 }
 
 /// What a list's rows are matched by: the tab, the words, the groupings,
-/// the rows shown, and the pending values when only changed rows show.
-type MatchKey = (usize, String, Vec<Option<String>>, usize, Option<Values>);
+/// and the row filter. Any change to pending values invalidates this cache.
+type MatchKey = (usize, String, Vec<Option<String>>, usize);
 
 /// One way to group a tab's rows, read from their names: a camp or box,
 /// a building, a kind of record.
@@ -63,7 +142,7 @@ pub(crate) struct Facet {
     values: Vec<(String, usize)>,
 }
 
-type Grouping = fn(&str) -> Option<&str>;
+type Grouping = fn(&Setting) -> Option<&str>;
 
 /// The place a row belongs to: `拠点 3`, `パルボックス`.
 fn facet_place(name: &str) -> Option<&str> {
@@ -75,40 +154,92 @@ fn facet_place(name: &str) -> Option<&str> {
 fn facet_thing(name: &str) -> Option<&str> {
     let rest = name.split_once(' ').map_or(name, |(_, b)| b);
     let rest = rest.split(['　', '#']).next()?.trim();
-    let rest = rest.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
+    let rest = rest
+        .trim_start_matches('の')
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
     (!rest.is_empty() && !rest.chars().all(|c| c.is_ascii_digit())).then_some(rest)
 }
-/// The field a row edits: the last part of its name (`正気度`, `採集`).
+/// The field a row edits: the last part of its name (`SAN`, `採集`).
 fn facet_field(name: &str) -> Option<&str> {
     name.rsplit_once('　')
         .map(|(_, b)| b.trim())
         .or_else(|| name.rsplit_once(' ').map(|(_, b)| b.trim()))
+        .map(|v| {
+            let v = v.trim_start_matches('#');
+            let tail = v
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start();
+            if tail.starts_with("再出現") {
+                tail
+            } else {
+                v.trim_start_matches('の')
+            }
+        })
         .filter(|b| !b.is_empty() && !b.chars().all(|c| c.is_ascii_digit()))
 }
 /// The kind of a record: `捕獲数` of `捕獲数・シラヌイ`.
 fn facet_kind(name: &str) -> Option<&str> {
     name.split_once('・')
         .map(|(a, _)| a.trim())
+        .map(|v| {
+            if v.strip_prefix("ピン ")
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+            {
+                "ピン"
+            } else {
+                v
+            }
+        })
         .filter(|a| !a.is_empty())
 }
 
-fn facets_of(fields: &[Setting], rows: &[usize]) -> Vec<Facet> {
+fn facets_of(fields: &[Setting], rows: &[usize], cross_tab: bool) -> Vec<Facet> {
     const WAYS: [(&str, Grouping); 4] = [
-        ("場所", facet_place),
-        ("種類", facet_kind),
-        ("対象", facet_thing),
-        ("項目", facet_field),
+        ("場所", |f| facet_place(&f.name)),
+        ("種類", |f| facet_kind(&f.name)),
+        ("対象", |f| {
+            if f.section == "パルを見せる依頼" {
+                let region = f
+                    .key
+                    .rsplit('/')
+                    .next()?
+                    .strip_prefix("Area_")?
+                    .split_once('_')?
+                    .0;
+                return region.strip_suffix('1');
+            }
+            f.category.as_deref().or_else(|| facet_thing(&f.name))
+        }),
+        ("項目", |f| {
+            if f.section == "拠点倉庫" || f.section == "ギルド倉庫" {
+                return match f.key.rsplit('/').next()? {
+                    "item" | "view" => Some("品物"),
+                    "wear" => Some("耐久"),
+                    "count" => Some("数量"),
+                    _ => None,
+                };
+            }
+            facet_field(&f.name)
+        }),
     ];
     let mut out: Vec<Facet> = vec![];
     if rows.len() < 12 {
         return out;
     }
-    for (title, of) in WAYS {
+    let cross: [(&str, Grouping); 1] = [("分類", |f| Some(&f.section))];
+    let ways = if cross_tab { &cross[..] } else { &WAYS[..] };
+    for &(mut title, of) in ways {
+        if title == "対象" && fields[rows[0]].section == "拠点倉庫" {
+            title = "収納先";
+        }
+        if title == "対象" && fields[rows[0]].section == "建築物" {
+            title = "建築の種類";
+        }
         let mut values: Vec<(String, usize)> = vec![];
         let mut at: HashMap<&str, usize> = HashMap::new();
         let mut covered = 0;
         for &i in rows {
-            let Some(v) = of(&fields[i].name) else {
+            let Some(v) = of(&fields[i]) else {
                 continue;
             };
             covered += 1;
@@ -120,26 +251,25 @@ fn facets_of(fields: &[Setting], rows: &[usize]) -> Vec<Facet> {
                 }
             }
         }
-        // A grouping: most rows have it, a handful of values, each shared.
-        if covered * 2 < rows.len()
-            || !(2..=60).contains(&values.len())
-            || values.len() * 3 > covered
+        if matches!(
+            fields[rows[0]].section.as_str(),
+            "ダンジョン"
+                | "マップ"
+                | "手持ちプリセット"
+                | "野外イベント"
+                | "フィールド"
+                | "拠点・ギルド"
+        ) && !cross_tab
+        {
+            values.retain(|(_, count)| *count > 1);
+        }
+        // Distinct categories may have the same row counts.
+        if values.len() < 2
+            || (title != "分類" && (covered * 2 < rows.len() || values.len() * 3 > covered))
         {
             continue;
         }
-        // Two ways that split rows the same way are one.
-        let sizes = |f: &[(String, usize)]| {
-            let mut s: Vec<usize> = f.iter().map(|v| v.1).collect();
-            s.sort_unstable();
-            s
-        };
-        if out.iter().any(|f| sizes(&f.values) == sizes(&values)) {
-            continue;
-        }
         out.push(Facet { title, of, values });
-        if out.len() == 2 {
-            break;
-        }
     }
     out
 }
@@ -218,6 +348,62 @@ fn group_of(name: &str) -> &'static str {
         .map_or("その他", |(g, _)| g)
 }
 
+fn slot_default<'a>(field: &'a Setting, defaults: &'a Values) -> &'a String {
+    defaults.get(&field.key).unwrap_or(&field.value)
+}
+
+// Inventory::edit uses one unit and full durability on replacement.
+// Keep those defaults separate from explicit edits, including an explicit
+// request for the same quantity or wear as the previous item.
+fn stage_setting(
+    field: &Setting,
+    value: String,
+    changes: &mut Values,
+    defaults: &mut Values,
+    limits: &pal_edit::save::ItemLimits,
+    fields: &[Setting],
+) -> Result<()> {
+    let reset = *slot_default(field, defaults) == value;
+    if !reset {
+        field.check_with_limit(&value, field.pending_limit(changes, limits, fields))?;
+    }
+    if field.key.starts_with("inventory/")
+        && let Some(base) = field.key.strip_suffix("/item")
+    {
+        let count = format!("{base}/count");
+        let wear = format!("{base}/wear");
+        if value == "-" && !reset {
+            for key in [count, wear] {
+                changes.remove(&key);
+                defaults.insert(key, "0".into());
+            }
+        } else if reset {
+            for key in [count, wear] {
+                defaults.remove(&key);
+                if value == "-"
+                    || changes
+                        .get(&key)
+                        .is_some_and(|v| fields.iter().any(|f| f.key == key && &f.value == v))
+                {
+                    changes.remove(&key);
+                }
+            }
+        } else {
+            let Some(&(_, durability)) = limits.get(&value.to_ascii_lowercase()) else {
+                anyhow::bail!("品物の上限を確認できません");
+            };
+            defaults.insert(count, "1".into());
+            defaults.insert(wear, durability.to_string());
+        }
+    }
+    if reset {
+        changes.remove(&field.key);
+    } else {
+        changes.insert(field.key.clone(), value);
+    }
+    Ok(())
+}
+
 impl Console {
     /// The open tab, for the screen's entrance.
     pub(crate) fn tab_index(&self) -> usize {
@@ -249,7 +435,49 @@ fn event_action(field: &Setting) -> Option<&'static str> {
     }
 }
 
+fn inactive_tool(id: impl Into<ElementId>, icon: Icon, label: String, t: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Image)
+        .size(px(32.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon.view(Icon::TOOL, t.disabled))
+        .aria_label(tr(label.clone()))
+        .hint(t, label)
+}
+// Preserve the target and the consequences when focus moves from the
+// current field to an individual candidate. Clearing or keeping an item
+// does not create a new stack.
+fn choice_note(field: &Setting, candidate: Option<&str>) -> Option<SharedString> {
+    let note = if field.key.starts_with("inventory/") && field.key.ends_with("/item") {
+        if candidate.is_some_and(|v| v == "-" || v == field.value) {
+            return None;
+        }
+        field.detail.rsplit('　').next()?
+    } else if field.key.starts_with("structures/dismantle/") && candidate != Some("keep") {
+        description(field)
+    } else {
+        return None;
+    };
+    if note.is_empty() {
+        return None;
+    }
+    Some(if candidate.is_some() {
+        format!("{}　{}", tr(field.name.clone()), tr(note.to_owned())).into()
+    } else {
+        tr(note.to_owned())
+    })
+}
+
 fn description(field: &Setting) -> &str {
+    if field.key.starts_with("inventory/") && field.key.ends_with("/view") {
+        return field
+            .detail
+            .rsplit_once('　')
+            .map_or(&field.detail, |(desc, _)| desc);
+    }
     let tail = match field.section.as_str() {
         "パルを見せる依頼" => "　対象ID=",
         "NPC報酬" => "　報酬ID=",
@@ -262,6 +490,44 @@ fn description(field: &Setting) -> &str {
         .map_or(&field.detail, |(text, _)| text)
 }
 fn label(field: &Setting, value: &str) -> String {
+    if field.key == player_ui::SWAP {
+        return if value.is_empty() {
+            "指定なし".into()
+        } else {
+            player_ui::swap_label(value)
+        };
+    }
+    if field.key.starts_with("condition/") && field.key.ends_with("/IsRarePal") {
+        return if value == "1" {
+            "希少個体"
+        } else {
+            "通常個体"
+        }
+        .into();
+    }
+    if field.key.starts_with("structures/lock/") {
+        return if value == "1" {
+            "施錠中"
+        } else {
+            "解錠済み"
+        }
+        .into();
+    }
+    if field.key.starts_with("condition/")
+        && field.key.ends_with("/Hp")
+        && let Ok(hp) = value.parse::<i64>()
+    {
+        return format!("{:.3} HP", hp as f64 / 1000.);
+    }
+    if field.key.starts_with("inventory/") && field.key.ends_with("/item") && value == "-" {
+        return "空き".into();
+    }
+    if field.key.starts_with("structures/coat/") && value == "clear" {
+        return "未塗装".into();
+    }
+    if field.key.starts_with("structures/build/") && value.is_empty() {
+        return "予定なし".into();
+    }
     if field.key.starts_with("structures/move/")
         && value.contains('.')
         && let Ok(n) = value.parse::<f64>()
@@ -371,7 +637,7 @@ impl Editor {
         if (k.starts_with("inventory/")
             || k.ends_with("/buff/food")
             || k.starts_with("player/outfit/"))
-            && let Some(pic) = c.items.get(key)
+            && let Some(pic) = c.item_picture(key)
         {
             return Some(
                 div()
@@ -507,23 +773,36 @@ fn changes_report(
     after: &[Setting],
     changes: &Values,
     mut related: Vec<Detail>,
+    plans: Option<(
+        &pal_edit::save::structures::FloorPlan,
+        &pal_edit::save::structures::FloorPlan,
+    )>,
 ) -> JournalEntry {
     let mut remaining = after
         .iter()
-        .map(|f| (f.key.as_str(), f))
+        .map(|f| {
+            (
+                plans.and_then(|(_, p)| p.report_key(&f.key)).map_or_else(
+                    || std::borrow::Cow::Borrowed(f.key.as_str()),
+                    std::borrow::Cow::Owned,
+                ),
+                f,
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let mut specified = Vec::new();
     for old in before {
-        let updated = remaining.remove(old.key.as_str());
+        let object = plans.and_then(|(p, _)| p.report_key(&old.key));
+        let updated = remaining.remove(object.as_deref().unwrap_or(&old.key));
         if let Some(value) = changes.get(&old.key) {
             let result = if value == "1" && old.key.starts_with("player/return/") {
                 "ボックスへ移動済み".into()
             } else if value == "1" && old.key.starts_with("player/claim/") {
-                "本人と相棒が加入".into()
+                "NPC と相棒が加入".into()
             } else if value == "1" && old.key.starts_with("quest/claim/") {
                 "報告・報酬受領済み".into()
             } else if old.section == "パルを見せる依頼" && value.len() == 32 {
-                format!("{} を提示・受領済み", label(old, value))
+                format!("{} を見せて報酬を受領済み", label(old, value))
             } else if matches!(old.control, Control::Fog(_))
                 && value.starts_with("area/")
                 && let Some(f) = updated
@@ -540,6 +819,7 @@ fn changes_report(
                 vec![Change::set("", label(old, &old.value), result)],
             ));
         } else if let Some(f) = updated
+            && object.is_none()
             && f.name != old.name
         {
             related.push(Detail::new(
@@ -584,7 +864,11 @@ fn changes_report(
         .iter()
         .find_map(|f| changes.get(&f.key).map(|v| (f, v)))
         .map_or_else(String::new, |(f, v)| {
-            format!("{}　{} から {}", f.name, label(f, &f.value), label(f, v))
+            if f.key == player_ui::SWAP {
+                format!("{}　{}", f.name, label(f, v))
+            } else {
+                format!("{}　{} から {}", f.name, label(f, &f.value), label(f, v))
+            }
         });
     let title = format!(
         "設定 {} 件　連動 {} 件　{}{}",
@@ -615,17 +899,16 @@ impl Console {
             } else {
                 tabs.push((f.section.clone(), vec![i]));
             }
-            index.push(
-                format!(
-                    "{} {} {} {} {}",
-                    f.section,
-                    f.name,
-                    f.detail,
-                    f.key,
-                    label(f, &f.value)
-                )
-                .to_lowercase(),
-            );
+            let value = label(f, &f.value);
+            let mut searchable =
+                format!("{} {} {} {} {}", f.section, f.name, f.detail, f.key, value);
+            for word in [f.section.as_str(), &f.name, &f.detail, &value] {
+                if let Some(t) = pal_edit::i18n::tr(word) {
+                    searchable.push('\n');
+                    searchable.push_str(&t);
+                }
+            }
+            index.push(searchable.to_lowercase());
         }
         if let Some((_, rows)) = tabs.iter_mut().find(|(name, _)| name == "NPC報酬") {
             rows.sort_by_key(|&i| fields[i].key != "egg/claim");
@@ -653,9 +936,15 @@ impl Console {
         });
         let player_keys = mine
             .iter()
-            .map(|&i| (fields[i].key.clone(), i))
+            .copied()
+            .chain(
+                fields
+                    .iter()
+                    .position(|f| f.key == "exploration/options/ItemWeightRate"),
+            )
+            .map(|i| (fields[i].key.clone(), i))
             .collect::<HashMap<_, _>>();
-        let buffs = buff_ui::rows(&fields);
+        let buffs = buff_ui::rows(&fields, &source.pals);
         let dishes = buffs
             .iter()
             .filter_map(|r| match &fields[r.food].control {
@@ -724,17 +1013,19 @@ impl Console {
             .iter()
             .enumerate()
             .map(|(n, (_, rows))| {
-                Arc::new(if n < last {
-                    facets_of(&fields, rows)
+                Arc::new(if n <= last {
+                    facets_of(&fields, rows, n == last)
                 } else {
                     vec![]
                 })
             })
             .collect();
-        let narrow = vec![None; 2];
+        let narrow = vec![None; facets[0].len()];
         let plan = source.floor_plan(player, g).ok();
         let view = Viewer::new(art, g, &fields, &mut index, plan);
-        Self {
+        let mut console = Self {
+            limits: pal_edit::save::item_limits(g).unwrap_or_default(),
+            slot_defaults: Values::new(),
             item_preview: None,
             view,
             active: tabs.first().and_then(|(_, rows)| rows.first().copied()),
@@ -745,25 +1036,58 @@ impl Console {
             tab: 0,
             page: 0,
             picking: false,
+            input_field: None,
+            return_to_input: Default::default(),
+            rail_counts: Vec::new(),
             saved_query: String::new(),
             saved_page: 0,
             changes: Values::new(),
             matched: Default::default(),
             player_keys,
             items,
+            wanted_items: Default::default(),
+            requested_items: Default::default(),
             swap_from: None,
             key_filter: 0,
+            key_catalog: Default::default(),
+            acceptance: Default::default(),
             buffs,
             buff_group: 0,
             folded: Default::default(),
             only: 0,
             facets,
             narrow,
-        }
+        };
+        console.rail_counts = console
+            .tabs
+            .iter()
+            .map(|(name, group)| console.rail_count(name, group))
+            .collect();
+        console
     }
+    pub(crate) fn has_unapplied_input(&self) -> bool {
+        !self.changes.is_empty() || self.item_preview.is_some()
+    }
+
+    pub(super) fn apply_count(&self) -> usize {
+        self.item_preview
+            .as_ref()
+            .map_or(self.changes.len(), |p| p.plan.rows.len())
+    }
+
+    pub(super) fn item_picture(&self, key: &str) -> Option<&Arc<RenderImage>> {
+        let pic = self.items.get(key);
+        if pic.is_none() && !matches!(key, "" | "-") && !self.requested_items.contains(key) {
+            self.wanted_items.borrow_mut().insert(key.to_owned());
+        }
+        pic
+    }
+
     pub(super) fn value(&self, i: usize) -> &str {
         let f = &self.fields[i];
-        self.changes.get(&f.key).unwrap_or(&f.value)
+        self.changes
+            .get(&f.key)
+            .unwrap_or_else(|| slot_default(f, &self.slot_defaults))
     }
     fn paint_label(&self, field: &Setting, key: &str, current: String) -> String {
         if field.key.starts_with("structures/coat/")
@@ -787,19 +1111,125 @@ impl Console {
     fn set(&mut self, i: usize, v: String) -> Result<()> {
         let f = &self.fields[i];
         let v = f.normalize(&v);
+        if self.moved_slot(i) && f.value != v {
+            anyhow::bail!("入れ替え予定の枠は編集できません");
+        }
+        if self.needs_item(i) && v != f.value {
+            anyhow::bail!("先に品物を選んでください");
+        }
+        if self.needs_dish(i) && v != f.value && v != "0" {
+            anyhow::bail!("先に料理を選んでください");
+        }
         if let Control::Fog(mask) = &f.control {
             self.view.update_mask(i, mask, &v)?;
         }
-        if f.value == v {
-            self.changes.remove(&f.key);
-        } else {
-            f.check(&v)?;
-            self.changes.insert(f.key.clone(), v);
+        if f.value == v
+            && let Some(row) = self.buffs.iter().find(|r| r.food == i)
+        {
+            self.changes.remove(&self.fields[row.time].key);
         }
+        stage_setting(
+            f,
+            v,
+            &mut self.changes,
+            &mut self.slot_defaults,
+            &self.limits,
+            &self.fields,
+        )?;
         self.refresh();
         Ok(())
     }
+    fn matches_words(&self, i: usize, words: &[&str]) -> bool {
+        let mut pending = None;
+        words.iter().all(|word| {
+            self.index[i].contains(word)
+                || (self.changed(i)
+                    && pending
+                        .get_or_insert_with(|| {
+                            let label = self.display(i);
+                            format!(
+                                "{} {} {}",
+                                self.value(i),
+                                label,
+                                pal_edit::i18n::tr(&label).unwrap_or_default()
+                            )
+                            .to_lowercase()
+                        })
+                        .contains(word))
+        })
+    }
+
+    fn matching_rows(&self, query: &str) -> Arc<Vec<usize>> {
+        let fields = &self.tabs[self.tab].1;
+        let words = query.split_whitespace().collect::<Vec<_>>();
+        let key: MatchKey = (self.tab, query.to_owned(), self.narrow.clone(), self.only);
+        let hit = self
+            .matched
+            .borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, rows)| rows.clone());
+        if let Some(rows) = hit {
+            rows
+        } else {
+            let rows = fields
+                .iter()
+                .copied()
+                .filter(|&i| self.matches_words(i, &words))
+                .filter(|&i| {
+                    self.facets[self.tab]
+                        .iter()
+                        .zip(&self.narrow)
+                        .all(|(f, want)| {
+                            want.as_deref()
+                                .is_none_or(|w| (f.of)(&self.fields[i]) == Some(w))
+                        })
+                })
+                .filter(|&i| {
+                    let read = matches!(self.fields[i].control, Control::ReadOnly);
+                    match self.only {
+                        1 => !read,
+                        2 => self.changed(i),
+                        3 => read,
+                        _ => true,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let rows = Arc::new(rows);
+            *self.matched.borrow_mut() = Some((key, rows.clone()));
+            rows
+        }
+    }
+
+    fn list_on(&self) -> bool {
+        !(self.picking
+            || self.item_preview.is_some()
+            || self.map_on()
+            || self.player_on()
+            || self.buff_on()
+            || self.tech_on()
+            || self.lab_on()
+            || self.route_on())
+    }
+
+    pub(super) fn sync_list(&mut self, query: &str) {
+        if !self.list_on() {
+            return;
+        }
+        let rows = self.matching_rows(&query.to_lowercase());
+        self.page = self.page.min(rows.len().saturating_sub(1) / CHUNK);
+        let shown = &rows[self.page * CHUNK..];
+        if !self
+            .active
+            .is_some_and(|id| shown.iter().take(CHUNK).any(|i| *i == id))
+        {
+            self.active = shown.first().copied();
+        }
+    }
+
     fn refresh(&mut self) {
+        self.matched.get_mut().take();
+        self.acceptance.get_mut().take();
         self.tabs.last_mut().unwrap().1 = self
             .fields
             .iter()
@@ -808,6 +1238,39 @@ impl Console {
             .collect();
     }
 }
+/// A row laid on the game's banner for what it lists, as the game's
+/// expedition stage list does: the picture faint behind the row, the
+/// left kept nearly solid so the text reads on every banner.
+fn banner_behind(row: Stateful<Div>, pic: Arc<RenderImage>, t: Palette) -> Stateful<Div> {
+    let wash = |ink: u32| {
+        linear_gradient(
+            90.,
+            linear_color_stop(skill_ui::with_alpha(ink, 0.97), 0.),
+            linear_color_stop(skill_ui::with_alpha(ink, 0.74), 1.),
+        )
+    };
+    row.relative()
+        .overflow_hidden()
+        .group("banner-row")
+        .child(
+            img(pic)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(wash(t.surface))
+                .group_hover("banner-row", move |s| s.bg(wash(t.hover))),
+        )
+}
+
 fn swatch(t: Palette, field: &Setting, text: &str) -> Option<Div> {
     if !field.key.starts_with("structures/coat/") && !field.key.starts_with("structures/palette/") {
         return None;
@@ -827,7 +1290,17 @@ fn swatch(t: Palette, field: &Setting, text: &str) -> Option<Div> {
             .bg(rgb(color)),
     )
 }
+// Names and signs belong to the save, even if the full text or a
+// fragment of it also occurs in the editor's translation catalog.
+fn custom_text(f: &Setting) -> bool {
+    f.key.starts_with("structures/sign/")
+        || (f.key.starts_with("exploration/level/camp/") && f.key.ends_with("/title"))
+}
+
 fn display_value(t: Palette, f: &Setting, value: String, ink: u32) -> Div {
+    if custom_text(f) {
+        return verbatim(value, 13., ink).whitespace_normal();
+    }
     let color = swatch(t, f, &value);
     if let Some(square) = color {
         row().gap_2().child(square).child(note(value, ink))
@@ -933,8 +1406,36 @@ impl Editor {
             hit,
         })
     }
-    /// Reads the player and world page in the background right after a
-    /// save opens, so the page opens at once when asked for.
+    /// Collect missing pictures as the list is drawn, then load a page at a time.
+    pub(crate) fn load_setting_pictures(&mut self, cx: &mut Context<Self>) {
+        let (Panel::Settings(c), Some(g)) = (&mut self.panel, self.game.clone()) else {
+            return;
+        };
+        let wanted = std::mem::take(c.wanted_items.get_mut());
+        if wanted.is_empty() {
+            return;
+        }
+        c.requested_items.extend(wanted.iter().cloned());
+        let fields = Arc::downgrade(&c.fields);
+        let task = cx
+            .background_spawn(async move { item_pictures(&g, wanted.iter().map(String::as_str)) });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            settle(&this, cx, move |e, cx| {
+                if let Panel::Settings(c) = &mut e.panel
+                    && fields.ptr_eq(&Arc::downgrade(&c.fields))
+                    && !found.is_empty()
+                {
+                    c.items.extend(found);
+                    cx.notify();
+                }
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    /// Prepare the settings view after the save opens.
     pub(crate) fn warm_settings(&mut self, cx: &mut Context<Self>) {
         let Some(src) = self.settings_source() else {
             return;
@@ -1004,7 +1505,7 @@ impl Editor {
             },
         );
     }
-    fn show_settings(&mut self, c: Console) {
+    fn show_settings(&mut self, mut c: Console) {
         self.filter.clear();
         self.notice = format!(
             "{} 項目　・　値を変更した後に「検査して反映」で安全ゲートを通してください",
@@ -1013,6 +1514,25 @@ impl Editor {
         self.atlas = Some(c.view.art.clone());
         if let Some(reason) = c.view.art.data.warnings.first() {
             self.notice = format!("一部の地図データを表示できません　{reason}");
+        }
+        if let Some(key) = self.studio_jump() {
+            if let Some(i) = c
+                .fields
+                .iter()
+                .position(|f| f.key == key || f.key.starts_with(&key))
+                && let Some(t) = c.tabs.iter().position(|(_, rows)| rows.contains(&i))
+            {
+                c.select_tab(t);
+                c.active = Some(i);
+                self.effects.show(Cue::Setting(i), self.animate);
+                if c.fields[i].key == key {
+                    self.filter.text = c.fields[i].name.clone();
+                    c.sync_list(&self.filter.text);
+                    c.active = Some(i);
+                }
+            } else {
+                self.warn("該当なし".into());
+            }
         }
         self.panel = Panel::Settings(Box::new(c));
     }
@@ -1031,6 +1551,58 @@ impl Editor {
         self.notice = "パル一覧に戻りました".into();
         self.warning = false;
     }
+    pub(super) fn warn_unapplied_world(&mut self) {
+        if let Some(c) = self.pending_console() {
+            let count = c.apply_count();
+            self.warn(if count == 0 {
+                "検査して反映".into()
+            } else {
+                format!("変更予定が {count} 件あります。先に「検査して反映」を押してください")
+            });
+        }
+    }
+
+    pub(super) fn review_pending_fields(&mut self) {
+        if let Panel::Settings(c) = &mut self.panel
+            && !self.filter.naming
+            && c.item_preview.is_none()
+        {
+            self.filter.clear();
+            c.select_tab(c.tabs.len() - 1);
+            self.warning = false;
+            self.notice.clear();
+            return;
+        }
+        self.warn_unapplied_world();
+    }
+
+    pub(crate) fn player_view(&self) -> Option<PlayerView> {
+        let Panel::Settings(c) = &self.panel else {
+            return None;
+        };
+        Some(PlayerView {
+            art: c.view.art.clone(),
+            section: c.tabs[c.tab].0.clone(),
+            key: c.active.map(|i| c.fields[i].key.clone()),
+            query: if c.picking {
+                c.saved_query.clone()
+            } else {
+                self.filter.text.clone()
+            },
+            page: if c.picking { c.saved_page } else { c.page },
+            folded: c.folded.clone(),
+            key_filter: c.key_filter,
+            buff_group: c.buff_group,
+        })
+    }
+
+    pub(crate) fn resume_player(&mut self, (page, query): (Box<Console>, String)) {
+        self.settings_cache = None;
+        self.panel = Panel::Settings(page);
+        self.filter.clear();
+        self.filter.text = query;
+    }
+
     pub(super) fn apply_settings(&mut self, cx: &mut Context<Self>) {
         if matches!(&self.panel,Panel::Settings(c) if c.item_preview.is_some()) {
             self.accept_item_set(cx);
@@ -1049,6 +1621,28 @@ impl Editor {
             self.warn("変更する値を選択してください".into());
             return;
         }
+        let issues = pal_edit::save::settings::conflicts(&c.changes);
+        if !issues.is_empty() {
+            let n = issues.len();
+            if let Panel::Settings(c) = &mut self.panel {
+                self.filter.clear();
+                c.only = 0;
+                c.select_tab(c.tabs.len() - 1);
+            }
+            self.warn(format!(
+                "一緒に反映できない組み合わせが {n} 件あります。変更予定を確認してください"
+            ));
+            return;
+        }
+        if c.changes
+            .iter()
+            .any(|(key, value)| key.starts_with("player/completed/") && value == "0")
+            && !confirm(
+                "完了記録を解除しますか？ ゲーム内で再受注・報酬の再取得が可能になる場合があります。",
+            )
+        {
+            return;
+        }
         if c.changes
             .get("options/bVoiceChatPushToTalk")
             .is_some_and(|v| v == "0")
@@ -1058,15 +1652,15 @@ impl Editor {
         {
             return;
         }
+        let view = self.player_view().unwrap();
         let changes = c.changes.clone();
         let before = c.fields.clone();
         let w = c.source.clone();
         let s = self.data.as_ref().unwrap();
         let player = s.player;
         let focus = s
-            .world
-            .pals
-            .get(s.selected)
+            .selection()
+            .map(|_| s.pal())
             .map(|p| (p.player, p.location, p.slot));
         let path = s.dir.clone();
         let g = self.game.clone().unwrap();
@@ -1082,30 +1676,58 @@ impl Editor {
                         .iter()
                         .position(|p| (p.player, p.location, p.slot) == key)
                 });
+                let plans = changes
+                    .keys()
+                    .any(|k| {
+                        k.starts_with("structures/dismantle/") || k.starts_with("structures/build/")
+                    })
+                    .then(|| {
+                        w.floor_plan(player, &g)
+                            .ok()
+                            .zip(updated.floor_plan(player, &g).ok())
+                    })
+                    .flatten();
                 let entry = changes_report(
                     &before,
                     &after,
                     &changes,
                     party_report(&w, &updated, player, &g),
+                    plans.as_ref().map(|(a, b)| (a.as_ref(), b.as_ref())),
                 );
-                Ok((
-                    Session::from_world(Some(&g), &path, updated, false)?,
-                    selected,
-                    entry,
-                ))
+                let next = Session::from_world(Some(&g), &path, updated, false)?;
+                let page = view.rebuild(next.world.clone(), &g, player, after);
+                Ok((next, selected, entry, page))
             },
-            move |e, (next, selected, entry)| e.finish_action(next, selected, entry),
+            move |e, (next, selected, entry, page)| {
+                e.finish_action(next, selected, entry);
+                e.resume_player(page);
+            },
         );
     }
     fn setting_value(&mut self, i: usize, v: String) {
         let Panel::Settings(c) = &mut self.panel else {
             return;
         };
+        if c.fields[i].section == "能力値"
+            && v != c.fields[i].value
+            && let Ok(n) = c.fields[i].normalize(&v).parse::<i64>()
+            && let Some(max) = c.point_cap(i, self.mode == Mode::Cheat)
+            && n > max
+            && n > c.value(i).parse().unwrap_or_default()
+        {
+            return self.warn(format!(
+                "未使用ポイントと合計上限を確認してください。現在の上限は {max} です"
+            ));
+        }
         if let Err(err) = c.set(i, v) {
             self.warn(err.to_string());
             return;
         }
         self.warning = false;
+        if let Some(issue) = pal_edit::save::settings::conflicts(&c.changes).first() {
+            self.notice = issue.reason.into();
+            return;
+        }
         self.notice = "変更予定に反映しました。関連する条件は「検査して反映」で確認します".into();
     }
     pub(crate) fn stage_input(&mut self) {
@@ -1118,6 +1740,10 @@ impl Editor {
         let Some(i) = c.active else {
             return;
         };
+        if c.input_field != Some(i) {
+            self.stop_setting_input();
+            return self.warn("入力対象が変わったため、値を反映しませんでした".into());
+        }
         self.setting_value(i, self.filter.text.trim().to_owned());
         if !self.warning {
             self.stop_setting_input();
@@ -1126,6 +1752,7 @@ impl Editor {
     pub(crate) fn stop_setting_input(&mut self) {
         if let Panel::Settings(c) = &mut self.panel {
             self.filter.clear();
+            c.return_to_input.set(c.input_field.take());
             self.filter.text = std::mem::take(&mut c.saved_query);
             c.page = c.saved_page;
             c.picking = false;
@@ -1153,7 +1780,7 @@ impl Editor {
             c.picking = true;
         }
     }
-    fn setting_detail(&self, c: &Console, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn setting_detail(&self, c: &Console, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.colors;
         let pane = col()
             .flex_none()
@@ -1163,30 +1790,59 @@ impl Editor {
             .p_4()
             .bg(rgb(t.surface));
         let Some(i) = c.active else {
-            return pane.child(note("左の一覧から項目を選択してください。", t.dim));
+            c.return_to_input.take();
+            return pane.child(note(
+                if c.tab + 1 == c.tabs.len() && c.changes.is_empty() {
+                    "変更予定はありません"
+                } else {
+                    "左の一覧から項目を選択してください。"
+                },
+                t.dim,
+            ));
         };
+        if c.return_to_input.get().is_some_and(|id| id != i) {
+            c.return_to_input.take();
+        }
         let f = &c.fields[i];
         let v = c.value(i);
+        if let Some(preview) = self.swapped_detail(c, i, cx) {
+            return pane.child(preview);
+        }
+        let limit = f.pending_limit(&c.changes, &c.limits, &c.fields);
+        let mut notices = col().gap_1().flex_none();
+        if !c.picking && !self.filter.naming {
+            let mut links = std::collections::BTreeSet::new();
+            for problem in pal_edit::save::settings::conflicts(&c.changes) {
+                notices = notices.child(note(problem.reason, t.gold));
+                links.extend(problem.keys);
+            }
+            for key in links {
+                if let Some(j) = c.fields.iter().position(|f| f.key == key) {
+                    notices = notices.child(self.item_link(c, j, cx));
+                }
+            }
+        }
         let mut details = col()
             .id(("setting-detail", i))
             .gap_3()
             .min_h_0()
             .flex_1()
             .scroll_y(("setting-detail", i))
+            .child(notices)
             .child(
                 row()
                     .gap_2()
                     .flex_none()
                     .when_some(c.icon(i, 51., t), |d, image| d.child(image))
                     .child(t.badge(f.section.clone(), t.dim))
-                    .when(f.value != v, |d| d.child(t.badge("変更予定", t.blue))),
+                    .when(c.changed(i), |d| d.child(t.badge("変更予定", t.blue))),
             )
             .child(
                 note(f.name.clone(), t.fg)
-                    .text_size(px(17.))
+                    .text_size(font_px(17.))
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .when(!description(f).is_empty(), |d| {
+            .when(limit.is_none() && !description(f).is_empty(), |d| {
                 let desc = description(f);
                 if desc.chars().count() > 38 && !matches!(f.control, Control::ReadOnly) {
                     d.child(t.help(
@@ -1212,19 +1868,25 @@ impl Editor {
                 |d| d.child(note("経験値はプレイヤーと現在の手持ちに入ります。", t.dim)),
             )
             .child(t.line())
-            .child(txt("読込時の値", 12., t.dim).flex_none())
+            .child(txt("読み込み時の値", 12., t.dim).flex_none())
             .child(display_value(t, f, label(f, &f.value), t.fg));
-        if f.value != v {
+        if !c.changed(i) && matches!(f.control, Control::Text(_) | Control::Number { .. }) {
+            details = details.child(div().flex_none().h(px(48.)));
+        }
+        if c.changed(i) {
             details = details
                 .child(txt("変更後", 12., t.dim).flex_none())
                 .child(display_value(t, f, c.display(i), t.blue));
         }
-        match &f.control {
-            Control::Fog(_) => details = details.child(self.fog_controls(c, i, cx)),
-            Control::Toggle => {
-                details = details.child(t.button(
-                    "toggle-value",
-                    if let Some(action) = event_action(f) {
+        if c.needs_item(i) {
+            details = details.child(note("先に品物を選んでください", t.dim));
+        } else if c.needs_dish(i) {
+            details = details.child(note("先に料理を選んでください", t.dim));
+        } else {
+            match &f.control {
+                Control::Fog(_) => details = details.child(self.fog_controls(c, i, cx)),
+                Control::Toggle => {
+                    let action = if let Some(action) = event_action(f) {
                         if v == "1" {
                             "指定を取り消す"
                         } else {
@@ -1234,160 +1896,273 @@ impl Editor {
                         "OFF にする"
                     } else {
                         "ON にする"
-                    },
-                    t.fg,
-                    cx,
-                    move |e, _| {
-                        let Panel::Settings(c) = &e.panel else {
-                            return;
-                        };
-                        e.setting_value(i, if c.value(i) == "1" { "0" } else { "1" }.into());
-                    },
-                ));
-            }
-            Control::Choice(_) => {
-                if c.picking {
-                    details = details.child(t.tool(
-                        "stop-choice",
-                        Icon::Close,
-                        "候補を閉じる",
-                        t.fg,
-                        cx,
-                        |e, _| e.stop_setting_input(),
-                    ));
-                } else {
+                    };
                     details = details.child(
-                        t.tool(
-                            "choice",
-                            Icon::List,
-                            if f.section == "パルを見せる依頼" {
-                                "受注・提示するパルを選択"
-                            } else {
-                                "候補から選択"
-                            },
+                        t.button("toggle-value", action, t.fg, cx, move |e, _| {
+                            let Panel::Settings(c) = &e.panel else {
+                                return;
+                            };
+                            e.setting_value(i, if c.value(i) == "1" { "0" } else { "1" }.into());
+                        })
+                        .aria_label(tr(format!("{}　{}　{action}", f.name, c.display(i))))
+                        .aria_description(tr(description(f).to_owned())),
+                    );
+                }
+                Control::Choice(_) => {
+                    if c.picking {
+                        details = details.child(t.tool(
+                            "stop-choice",
+                            Icon::Close,
+                            format!("{}　候補を閉じる", f.name),
                             t.fg,
                             cx,
-                            move |e, _| e.setting_choice(i),
-                        )
-                        .w_full()
-                        .bg(rgb(t.soft)),
-                    );
-                }
-            }
-            Control::Number { .. } | Control::Text(_) => {
-                if let Control::Number { min, max, step } = f.control {
-                    details = details.child(note(format!("入力範囲　{min} 〜 {max}"), t.dim));
-                    if !self.filter.naming {
-                        let current = v.parse::<i64>().unwrap_or_else(|_| {
-                            v.parse::<f64>().unwrap_or_default().round() as i64
-                        });
-                        let mut steps = row().gap_1().flex_wrap().flex_none();
-                        for (j, (caption, x)) in [
-                            ("最小".into(), min),
-                            (format!("−{step}"), current.saturating_sub(step).max(min)),
-                            (format!("+{step}"), current.saturating_add(step).min(max)),
-                            ("最大".into(), max),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let change = move |e: &mut Editor, _: &mut Context<Editor>| {
-                                e.setting_value(i, x.to_string())
-                            };
-                            steps = if j == 0 || j == 3 {
-                                steps.child(
-                                    t.tool(
-                                        ("set-num", j),
-                                        if j == 0 {
-                                            Icon::ArrowDown
-                                        } else {
-                                            Icon::ArrowUp
-                                        },
-                                        format!("{caption}　{x}"),
-                                        t.fg,
-                                        cx,
-                                        change,
-                                    )
-                                    .aria_label(tr(format!("{}　{caption}　{x} にする", f.name))),
+                            |e, _| e.stop_setting_input(),
+                        ));
+                    } else {
+                        details = details.child(
+                            t.tool(
+                                "choice",
+                                Icon::List,
+                                format!(
+                                    "{}　{}　{}",
+                                    f.name,
+                                    c.display(i),
+                                    if f.section == "パルを見せる依頼" {
+                                        "依頼を受けて見せるパルを選択"
+                                    } else {
+                                        "候補から選択"
+                                    }
+                                ),
+                                t.fg,
+                                cx,
+                                move |e, _| e.setting_choice(i),
+                            )
+                            .gap_2()
+                            .child(
+                                txt(
+                                    if f.section == "パルを見せる依頼" {
+                                        "依頼を受けて見せるパルを選択"
+                                    } else {
+                                        "候補から選択"
+                                    },
+                                    13.,
+                                    t.fg,
                                 )
-                            } else {
-                                steps.child(
-                                    t.button(("set-num", j), caption.clone(), t.fg, cx, change)
-                                        .aria_label(tr(format!(
-                                            "{}　{caption}　{x} にする",
-                                            f.name
-                                        ))),
-                                )
-                            };
-                        }
-                        details = details.child(steps);
+                                .truncate(),
+                            )
+                            .aria_description(tr(description(f).to_owned()))
+                            .w_full()
+                            .bg(rgb(t.soft)),
+                        );
                     }
                 }
-                if self.filter.naming {
-                    details = details
-                        .child(row().flex_none().child(self.filter.view(
-                            window,
-                            t,
-                            true,
-                            "値を入力",
-                            cx,
-                        )))
-                        .child(
-                            row()
-                                .gap_2()
-                                .flex_none()
-                                .child(t.tool(
-                                    "cancel-value",
-                                    Icon::Close,
-                                    "取消",
-                                    t.dim,
-                                    cx,
-                                    |e, _| e.stop_setting_input(),
-                                ))
-                                .child(t.tool(
-                                    "set-value",
-                                    Icon::Check,
-                                    "値を確定",
-                                    t.fg,
-                                    cx,
-                                    |e, _| e.stage_input(),
-                                )),
-                        );
-                } else {
-                    let initial = v.to_owned();
-                    details = details.child(
-                        act("edit-value", cx, |_, _| {})
-                            .h(px(32.))
-                            .bg(rgb(t.soft))
-                            .border_1()
-                            .border_color(rgb(t.line))
-                            .on_click(cx.listener(move |e, _, win, cx| {
-                                if !e.busy
-                                    && let Panel::Settings(c) = &mut e.panel
-                                {
-                                    c.saved_query = e.filter.text.clone();
-                                    c.saved_page = c.page;
-                                    e.filter.start_name(&initial, win, cx);
-                                    cx.notify();
+                Control::Number { .. } | Control::Text(_) => {
+                    if let Control::Number { min, max, step } = f.control {
+                        let max = if f.section == "能力値" {
+                            c.point_cap(i, self.mode == Mode::Cheat)
+                        } else {
+                            limit
+                        }
+                        .unwrap_or(max)
+                        .max(min);
+                        details = details.child(note(format!("入力範囲　{min} 〜 {max}"), t.dim));
+                        if !self.filter.naming {
+                            let scale = if f.half_hours() { 2 } else { 1 };
+                            let min = min.saturating_mul(scale);
+                            let max = max.saturating_mul(scale);
+                            let current = if scale == 2 {
+                                (v.parse::<f64>().unwrap_or_default() * 2.).round() as i64
+                            } else {
+                                v.parse::<i64>().unwrap_or_else(|_| {
+                                    v.parse::<f64>().unwrap_or_default().round() as i64
+                                })
+                            };
+                            let label = if scale == 2 {
+                                "0.5".to_string()
+                            } else {
+                                step.to_string()
+                            };
+                            let mut steps = row().gap_1().flex_wrap().flex_none();
+                            for (j, (caption, x)) in [
+                                ("最小".into(), min),
+                                (
+                                    format!("−{label}"),
+                                    current.saturating_sub(step).clamp(min, max),
+                                ),
+                                (
+                                    format!("+{label}"),
+                                    current.saturating_add(step).clamp(min, max),
+                                ),
+                                ("最大".into(), max),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                if current == x || (j == 2 && x < current) {
+                                    let reason = format!("{}　{caption}　変更できません", f.name);
+                                    let mut muted = div()
+                                        .id(("set-num", j))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(32.))
+                                        .aria_label(tr(reason.clone()))
+                                        .hint(t, reason);
+                                    muted = if j == 0 || j == 3 {
+                                        muted.w(px(32.)).child(
+                                            if j == 0 {
+                                                Icon::ArrowDown
+                                            } else {
+                                                Icon::ArrowUp
+                                            }
+                                            .view(20., t.disabled),
+                                        )
+                                    } else {
+                                        muted.px_3().child(txt(caption, 13., t.disabled))
+                                    };
+                                    steps = steps.child(muted);
+                                    continue;
                                 }
-                            }))
-                            .child(Icon::PenSquare.view(16., t.fg))
-                            .hint(t, "値を入力"),
-                    );
+                                let x = if scale == 2 {
+                                    (x as f64 / 2.).to_string()
+                                } else {
+                                    x.to_string()
+                                };
+                                let value = x.clone();
+                                let change = move |e: &mut Editor, _: &mut Context<Editor>| {
+                                    e.setting_value(i, value.clone())
+                                };
+                                steps = if j == 0 || j == 3 {
+                                    steps.child(
+                                        t.tool(
+                                            ("set-num", j),
+                                            if j == 0 {
+                                                Icon::ArrowDown
+                                            } else {
+                                                Icon::ArrowUp
+                                            },
+                                            format!("{caption}　{x}"),
+                                            t.fg,
+                                            cx,
+                                            change,
+                                        )
+                                        .aria_label(tr(
+                                            format!("{}　{caption}　{x} にする", f.name),
+                                        )),
+                                    )
+                                } else {
+                                    steps.child(
+                                        t.button(("set-num", j), caption.clone(), t.fg, cx, change)
+                                            .aria_label(tr(format!(
+                                                "{}　{caption}　{x} にする",
+                                                f.name
+                                            ))),
+                                    )
+                                };
+                            }
+                            details = details.child(steps);
+                        }
+                    }
+                    if self.filter.naming {
+                        details = details
+                            .child(
+                                row().flex_none().child(
+                                    self.filter
+                                        .view(window, t, true, "値を入力", cx)
+                                        .aria_label(format!(
+                                            "{}　{}",
+                                            tr(f.name.clone()),
+                                            tr("値を入力")
+                                        ))
+                                        .aria_description(tr(description(f).to_owned())),
+                                ),
+                            )
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .flex_none()
+                                    .child(t.tool(
+                                        "cancel-value",
+                                        Icon::Close,
+                                        "取消",
+                                        t.dim,
+                                        cx,
+                                        |e, _| e.stop_setting_input(),
+                                    ))
+                                    .child(t.tool(
+                                        "set-value",
+                                        Icon::Check,
+                                        "値を確定",
+                                        t.fg,
+                                        cx,
+                                        |e, _| e.stage_input(),
+                                    )),
+                            );
+                    } else {
+                        let initial = v.to_owned();
+                        details = details.child(
+                            act("edit-value", cx, |_, _| {})
+                                .h(px(32.))
+                                .bg(rgb(t.soft))
+                                .border_1()
+                                .border_color(rgb(t.line))
+                                .on_click(cx.listener(move |e, _, win, cx| {
+                                    if !e.busy
+                                        && let Panel::Settings(c) = &mut e.panel
+                                    {
+                                        c.input_field = Some(i);
+                                        c.saved_query = e.filter.text.clone();
+                                        c.saved_page = c.page;
+                                        e.filter.start_name(&initial, win, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(Icon::PenSquare.view(16., t.fg))
+                                .gap_2()
+                                .child(txt("値を入力", 13., t.fg))
+                                .map(|button| {
+                                    if custom_text(f) {
+                                        button.hint(t, format!("{}　値を入力", f.name)).aria_label(
+                                            format!(
+                                                "{}　{}　{}",
+                                                tr(f.name.clone()),
+                                                c.display(i),
+                                                tr("値を入力")
+                                            ),
+                                        )
+                                    } else {
+                                        button.hint(
+                                            t,
+                                            format!("{}　{}　値を入力", f.name, c.display(i)),
+                                        )
+                                    }
+                                })
+                                .aria_description(tr(description(f).to_owned())),
+                        );
+                        if c.return_to_input.take() == Some(i)
+                            && let Some(handle) = keys_ui::last_built()
+                        {
+                            window.focus(&handle, cx);
+                        }
+                    }
                 }
+                Control::ReadOnly => details = details.child(t.badge("読み取り専用", t.dim)),
             }
-            Control::ReadOnly => details = details.child(t.badge("読み取り専用", t.dim)),
         }
-        if f.value != v && !self.filter.naming && !c.picking {
+        if c.changes.contains_key(&f.key) && !self.filter.naming && !c.picking {
             details = details.child(t.tool(
                 "reset-setting",
                 Icon::Reset,
-                "この変更を戻す",
+                format!("{}　この変更を戻す", f.name),
                 t.dim,
                 cx,
                 move |e, cx| {
                     if let Panel::Settings(c) = &e.panel {
-                        e.replace_preview(i, c.fields[i].value.clone(), cx);
+                        e.replace_preview(
+                            i,
+                            slot_default(&c.fields[i], &c.slot_defaults).clone(),
+                            cx,
+                        );
                     }
                 },
             ));
@@ -1408,19 +2183,18 @@ impl Editor {
             )
             .child(t.line())
             .child(t.help("setting-key", "内部 ID", f.key.clone(), cx));
-        if self.warning {
-            details = details.child(
-                note(self.notice.clone(), t.gold)
-                    .p_2()
-                    .bg(rgb(t.warn_bg))
-                    .rounded_md(),
-            );
-        }
         pane.child(details)
     }
     fn world_rules_file(&mut self, save: bool) {
         let Panel::Settings(c) = &mut self.panel else {
             return;
+        };
+        let (Some(game), Some(session)) = (&self.game, &self.data) else {
+            return;
+        };
+        let preview = |changes: &Values| {
+            c.source
+                .preview_rules(session.player, game, self.mode, changes)
         };
         let dialog =
             FileDialog::new().add_filter(pal_edit::i18n::text("Pal Edit ワールド設定"), &["json"]);
@@ -1428,23 +2202,32 @@ impl Editor {
             let Some(path) = dialog.set_file_name("world-rules.json").save_file() else {
                 return;
             };
-            pal_edit::world_rules::save(&path, &c.fields, &c.changes)
+            pal_edit::world_rules::save(&path, &c.fields, &c.changes, preview)
                 .map(|n| format!("変更予定を含むワールド設定 {n} 件を保存しました"))
         } else {
             let Some(path) = dialog.pick_file() else {
                 return;
             };
-            pal_edit::world_rules::plan(&path, &c.fields, &c.changes).map(|delta| {
-                let n = delta.len();
-                if n == 0 {
-                    return "読み込んだ設定による変更はありません".to_owned();
-                }
-                c.changes.extend(delta);
-                c.refresh();
-                self.filter.clear();
-                c.select_tab(c.tabs.len() - 1);
-                format!("ワールド設定 {n} 件を変更予定に追加しました。差分を確認してください")
-            })
+            pal_edit::world_rules::plan_with_notices(&path, &c.fields, &c.changes, preview).map(
+                |(delta, skipped)| {
+                    let extra = if skipped.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n除外した項目\n{}", skipped.join("\n"))
+                    };
+                    let n = delta.len();
+                    if n == 0 {
+                        return format!("読み込んだ設定による変更はありません{extra}");
+                    }
+                    c.changes.extend(delta);
+                    c.refresh();
+                    self.filter.clear();
+                    c.select_tab(c.tabs.len() - 1);
+                    format!(
+                        "ワールド設定 {n} 件を変更予定に追加しました。差分を確認してください{extra}"
+                    )
+                },
+            )
         };
         match result {
             Ok(msg) => {
@@ -1455,9 +2238,9 @@ impl Editor {
         }
     }
 
-    pub(super) fn console(&self, c: &Console, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn console(&self, c: &Console, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(preview) = &c.item_preview {
-            return self.item_set_preview(preview, cx);
+            return self.item_set_preview(c, preview, cx);
         }
         let t = self.colors;
         let s = self.data.as_ref().unwrap();
@@ -1524,6 +2307,13 @@ impl Editor {
                     continue;
                 }
             }
+            let count = if i + 1 == c.tabs.len() {
+                group.len()
+            } else if on {
+                c.visible_count(group)
+            } else {
+                c.rail_counts[i]
+            };
             let entry = act(("section", i), cx, move |e, _| {
                 if e.filter.naming {
                     e.stage_input();
@@ -1537,14 +2327,16 @@ impl Editor {
                 }
             })
             .role(Role::Tab)
+            .group("category")
             .hint(t, name.clone())
-            .aria_label(tr(format!("{name}　{} 項目", group.len())))
+            .aria_label(tr(format!("{name}　{count} 項目")))
             .aria_selected(on)
             .gap_1()
-            .h(px(31.))
+            .min_h(px(31.))
+            .flex_none()
             .px_2()
             .bg(rgb(if on { t.soft } else { t.surface }))
-            .hover(move |d| d.bg(rgb(t.hover)))
+            .hover(move |d| d.bg(rgb(if on { t.soft } else { t.hover })))
             .child(
                 txt(
                     name.clone(),
@@ -1561,10 +2353,12 @@ impl Editor {
                     FontWeight::NORMAL
                 })
                 .min_w_0()
-                .truncate(),
+                .pr(px(2.))
+                .line_height(px(20.))
+                .whitespace_normal(),
             )
             .child(gap())
-            .child(mono(group.len().to_string(), 11., t.dim).flex_none());
+            .child(t.category_count(count, on));
             if i + 2 >= c.tabs.len() {
                 shortcuts = shortcuts.child(entry);
             } else {
@@ -1572,6 +2366,10 @@ impl Editor {
             }
         }
         let rail = col()
+            .region()
+            .id("settings-tabs")
+            .role(Role::TabList)
+            .aria_label(tr("プレイヤー・世界"))
             .w(px(198.))
             .flex_none()
             .p_3()
@@ -1581,7 +2379,8 @@ impl Editor {
             .border_r_1()
             .border_color(rgb(t.line))
             .child(
-                bold(s.world.players[s.player].clone(), 15., t.fg)
+                verbatim(s.world.players[s.player].clone(), 15., t.fg)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .truncate()
                     .flex_none(),
             )
@@ -1610,55 +2409,26 @@ impl Editor {
             None
         };
         let matching = if let Some(opts) = choices {
-            opts.iter()
-                .enumerate()
-                .filter_map(|(i, (v, label))| {
-                    words
-                        .iter()
-                        .all(|w| label.to_lowercase().contains(w) || v.to_lowercase().contains(w))
-                        .then_some(i)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let key: MatchKey = (
-                c.tab,
-                query.clone(),
-                c.narrow.clone(),
-                c.only,
-                (c.only == 2).then(|| c.changes.clone()),
-            );
-            let hit = c
-                .matched
-                .borrow()
-                .as_ref()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, rows)| rows.clone());
-            if let Some(rows) = hit {
-                rows.as_ref().clone()
-            } else {
-                let rows = fields
-                    .iter()
-                    .copied()
-                    .filter(|&i| words.iter().all(|w| c.index[i].contains(w)))
-                    .filter(|&i| {
-                        c.facets[c.tab].iter().zip(&c.narrow).all(|(f, want)| {
-                            want.as_deref()
-                                .is_none_or(|w| (f.of)(&c.fields[i].name) == Some(w))
-                        })
-                    })
-                    .filter(|&i| {
-                        let read = matches!(c.fields[i].control, Control::ReadOnly);
-                        match c.only {
-                            1 => !read,
-                            2 => c.fields[i].value != c.value(i),
-                            3 => read,
-                            _ => true,
+            Arc::new(
+                opts.iter()
+                    .enumerate()
+                    .filter_map(|(i, (v, label))| {
+                        if words.is_empty() {
+                            return Some(i);
                         }
+                        let entry = format!(
+                            "{} {} {}",
+                            label,
+                            v,
+                            pal_edit::i18n::tr(label).unwrap_or_default()
+                        )
+                        .to_lowercase();
+                        words.iter().all(|w| entry.contains(w)).then_some(i)
                     })
-                    .collect::<Vec<_>>();
-                *c.matched.borrow_mut() = Some((key, Arc::new(rows.clone())));
-                rows
-            }
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            c.matching_rows(&query)
         };
         let pages = if c.tech_on()
             || c.lab_on()
@@ -1687,11 +2457,21 @@ impl Editor {
             .child(t.badge(format!("{} 件", c.visible_count(&matching)), t.dim))
             .child(gap());
         heading = self.view_header(c, heading, cx);
-        if tab == "ワールド" && !c.picking && !self.filter.naming {
+        let no_options = tab == "ワールド"
+            && !fields
+                .iter()
+                .any(|&i| c.fields[i].key.starts_with("exploration/options/"));
+        if no_options {
+            center = center.child(note(
+                "WorldOption.sav がないためワールド設定は編集できません",
+                t.dim,
+            ));
+        }
+        if tab == "ワールド" && !no_options && !c.picking && !self.filter.naming {
             heading = heading
                 .child(t.tool(
                     "export-world-rules",
-                    Icon::Download,
+                    Icon::Export,
                     "ワールド設定をJSONに保存（変更予定を含む）",
                     t.fg,
                     cx,
@@ -1710,7 +2490,7 @@ impl Editor {
             heading = heading.child(
                 t.button("set-back10", "−10", t.dim, cx, move |e, _| {
                     if let Panel::Settings(c) = &mut e.panel {
-                        c.page = page.saturating_sub(10);
+                        c.page = (page + pages - 10 % pages) % pages;
                     }
                 })
                 .aria_label(tr("10 ページ戻る")),
@@ -1748,7 +2528,7 @@ impl Editor {
             heading = heading.child(
                 t.button("set-fwd10", "+10", t.dim, cx, move |e, _| {
                     if let Panel::Settings(c) = &mut e.panel {
-                        c.page = (page + 10).min(pages - 1);
+                        c.page = (page + 10) % pages;
                     }
                 })
                 .aria_label(tr("10 ページ進む")),
@@ -1794,8 +2574,9 @@ impl Editor {
                     .flex_none()
                     .flex_wrap()
                     .gap_1()
-                    .max_h(px(88.))
-                    .overflow_y_scroll()
+                    .max_h(px(80.))
+                    .pr(px(keys_ui::GUTTER))
+                    .scroll_y(("setting-facet", c.tab, n))
                     .role(Role::RadioGroup)
                     .aria_label(tr(facet.title));
                 let all = chosen.is_none();
@@ -1823,27 +2604,70 @@ impl Editor {
                         .checked(Role::RadioButton, all)
                         .when(all, |d| d.bg(rgb(t.fg)).border_color(rgb(t.fg))),
                     );
+                let shown = (facet.values.len() > 16 && !words.is_empty()).then(|| {
+                    fields
+                        .iter()
+                        .copied()
+                        .filter(|&i| c.matches_words(i, &words))
+                        .filter_map(|i| (facet.of)(&c.fields[i]))
+                        .collect::<std::collections::HashSet<_>>()
+                });
                 for (k, (value, count)) in facet.values.iter().enumerate() {
+                    // Reuse the list's search terms to narrow a long chip
+                    // list to the groups still represented in the results.
+                    if let Some(ref shown) = shown
+                        && !shown.contains(value.as_str())
+                        && chosen.as_ref() != Some(value)
+                    {
+                        continue;
+                    }
                     let on = chosen.as_deref() == Some(value.as_str());
                     let pick = value.clone();
-                    chips = chips.child(t.count_chip(
-                        ("setting-facet-value", n * 1000 + k),
-                        (value.clone(), *count),
-                        on,
-                        None,
-                        cx,
-                        move |e, _| {
-                            if let Panel::Settings(c) = &mut e.panel {
-                                c.narrow[n] = (!on).then(|| pick.clone());
-                                c.page = 0;
-                            }
-                        },
-                    ));
+                    chips = chips.child(
+                        t.count_chip(
+                            ("setting-facet-value", n * fields.len() + k),
+                            (value.clone(), *count),
+                            on,
+                            pal_edit::gate::WORK_LABELS
+                                .iter()
+                                .position(|w| *w == value)
+                                .and_then(|i| self.pal_glyph(PalIcon::Work(i), 16.))
+                                .map(|pic| pic.into_any_element()),
+                            cx,
+                            move |e, _| {
+                                if let Panel::Settings(c) = &mut e.panel {
+                                    c.narrow[n] = (!on).then(|| pick.clone());
+                                    c.page = 0;
+                                }
+                            },
+                        ),
+                    );
                 }
                 center = center.child(chips);
             }
         }
-        if !self.filter.naming && !c.map_on() && !c.player_on() && !c.buff_on() {
+        if self.filter.naming && !c.map_on() && !c.player_on() && !c.buff_on() {
+            center = center.child(
+                row()
+                    .flex_none()
+                    .h(px(32.))
+                    .px_2()
+                    .bg(rgb(t.soft))
+                    .rounded_md()
+                    .child(
+                        txt(
+                            if query.is_empty() {
+                                "項目名・値・ID で検索".to_owned()
+                            } else {
+                                c.saved_query.clone()
+                            },
+                            13.,
+                            t.dim,
+                        )
+                        .truncate(),
+                    ),
+            );
+        } else if !c.map_on() && !c.player_on() && !c.buff_on() {
             center = center.child(
                 row()
                     .gap_2()
@@ -1884,7 +2708,7 @@ impl Editor {
                 .h_full()
                 .flex_1()
                 .min_h_0()
-                .child(rail.region())
+                .child(rail)
                 .child(center.child(page).region())
                 .child(self.setting_detail(c, window, cx).region());
         }
@@ -1893,7 +2717,7 @@ impl Editor {
                 .h_full()
                 .flex_1()
                 .min_h_0()
-                .child(rail.region())
+                .child(rail)
                 .child(center.child(visual).region())
                 .child(self.setting_detail(c, window, cx).region());
         }
@@ -1920,7 +2744,7 @@ impl Editor {
                 if !subset.is_empty() {
                     row = row.child(t.button(
                         ("bulk-map", j),
-                        format!("{name}  +{}", subset.len()),
+                        format!("{}  +{}", pal_edit::i18n::text(name), subset.len()),
                         t.fg,
                         cx,
                         move |e, _| {
@@ -1954,8 +2778,18 @@ impl Editor {
             .min_h_0()
             .flex_1()
             .scroll_y((page, c.tab, c.picking))
+            .role(if choices.is_some() {
+                Role::RadioGroup
+            } else {
+                Role::List
+            })
+            .aria_label(tr(if choices.is_some() {
+                "候補から選択".to_owned()
+            } else {
+                tab.to_owned()
+            }))
             .gap_1();
-        if matching.is_empty() {
+        if matching.is_empty() && (c.tab + 1 != c.tabs.len() || !c.changes.is_empty()) {
             list = list.child(note("該当する項目はありません。", t.dim));
         }
         let visible = matching.iter().skip(page * CHUNK).take(CHUNK);
@@ -1992,9 +2826,19 @@ impl Editor {
                         e.food_picked(id);
                         e.stop_setting_input();
                     })
-                    .role(Role::RadioButton)
-                    .aria_label(tr(format!("{name}{}", self.rarity_words(key))))
-                    .aria_selected(c.value(id) == key)
+                    .checked(Role::RadioButton, c.value(id) == key)
+                    .aria_label(tr(format!(
+                        "{name}{}{}",
+                        self.rarity_words(key),
+                        if pal.is_some_and(|j| s.world.pals[j].stats.training.awakened) {
+                            "　覚醒"
+                        } else {
+                            ""
+                        }
+                    )))
+                    .when_some(choice_note(&c.fields[id], Some(key)), |d, note| {
+                        d.aria_description(note)
+                    })
                     .gap_2()
                     .h(px(47.))
                     .px_3()
@@ -2014,10 +2858,7 @@ impl Editor {
                                 let p = &s.world.pals[j];
                                 let mut subtitle = gender_name(&p.stats.training.gender).to_owned();
                                 if p.id.starts_with("BOSS_") {
-                                    subtitle.push_str("　ボス個体");
-                                }
-                                if p.stats.training.awakened {
-                                    subtitle.push_str("　覚醒");
+                                    subtitle.push_str("　アルファパル");
                                 }
                                 if !p.stats.training.nickname.is_empty() {
                                     subtitle.push_str(&format!("　{}", s.labels[j]));
@@ -2031,10 +2872,14 @@ impl Editor {
                 let f = &c.fields[i];
                 let v = c.value(i);
                 let on = c.active == Some(i);
-                let edited = f.value != v;
+                let edited = c.changed(i);
                 // Repeated guidance belongs in the detail pane. Keep distinct
                 // warnings and anything needed to tell similar rows apart.
-                let desc = description(f);
+                let desc = if c.slot_defaults.contains_key(&f.key) {
+                    ""
+                } else {
+                    description(f)
+                };
                 let subtitle = !desc.is_empty()
                     && (repeats.get(desc).copied().unwrap_or(0) < 2
                         || matches!(f.control, Control::ReadOnly)
@@ -2050,33 +2895,64 @@ impl Editor {
                         c.active = Some(i);
                     }
                 })
-                .aria_label(tr(format!(
-                    "{}　{}{}{}",
-                    f.name,
-                    c.display(i),
-                    if edited { "　変更あり" } else { "" },
-                    if matches!(f.control, Control::ReadOnly) {
+                .aria_label({
+                    let changes = if edited { "　変更あり" } else { "" };
+                    let access = if matches!(f.control, Control::ReadOnly) {
                         "　読み取り専用"
                     } else {
                         ""
+                    };
+                    if custom_text(f) {
+                        format!(
+                            "{}　{}{}{}",
+                            tr(f.name.clone()),
+                            c.display(i),
+                            tr(changes),
+                            tr(access)
+                        )
+                        .into()
+                    } else {
+                        tr(format!("{}　{}{changes}{access}", f.name, c.display(i)))
                     }
-                )))
+                })
+                .role(Role::ListItem)
+                .aria_description(tr(desc.to_owned()))
                 .aria_selected(on)
                 .gap_2()
                 .px_3()
-                .h(px(if subtitle { 54. } else { 42. }))
+                .py_1()
+                .min_h(px(if f.section == "遠征先" {
+                    72.
+                } else if subtitle {
+                    54.
+                } else {
+                    42.
+                }))
+                .flex_none()
+                .when_some(
+                    c.view.art.icon(&format!("banner:{}", f.key)).cloned(),
+                    |d, pic| banner_behind(d, pic, t),
+                )
                 .when_some(c.icon(i, 35., t), |d, image| d.child(image))
                 .border_1()
                 .border_color(rgb(if on { t.fg } else { t.line }))
                 .bg(rgb(t.surface))
+                .when(on, |d| {
+                    d.when_some(self.cue_phase(Cue::Setting(i)), |d, p| {
+                        d.shadow(lighting::mono_halo(
+                            self.light_ground(),
+                            lighting::flare(p) * 0.28,
+                        ))
+                    })
+                })
                 .hover(move |d| d.bg(rgb(t.hover)))
                 .child(
                     col()
                         .flex_1()
                         .min_w_0()
-                        .child(bold(f.name.clone(), 13., t.fg).truncate())
+                        .child(bold(f.name.clone(), 13., t.fg).whitespace_normal())
                         .when(subtitle, |d| {
-                            d.child(txt(desc.to_owned(), 11.5, t.dim).truncate())
+                            d.child(txt(desc.to_owned(), 11.5, t.dim).whitespace_normal())
                         }),
                 );
                 if edited {
@@ -2089,6 +2965,30 @@ impl Editor {
                 // A choice shows the picture of what is chosen: the item, the
                 // pal or the species. A skin's count shows its pal.
                 let face = match &f.control {
+                    _ if f.section == "遠征候補" => f
+                        .key
+                        .strip_prefix("expedition/box/")
+                        .and_then(|id| id.parse().ok())
+                        .and_then(|slot: usize| {
+                            s.world.pals.iter().find(|p| {
+                                p.player == Some(s.player)
+                                    && p.location == Location::Box
+                                    && p.slot as usize == slot
+                            })
+                        })
+                        .map(|p| self.pal_face(&p.id, 24.).into_any_element()),
+                    _ if f.section == "作業の許可" => f
+                        .key
+                        .rsplit('/')
+                        .next()
+                        .and_then(|id| pal_edit::save::WORK_IDS.iter().position(|&w| w == id))
+                        .and_then(|i| self.pal_glyph(PalIcon::Work(i), 20.))
+                        .map(|pic| pic.into_any_element()),
+                    _ if f.key.starts_with("inventory/")
+                        && (f.key.ends_with("/item") || f.key.ends_with("/view")) =>
+                    {
+                        self.choice_face(s, c, i, &player_ui::item_id(f, v), 24.)
+                    }
                     Control::Choice(_) => self.choice_face(s, c, i, v, 24.),
                     _ if f.key.starts_with("player/skin/") => f
                         .key
@@ -2101,9 +3001,22 @@ impl Editor {
                     sel.when_some(swatch(t, f, &display), |d, s| d.child(s))
                         .when_some(face, |d, face| d.child(face))
                         .child(
-                            txt(display, 13., if edited { t.blue } else { t.fg })
-                                .max_w(px(150.))
-                                .truncate(),
+                            verbatim(
+                                if custom_text(f) {
+                                    display.into()
+                                } else {
+                                    tr(display)
+                                },
+                                13.,
+                                if edited { t.blue } else { t.fg },
+                            )
+                            .min_w_0()
+                            .map(|d| match f.section.as_str() {
+                                "手持ちプリセット" | "配置交換" => {
+                                    d.max_w(px(260.)).whitespace_normal()
+                                }
+                                _ => d.max_w(px(150.)).truncate(),
+                            }),
                         )
                         .child(symbol(NEXT, 13., t.dim)),
                 );
@@ -2113,8 +3026,164 @@ impl Editor {
             .h_full()
             .flex_1()
             .min_h_0()
-            .child(rail.region())
+            .child(rail)
             .child(center.child(list).region())
             .child(self.setting_detail(c, window, cx).region())
+    }
+}
+
+#[cfg(test)]
+mod facet_tests {
+    use super::{Control, Setting, facets_of};
+
+    #[::core::prelude::v1::test]
+    fn replacements_use_the_new_limit_and_keep_explicit_old_values() {
+        use super::{Values, player_ui::slot_bounds, slot_default, stage_setting};
+        use pal_edit::save::ItemLimits;
+        for (kind, old, old_max, new_max, default) in [
+            ("count", "0", 999_999_999, 8, "1"),
+            ("count", "30", 99, 500, "1"),
+            ("count", "30", 99, 12, "1"),
+            ("wear", "50", 100, 300, "300"),
+            ("wear", "50", 100, 75, "75"),
+        ] {
+            let limits = ItemLimits::from([("new".into(), (new_max, new_max))]);
+            let original = if old == "0" { "-" } else { "Old" };
+            let item = Setting {
+                category: None,
+                section: "持ち物".into(),
+                key: "inventory/bag/0/item".into(),
+                name: "item".into(),
+                value: original.into(),
+                detail: String::new(),
+                control: Control::Choice(std::sync::Arc::new(vec![("New".into(), "New".into())])),
+            };
+            let number = Setting {
+                key: format!("inventory/bag/0/{kind}"),
+                value: old.into(),
+                control: Control::Number {
+                    min: 0,
+                    max: old_max,
+                    step: 1,
+                },
+                ..item.clone()
+            };
+            let fields = [item.clone(), number.clone()];
+            let mut defaults = Values::new();
+            let mut edits = Values::new();
+            let set = |f: &Setting, v: &str, edits: &mut Values, defaults: &mut Values| {
+                stage_setting(f, f.normalize(v), edits, defaults, &limits, &fields)
+            };
+            assert_eq!(slot_bounds(&number, &edits, &limits), Some((0, old_max)));
+            set(&item, "New", &mut edits, &mut defaults).unwrap();
+            assert_eq!(slot_default(&number, &defaults), default);
+            assert!(!edits.contains_key(&number.key));
+            let max = slot_bounds(&number, &edits, &limits).unwrap().1;
+            assert_eq!(max, i64::from(new_max));
+            set(&number, &max.to_string(), &mut edits, &mut defaults).unwrap();
+            assert_eq!(
+                edits
+                    .get(&number.key)
+                    .unwrap_or_else(|| slot_default(&number, &defaults)),
+                &max.to_string()
+            );
+            set(&number, default, &mut edits, &mut defaults).unwrap();
+            assert!(!edits.contains_key(&number.key));
+            if old != "0" {
+                if old.parse::<i64>().unwrap() > max {
+                    assert!(set(&number, old, &mut edits, &mut defaults).is_err());
+                    assert!(!edits.contains_key(&number.key));
+                } else {
+                    set(&number, old, &mut edits, &mut defaults).unwrap();
+                    assert_eq!(edits[&number.key], old);
+                }
+            }
+            set(&item, original, &mut edits, &mut defaults).unwrap();
+            assert!(edits.is_empty() && defaults.is_empty());
+        }
+    }
+
+    #[test]
+    fn item_choice_warning_only_applies_to_replacements() {
+        let mut f = Setting {
+            key: "inventory/bag/0/item".into(),
+            category: None,
+            section: "持ち物".into(),
+            name: "持ち物 01".into(),
+            value: "old".into(),
+            detail: "A　4 個　変更時は数量 1・耐久最大".into(),
+            control: Control::ReadOnly,
+        };
+        assert_eq!(
+            super::choice_note(&f, None).unwrap(),
+            super::tr("変更時は数量 1・耐久最大")
+        );
+        assert!(super::choice_note(&f, Some("new")).is_some());
+        assert!(super::choice_note(&f, Some("old")).is_none());
+        assert!(super::choice_note(&f, Some("-")).is_none());
+        f.key = "inventory/bag/0/count".into();
+        assert!(super::choice_note(&f, None).is_none());
+        f.key = "structures/dismantle/1".into();
+        assert!(super::choice_note(&f, Some("keep")).is_none());
+        assert!(super::choice_note(&f, Some("remove")).is_some());
+    }
+
+    #[test]
+    fn separate_region_ids_from_translated_names() {
+        let fields = (0..54)
+            .map(|i| Setting {
+                section: "パルを見せる依頼".into(),
+                key: format!(
+                    "exploration/record/PalDisplayNPCDataTableProgress/Area_{}1_{}",
+                    (b'A' + i / 6) as char,
+                    i % 6
+                ),
+                category: None,
+                name: format!("{}01　English name {}", i / 6, i % 2),
+                detail: String::new(),
+                value: "0".into(),
+                control: Control::ReadOnly,
+            })
+            .collect::<Vec<_>>();
+        let facets = facets_of(&fields, &(0..fields.len()).collect::<Vec<_>>(), false);
+        let groups = &facets.iter().find(|f| f.title == "対象").unwrap().values;
+        assert_eq!(groups.len(), 9);
+        assert!(groups.iter().all(|(k, n)| k.len() == 1 && *n == 6));
+        assert_eq!(super::facet_kind("ピン 12・種類"), Some("ピン"));
+        assert_eq!(
+            super::facet_field("ダンジョン　#12 再出現までのゲーム内分"),
+            Some("再出現までのゲーム内分")
+        );
+    }
+
+    #[test]
+    fn groups_use_type_metadata_and_do_not_drop_large_or_equal_groups() {
+        let mut fields: Vec<Setting> = (0..480)
+            .map(|i| Setting {
+                section: "建築物".into(),
+                key: format!("structures/hp/{i}"),
+                category: Some(format!("type {}", i % 120).into()),
+                name: format!("camp{} wall　#{} hp", i / 4, i),
+                detail: String::new(),
+                value: "1".into(),
+                control: Control::ReadOnly,
+            })
+            .collect();
+        let rows: Vec<_> = (0..fields.len()).collect();
+        let facets = facets_of(&fields, &rows, false);
+        for title in ["場所", "建築の種類"] {
+            assert_eq!(
+                facets
+                    .iter()
+                    .find(|f| f.title == title)
+                    .unwrap()
+                    .values
+                    .len(),
+                120
+            );
+        }
+        fields[0].section = "設備".into();
+        let all = facets_of(&fields, &rows, true);
+        assert_eq!(all[0].values.len(), 2);
     }
 }

@@ -2,16 +2,55 @@
 //! chests, fishing, expeditions and the like, with the chance the game's
 //! draw gives each item.
 use super::{Ctx, low, num, text};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// One way an item comes out of a lottery table.
 pub(super) struct Source {
     pub label: String,
     pub field: String,
     /// Chance in percent that one draw of the table gives it at least once.
-    pub chance: f64,
+    pub chance: Option<f64>,
     pub min: f64,
     pub max: f64,
+}
+
+#[derive(Default)]
+struct Slots(BTreeMap<i64, (f64, f64, f64)>);
+impl Slots {
+    fn add(&mut self, slot: i64, p: f64, lo: f64, hi: f64) {
+        if !p.is_finite() || p <= 0. {
+            return;
+        }
+        let row = self.0.entry(slot).or_insert((0., lo, hi));
+        row.0 = (row.0 + p).min(1.);
+        row.1 = row.1.min(lo);
+        row.2 = row.2.max(hi);
+    }
+    fn combined(&self) -> Option<(f64, f64, f64)> {
+        // Within a slot the alternatives exclude one another. Across slots
+        // count the hits on earlier misses, preserving tiny probabilities.
+        let mut hit = 0.;
+        let mut guaranteed = 0.;
+        let mut highest = 0.;
+        let mut smallest = f64::INFINITY;
+        for &(p, lo, hi) in self.0.values() {
+            hit += (1. - hit) * p;
+            highest += hi;
+            if p >= 1. - 1e-12 {
+                guaranteed += lo;
+            }
+            smallest = smallest.min(lo);
+        }
+        (hit > 0.).then_some((
+            hit * 100.,
+            if guaranteed > 0. {
+                guaranteed
+            } else {
+                smallest
+            },
+            highest,
+        ))
+    }
 }
 
 /// Every item's lottery sources, likeliest first. Each slot of a table is
@@ -36,8 +75,8 @@ pub(super) fn lottery_sources(cx: &Ctx) -> HashMap<String, Vec<Source>> {
                 .or_default() += num(r, "WeightInSlot");
         }
     }
-    // Item and table to the chance of missing it, and the count range.
-    let mut acc: HashMap<(String, String), (f64, f64, f64)> = HashMap::new();
+    let mut unknown = std::collections::HashSet::new();
+    let mut acc: HashMap<(String, String), Slots> = HashMap::new();
     for (_, r) in cx.rows("DT_ItemLotteryDataTable") {
         let (Some(f), Some(item)) = (text(r, "FieldName"), text(r, "StaticItemId")) else {
             continue;
@@ -47,34 +86,37 @@ pub(super) fn lottery_sources(cx: &Ctx) -> HashMap<String, Vec<Source>> {
             continue;
         }
         let slot = num(r, "SlotNo") as i64;
-        let p = slot_chance
-            .get(&lf)
-            .and_then(|v| v.get((slot - 1).max(0) as usize))
+        let p = slot
+            .checked_sub(1)
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| slot_chance.get(&lf)?.get(n))
             .copied()
-            .unwrap_or(100.)
-            / 100.;
+            .filter(|p| (0.0..=100.0).contains(p));
+        if p.is_none() {
+            unknown.insert((low(item), f.to_owned()));
+        }
         let total = weights.get(&(lf, slot)).copied().unwrap_or(0.);
         if total <= 0. {
             continue;
         }
-        let chance = p * num(r, "WeightInSlot") / total;
-        let e = acc
-            .entry((low(item), f.to_owned()))
-            .or_insert((1., f64::MAX, 0.));
-        e.0 *= 1. - chance;
-        e.1 = e.1.min(num(r, "MinNum"));
-        e.2 = e.2.max(num(r, "MaxNum"));
+        // An unknown slot contributes to the possible quantity range only.
+        let chance = p.map_or(1., |v| v / 100.) * num(r, "WeightInSlot") / total;
+        acc.entry((low(item), f.to_owned())).or_default().add(
+            slot,
+            chance,
+            num(r, "MinNum"),
+            num(r, "MaxNum"),
+        );
     }
     let mut out: HashMap<String, Vec<Source>> = HashMap::new();
-    for ((item, field), (miss, min, max)) in acc {
-        let chance = (1. - miss) * 100.;
-        if chance <= 0. {
+    for ((item, field), slots) in acc {
+        let Some((chance, min, max)) = slots.combined() else {
             continue;
-        }
-        out.entry(item).or_default().push(Source {
+        };
+        out.entry(item.clone()).or_default().push(Source {
             label: label(&field),
+            chance: (!unknown.contains(&(item.clone(), field.clone()))).then_some(chance),
             field,
-            chance: (chance * 100.).round() / 100.,
             min,
             max,
         });
@@ -82,7 +124,8 @@ pub(super) fn lottery_sources(cx: &Ctx) -> HashMap<String, Vec<Source>> {
     for v in out.values_mut() {
         v.sort_by(|a, b| {
             b.chance
-                .total_cmp(&a.chance)
+                .unwrap_or(-1.)
+                .total_cmp(&a.chance.unwrap_or(-1.))
                 .then_with(|| a.field.cmp(&b.field))
         });
     }
@@ -91,7 +134,7 @@ pub(super) fn lottery_sources(cx: &Ctx) -> HashMap<String, Vec<Source>> {
 
 /// The region a table name points at, as a short Japanese word.
 pub(super) fn region(field: &str) -> Option<&'static str> {
-    const REGIONS: [(&str, &str); 14] = [
+    const REGIONS: [(&str, &str); 16] = [
         ("Grass", "草原"),
         ("Meadow", "草原"),
         ("Forest", "森"),
@@ -103,6 +146,8 @@ pub(super) fn region(field: &str) -> Option<&'static str> {
         ("DarkIsland", "闇の島"),
         ("Yamijima", "闇の島"),
         ("SkyIsland", "空島"),
+        ("Skyisland", "空島"),
+        ("Viking", "天落"),
         ("Skyland", "空島"),
         ("WorldTree", "世界樹"),
         ("Yakushima", "屋久島"),
@@ -164,5 +209,24 @@ pub(super) fn label(field: &str) -> String {
     match region(field) {
         Some(r) => format!("{kind}（{r}）"),
         None => kind.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slots;
+    #[test]
+    fn exclusive_rows_and_independent_slots() {
+        let mut slots = Slots::default();
+        slots.add(1, 0.1, 2., 4.);
+        slots.add(1, 0.2, 3., 5.);
+        slots.add(2, 0.5, 1., 2.);
+        assert_eq!(slots.combined(), Some((65., 1., 7.)));
+        slots.add(3, 1., 3., 3.);
+        slots.add(4, 1., 5., 5.);
+        assert_eq!(slots.combined(), Some((100., 8., 15.)));
+        let mut tiny = Slots::default();
+        tiny.add(1, 1e-19, 1., 1.);
+        assert!(tiny.combined().unwrap().0 > 0.);
     }
 }

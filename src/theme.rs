@@ -153,7 +153,7 @@ impl Palette {
 const LIGHT: Palette = Palette {
     fg: 0x171717,
     dim: 0x666666,
-    disabled: 0x858585,
+    disabled: 0x636363,
     surface: 0xffffff,
     base: 0xf8f9fb,
     hover: 0xf2f5f9,
@@ -162,7 +162,7 @@ const LIGHT: Palette = Palette {
     primary_hover: 0x373737,
     line: 0xe5e5e5,
     border: 0xdadada,
-    border_hover: 0xb0b0b0,
+    border_hover: 0x808080,
     slot_line: 0x8c8c8c,
     ring: 0xc9c9c9,
     avatar: 0xf5f5f5,
@@ -179,7 +179,7 @@ const LIGHT: Palette = Palette {
 const DARK: Palette = Palette {
     fg: 0xededed,
     dim: 0xa1a1a1,
-    disabled: 0x858585,
+    disabled: 0xa5a5a5,
     surface: 0x000000,
     base: 0x0c0e12,
     hover: 0x16191f,
@@ -188,7 +188,7 @@ const DARK: Palette = Palette {
     primary_hover: 0xcccccc,
     line: 0x2e2e2e,
     border: 0x383838,
-    border_hover: 0x626262,
+    border_hover: 0x787878,
     slot_line: 0x666666,
     ring: 0x555555,
     avatar: 0x252525,
@@ -201,3 +201,41 @@ const DARK: Palette = Palette {
     up: 0x6cb2ff,
     down: 0xff7a7a,
 };
+
+#[cfg(test)]
+mod tests {
+    fn luminance(c: u32) -> f64 {
+        let linear = |shift: u32| {
+            let x = f64::from((c >> shift) & 255) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+    #[test]
+    fn readable_controls_on_both_themes() {
+        for t in [super::LIGHT, super::DARK] {
+            for bg in [t.base, t.surface, t.soft, t.hover] {
+                for fg in [
+                    t.fg,
+                    t.dim,
+                    t.disabled,
+                    t.gold,
+                    t.up,
+                    t.down,
+                    t.border_hover,
+                ] {
+                    let (a, b) = (luminance(fg), luminance(bg));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(
+                        ratio >= if fg == t.border_hover { 3. } else { 4.5 },
+                        "{fg:06x} on {bg:06x}: {ratio}"
+                    );
+                }
+            }
+        }
+    }
+}

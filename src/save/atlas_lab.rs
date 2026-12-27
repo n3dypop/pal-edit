@@ -173,7 +173,7 @@ pub fn load(g: &Game) -> Vec<Research> {
             if let Some(s) = v.get("TextData").and_then(Value::text)
                 && !matches!(s.trim(), "" | "-")
                 // An untranslated text reads `zh-Hans Text` and the like.
-                && !(s.len() <= 16 && s.ends_with(" Text"))
+                && !crate::assets::placeholder(s)
             {
                 words
                     .entry(k.to_ascii_lowercase())

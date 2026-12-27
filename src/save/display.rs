@@ -11,6 +11,27 @@ const FLAGS: &str = "PalDisplayNPCDataTableProgress";
 const TALKS: &str = "NPCTalkCountMap";
 const ORDER: &str = "order";
 
+// Accepting the initial conversation consumes no XP. Keep its option
+// independent of the reward cursor and remove stale presentation prompts.
+pub(super) fn restrict(entry: &mut Setting, reason: &str) {
+    if entry.section == SECTION
+        && let Control::Choice(list) = &mut entry.control
+    {
+        std::sync::Arc::make_mut(list).retain(|(v, _)| v == "0" || v == ORDER);
+        let status = if entry.value == "0" && list.iter().any(|(v, _)| v == ORDER) {
+            "初回受注のみ可能"
+        } else {
+            entry.control = Control::ReadOnly;
+            "提示不可"
+        };
+        let rest = entry.detail.split_once('　').map_or("", |(_, s)| s);
+        entry.detail = format!("{status}　{reason}　{rest}");
+    } else {
+        entry.control = Control::ReadOnly;
+        entry.detail = format!("{reason}　{}", entry.detail);
+    }
+}
+
 pub(super) fn result<'a>(key: &str, value: &'a str) -> &'a str {
     if key.starts_with("record/PalDisplayNPCDataTableProgress/") && value.len() == 32 {
         "1"
@@ -95,6 +116,7 @@ impl Document<'_> {
         let mut state = display_journal(self.data, save);
         match areas {
             Err(err) => {
+                self.experience.missing.push("DT_PalDisplayNPCData");
                 self.add(
                     SECTION,
                     "palDisplay/error",
@@ -146,6 +168,8 @@ impl Document<'_> {
                             .enumerate()
                             .filter(|(_, p)| matches_request(p, self.player, &r.species, self.game))
                             .collect::<Vec<_>>();
+                        let present = !choices.is_empty();
+                        choices.retain(|(_, p)| p.vitals.hp.is_some_and(|hp| hp > 0));
                         choices.sort_by_key(|(_, p)| p.slot);
                         let order = i == 0 && matches!(active, Ok(false));
                         let species = self
@@ -175,7 +199,13 @@ impl Document<'_> {
                         } else if !ready {
                             "前の依頼から順に進めてください".into()
                         } else if self.mode != Mode::Cheat {
-                            "会話と進行の再現は推定を含むため Extended mode 専用".into()
+                            "受注と提示は Extended mode 専用".into()
+                        } else if choices.is_empty() && present {
+                            if order {
+                                "初回受注可能。提示には HP が残っている個体が必要です".into()
+                            } else {
+                                "提示には HP が残っている個体が必要です".into()
+                            }
                         } else if choices.is_empty() && order {
                             "初回受注可能。提示には対象のパルを手持ちに入れてください".into()
                         } else if choices.is_empty() {
@@ -238,8 +268,10 @@ impl Document<'_> {
                         if ready {
                             self.experience.next.push((first + i, r.steps));
                         }
-                        let detail =
-                            format!("{status}　{rewards}　対象ID={}　報酬ID={ids}", r.species);
+                        let detail = format!(
+                            "{status}　会話と進行の再現には推定を含みます　{rewards}　対象ID={}　報酬ID={ids}",
+                            r.species
+                        );
                         let Some(change) = self.add(
                             SECTION,
                             &format!("{FLAGS}/{}", r.id),
@@ -323,5 +355,35 @@ impl Document<'_> {
         self.append_flags(fields, FLAGS, existing, n, added)?;
         self.append_records(fields, TALKS, Kind::Int, talks.len(), spoken, new_talks)?;
         Ok(delta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_xp_still_allows_one_initial_conversation() {
+        let mut row = Setting {
+            category: None,
+            section: SECTION.into(),
+            key: String::new(),
+            name: String::new(),
+            detail: "prompt　details　対象ID=test".into(),
+            value: "0".into(),
+            control: Control::Choice(
+                ["0", ORDER, "party"]
+                    .map(|v| (v.into(), v.into()))
+                    .to_vec()
+                    .into(),
+            ),
+        };
+        restrict(&mut row, "empty");
+        assert!(matches!(&row.control, Control::Choice(c) if c.len()==2 && c[1].0==ORDER));
+        assert!(!row.detail.contains("prompt"));
+        assert!(row.detail.ends_with("details　対象ID=test"));
+        row.value = ORDER.into();
+        restrict(&mut row, "empty");
+        assert!(matches!(row.control, Control::ReadOnly));
     }
 }
